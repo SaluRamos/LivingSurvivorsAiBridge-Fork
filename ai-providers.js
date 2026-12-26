@@ -2346,11 +2346,45 @@ Responda exclusivamente com o JSON do personagem.`;
   };
 }
 
+async function generateRandomPhraseForNpc(config, options = {}) {
+  const name = String(options.name || "Sobrevivente").trim();
+  const description = String(options.description || "").trim();
+  const lang = String(options.lang || "pt-br").toLowerCase();
+  const mode = String(options.mode || "FACE_TO_FACE").toUpperCase();
+
+  const langHint = lang.startsWith("en")
+    ? "in natural English"
+    : (lang.startsWith("es") ? "en español natural" : "em português do Brasil natural");
+
+  const modeHint = mode === "RADIO"
+    ? "falando pelo rádio walkie-talkie (curto e urgente)"
+    : "falando presencialmente com outro sobrevivente";
+
+  const systemPrompt = `Você escreve falas curtas e realistas para NPCs de Project Zomboid (apocalipse zumbi, Kentucky 1993).
+Responda APENAS com a fala em primeira pessoa ${langHint}, sem aspas extras, sem nome antes, sem markdown, 1 a 2 frases curtas.`;
+
+  const userPrompt = `Personagem: ${name}
+Descrição/background: ${description || "Sobrevivente comum em Knox County."}
+Contexto: ${modeHint}.
+Crie uma frase nova e diferente que esse personagem diria agora (seed #${Math.floor(Math.random() * 100000)}).`;
+
+  const raw = await callActiveLlmRaw(config, systemPrompt, userPrompt, 0.95, 420);
+  const cleaned = String(raw || "")
+    .replace(/^["'\s]+|["'\s]+$/g, "")
+    .replace(/\r?\n+/g, " ")
+    .trim();
+  if (!cleaned) {
+    throw new Error("A IA retornou uma frase vazia.");
+  }
+  return cleaned;
+}
+
 module.exports = {
   generateDialogue,
   generateVoiceDialogue,
   generateSocialDialogue,
   generateRandomCharacter,
+  generateRandomPhraseForNpc,
   buildSystemPrompt,
   parseAIResponse,
   getOfflineSurvivorFallback

@@ -40,7 +40,7 @@ const http = require("http");
 const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
-const { generateDialogue, generateVoiceDialogue, generateSocialDialogue, generateRandomCharacter } = require("./ai-providers");
+const { generateDialogue, generateVoiceDialogue, generateSocialDialogue, generateRandomCharacter, generateRandomPhraseForNpc } = require("./ai-providers");
 const { audioIO, enhanceCapturedMicWav } = require("./audio-io");
 const { speakElenaReply } = require("./voice-engine");
 const { startBackgroundVisionRefresh } = require("./screen-vision");
@@ -844,51 +844,25 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
-  // API: Teste de Conexao com a IA
+  // API: Teste de Geração de Texto Aleatório com o Provedor Ativo
   if (url.pathname === "/api/test" && req.method === "POST") {
     let body = "";
     req.on("data", chunk => body += chunk);
     req.on("end", async () => {
       try {
-        const payload = JSON.parse(body || "{}");
-        const testSurvivor = {
-          id: "survivor_clementine_01",
-          fullname: "Clarice",
-          age: 12,
-          profession: "Garota Sobrevivente (12 anos)",
-          personality: {
-            trait: "Garota de 12 anos corajosa, doce e assustada esperando resgate",
-            backstory: "Ficou sozinha em sua casa em Irvington com sua casa na árvore no quintal e o walkie-talkie na 102.2 MHz pedindo socorro."
-          },
-          needs: { hunger: 48, thirst: 42, fatigue: 50, health: 92 },
-          trust: 55,
-          state: { currentOrder: "Aguardando" }
-        };
-        const testQuestContext = {
-          communicationMode: "RADIO",
-          frequency: "102.2 MHz",
-          stage: "STAGE_1_HOUSE_JOURNEY",
-          parentsFoundDead: false,
-          toldClemParentsDead: false,
-          urgencyLevel: "MODERADA",
-          daysSinceContact: 0.2,
-          radioBatteryPercent: 84,
-          urgencySummary: "Sozinha na casa distante em Irvington segurando o walkie-talkie na 102.2 MHz.",
-          clemHouse: { name: "Casa com Quintal Arborizado (Subúrbio de Irvington)", city: "Irvington" },
-          skyscraper: { name: "Edifício Bateman", city: "Louisville", topFloor: 27 },
-          playerStatus: { town: "Rosewood", distanceToHouseKm: 6.7, distanceKm: 13.8, currentFloor: 1 },
-          preparation: {}
-        };
-
-        const testMsg = payload.message || "Oi Clarice, estou te ouvindo na 102.2 MHz! Onde você está?";
-        addLog("TESTE", `Enviando teste da Campanha da Clarice (102.2 MHz) para ${config.provider.toUpperCase()}...`);
-        const result = await generateDialogue(config, testSurvivor, testMsg, [], testQuestContext);
-        addLog("TESTE", `Sucesso! Resposta: "${result.reply}"`);
+        addLog("TESTE", `Gerando frase aleatória de teste via [${config.provider.toUpperCase()}]...`);
+        const phrase = await generateRandomPhraseForNpc(config, {
+          name: "Sobrevivente",
+          description: "Sobrevivente aleatório explorando Knox County no apocalipse zumbi de 1993.",
+          lang: "pt-br",
+          mode: "FACE_TO_FACE"
+        });
+        addLog("TESTE", `Sucesso! Frase gerada: "${phrase}"`);
 
         res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
-        res.end(JSON.stringify({ success: true, result }));
+        res.end(JSON.stringify({ success: true, result: { reply: phrase } }));
       } catch (err) {
-        addLog("ERRO", `Erro no teste: ${err.message}`);
+        addLog("ERRO", `Erro no teste de texto: ${err.message}`);
         res.writeHead(500, { "Content-Type": "application/json; charset=utf-8" });
         res.end(JSON.stringify({ success: false, error: err.message }));
       }
@@ -933,6 +907,102 @@ const server = http.createServer(async (req, res) => {
   if (url.pathname === "/api/characters" && req.method === "GET") {
     res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
     res.end(JSON.stringify({ ok: true, characters: loadGeneratedCharacters() }));
+    return;
+  }
+
+  if (url.pathname === "/api/characters/generate-draft" && req.method === "POST") {
+    let body = "";
+    req.on("data", chunk => body += chunk);
+    req.on("end", async () => {
+      try {
+        const payload = body.trim() ? JSON.parse(body) : {};
+        const existingList = loadGeneratedCharacters();
+        addLog("IA", `Gerando rascunho aleatório via [${config.provider.toUpperCase()}] (Cidade: ${payload.city || "Aleatória"})...`);
+        const character = await generateRandomCharacter(config, { ...payload, existingCharacters: existingList });
+        addLog("IA", `Rascunho criado: ${character.fullname} (${character.age}a, ${character.profession}) em ${character.spawnLocation?.town || "Knox County"}`);
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: true, character }));
+      } catch (err) {
+        addLog("ERRO", `Falha ao gerar rascunho: ${err.message}`);
+        res.writeHead(500, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      }
+    });
+    return;
+  }
+
+  if (url.pathname === "/api/characters/random-phrase" && req.method === "POST") {
+    let body = "";
+    req.on("data", chunk => body += chunk);
+    req.on("end", async () => {
+      try {
+        const payload = body.trim() ? JSON.parse(body) : {};
+        const phrase = await generateRandomPhraseForNpc(config, payload);
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: true, phrase }));
+      } catch (err) {
+        addLog("ERRO", `Falha ao gerar frase aleatória: ${err.message}`);
+        res.writeHead(500, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      }
+    });
+    return;
+  }
+
+  if (url.pathname === "/api/characters/save" && req.method === "POST") {
+    let body = "";
+    req.on("data", chunk => body += chunk);
+    req.on("end", () => {
+      try {
+        const payload = body.trim() ? JSON.parse(body) : {};
+        const list = loadGeneratedCharacters();
+        const name = String(payload.fullname || "").trim() || "Sobrevivente Sem Nome";
+        const desc = String(payload.description || payload.personality?.backstory || "").trim();
+        const id = payload.id && String(payload.id).trim() ? String(payload.id).trim() : `gen_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+        const entry = {
+          id,
+          fullname: name,
+          age: Math.max(12, Math.min(90, Math.round(Number(payload.age) || 30))),
+          gender: String(payload.gender || "").toLowerCase().startsWith("f") ? "female" : "male",
+          profession: String(payload.profession || "Sobrevivente").trim(),
+          personality: {
+            trait: String(payload.personality?.trait || "Personalizado").trim(),
+            backstory: desc || "Sobrevivente criado no editor."
+          },
+          psychology: payload.psychology || {
+            values: "Sobrevivência em Knox County.",
+            stubbornness: 55,
+            empathy: 60,
+            courage: 55,
+            independence: 60
+          },
+          appearance: String(payload.appearance || "").trim(),
+          quirk: String(payload.quirk || "").trim(),
+          spawnLocation: payload.spawnLocation || null,
+          relationships: Array.isArray(payload.relationships) ? payload.relationships : [],
+          kokoroVoice: String(payload.kokoroVoice || "pf_dora").trim(),
+          pitchFactor: Number(payload.pitchFactor) || 1.0,
+          speed: Number(payload.speed) || 1.0,
+          lang: String(payload.lang || "pt-br").trim(),
+          mode: payload.mode === "RADIO" ? "RADIO" : "FACE_TO_FACE",
+          greeting: String(payload.greeting || "").trim(),
+          needs: payload.needs || { hunger: 30, thirst: 28, fatigue: 35, health: 95 },
+          trust: typeof payload.trust === "number" ? payload.trust : 50,
+          state: payload.state || { currentOrder: "Aguardando" },
+          createdAt: payload.createdAt || new Date().toISOString()
+        };
+        const existingIdx = list.findIndex(c => c.id === id);
+        if (existingIdx >= 0) list[existingIdx] = entry;
+        else list.unshift(entry);
+        saveGeneratedCharacters(list.slice(0, 100));
+        addLog("IA", `NPC salvo na lista: ${entry.fullname} (${entry.kokoroVoice}, pitch ${entry.pitchFactor}x)`);
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: true, character: entry, characters: list.slice(0, 100) }));
+      } catch (err) {
+        res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      }
+    });
     return;
   }
 
@@ -1402,8 +1472,8 @@ function renderDashboardHtml() {
   </header>
 
   <nav style="display:flex; gap:10px; padding:14px 32px 0; max-width:1400px; width:100%; margin:0 auto;">
-    <button type="button" id="tabBtnMain" class="btn btn-primary" style="flex:0 0 auto; padding:10px 20px;" onclick="switchTab('main')">Principal (IA &amp; NPCs)</button>
-    <button type="button" id="tabBtnVoices" class="btn btn-secondary" style="flex:0 0 auto; padding:10px 20px;" onclick="switchTab('voices')">Testador de Vozes (Kokoro)</button>
+    <button type="button" id="tabBtnMain" class="btn btn-primary" style="flex:0 0 auto; padding:10px 20px;" onclick="switchTab('main')">Principal (IA &amp; Monitor)</button>
+    <button type="button" id="tabBtnVoices" class="btn btn-secondary" style="flex:0 0 auto; padding:10px 20px;" onclick="switchTab('voices')">Vozes &amp; Gerador de NPCs</button>
   </nav>
 
   <main id="tabMain">
@@ -1478,8 +1548,7 @@ function renderDashboardHtml() {
 
       <div class="btn-row">
         <button class="btn btn-primary" onclick="saveConfiguration()">Salvar Configuração</button>
-        <button class="btn btn-secondary" onclick="testConnection()">Testar Conexão</button>
-        <button class="btn btn-secondary" onclick="testRadioVoice()">Ouvir Voz no Rádio (102.2)</button>
+        <button class="btn btn-secondary" onclick="testConnection()">Testar Geração de Texto</button>
       </div>
 
       <div class="alert-banner" id="alertBox"></div>
@@ -1493,70 +1562,40 @@ function renderDashboardHtml() {
         <div class="log-line"><span class="log-time">[00:00:00]</span><span class="log-type type-PZ">INFO</span>Aguardando conexões do Project Zomboid...</div>
       </div>
     </div>
-
-    <!-- Card: Gerador de Personagens Infinitos (LLM) -->
-    <div class="card" style="grid-column: 1 / -1;">
-      <div class="card-title">Gerador de Personagens Infinitos (LLM Local / Cloud)</div>
-      <p class="card-desc">Gere sobreviventes únicos com nome, profissão, backstory completo, psicologia, mania e voz Kokoro usando o provedor de IA ativo.</p>
-
-      <div style="display:grid; grid-template-columns: 2fr 1fr 1fr auto; gap:10px; align-items:end; margin-bottom:14px;">
-        <div>
-          <label for="genTheme" style="display:block; font-size:0.82rem; color:var(--text-muted); margin-bottom:4px;">Arquétipo / Tema (opcional):</label>
-          <input type="text" id="genTheme" placeholder="Aleatório (ou ex: médico traumatizado, mecânico sarcástico...)" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);" />
-        </div>
-        <div>
-          <label for="genCity" style="display:block; font-size:0.82rem; color:var(--text-muted); margin-bottom:4px;">Cidade de Spawn (<span id="mapResTotal">5843</span> casas):</label>
-          <select id="genCity" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
-            <option value="random" selected>Aleatória (Todo Knox County)</option>
-          </select>
-        </div>
-        <div>
-          <label for="genGender" style="display:block; font-size:0.82rem; color:var(--text-muted); margin-bottom:4px;">Gênero:</label>
-          <select id="genGender" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
-            <option value="random" selected>Aleatório</option>
-            <option value="male">Masculino</option>
-            <option value="female">Feminino</option>
-          </select>
-        </div>
-        <button type="button" class="btn btn-primary" id="btnGenChar" onclick="generateInfiniteCharacter()">Gerar Novo NPC</button>
-      </div>
-
-      <div style="display:grid; grid-template-columns: 260px 1fr; gap:16px;">
-        <div>
-          <div style="font-size:0.82rem; color:var(--text-muted); margin-bottom:6px;">NPCs Gerados (<span id="genCountLabel">0</span>):</div>
-          <div id="genList" style="max-height:300px; overflow-y:auto; display:flex; flex-direction:column; gap:6px;">
-            <div style="font-size:0.84rem; color:var(--text-muted);">Nenhum NPC gerado ainda.</div>
-          </div>
-        </div>
-        <div id="genDetailBox" style="background:rgba(15,23,42,0.65); border:1px solid rgba(255,255,255,0.08); border-radius:10px; padding:14px;">
-          <div style="color:var(--text-muted); font-size:0.9rem;">Clique em <strong>Gerar Novo NPC</strong> para criar um personagem completo com a IA conectada.</div>
-        </div>
-      </div>
-    </div>
   </main>
 
-  <!-- Aba 2: Testador de Vozes Kokoro -->
-  <section id="tabVoices" style="display:none; max-width:900px; width:100%; margin:0 auto; padding:24px 32px;">
+  <!-- Aba 2: Criador de NPCs & Testador de Vozes Kokoro -->
+  <section id="tabVoices" style="display:none; flex-direction:column; gap:20px; max-width:1400px; width:100%; margin:0 auto; padding:24px 32px;">
     <div class="card">
-      <div class="card-title">Testador de Vozes Kokoro &amp; Frases Custom</div>
-      <p class="card-desc">Escolha qualquer uma das 54 vozes do Kokoro-82M ou um perfil de personagem e digite qualquer frase para ouvir agora.</p>
+      <div class="card-title">Criador de NPCs &amp; Testador de Vozes Kokoro</div>
+      <p class="card-desc">Gere um personagem aleatório com a IA, ajuste voz/tom/descrição/frase, teste sem salvar ou clique em <strong>Salvar</strong> para adicionar à lista abaixo.</p>
 
-      <div style="display:grid; grid-template-columns: 1fr 1fr; gap:12px; margin-bottom:12px;">
+      <div style="display:grid; grid-template-columns: 1.4fr 1fr 1fr; gap:12px; margin-bottom:12px;">
         <div>
-          <label for="testVoicePreset">Perfil de Personagem:</label>
+          <label for="npcNameInput">Nome do Personagem:</label>
+          <input type="text" id="npcNameInput" placeholder="Ex: Marcos Silva..." />
+        </div>
+        <div>
+          <label for="testVoicePreset">Perfil Rápido:</label>
           <select id="testVoicePreset" onchange="onVoicePresetChange()" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
             <option value="custom">Personalizado (Livre)</option>
           </select>
         </div>
+        <div>
+          <label for="genCity">Cidade de Spawn (<span id="mapResTotal">5843</span> casas):</label>
+          <select id="genCity" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
+            <option value="random" selected>Aleatória (Todo Knox County)</option>
+          </select>
+        </div>
+      </div>
+
+      <div style="display:grid; grid-template-columns: 1fr 1fr 1fr; gap:12px; margin-bottom:12px;">
         <div>
           <label for="testVoiceSelect">Voz Kokoro (<span id="voiceCountLabel">54</span>):</label>
           <select id="testVoiceSelect" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
             <option value="pf_dora">pf_dora (PT Feminina)</option>
           </select>
         </div>
-      </div>
-
-      <div style="display:grid; grid-template-columns: 1fr 1fr; gap:12px; margin-bottom:12px;">
         <div>
           <label for="testVoiceLang">Idioma / Sotaque:</label>
           <select id="testVoiceLang" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
@@ -1592,15 +1631,39 @@ function renderDashboardHtml() {
       </div>
 
       <div style="margin-bottom:12px;">
-        <label for="testVoiceText">Frase Customizada:</label>
-        <textarea id="testVoiceText" rows="3" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14); font-family:inherit; resize:vertical;">Ei! Cuidado ali na esquina, tem dois infectados perto daquele carro de polícia!</textarea>
+        <label for="npcDescInput">Descrição / Background do NPC:</label>
+        <textarea id="npcDescInput" rows="3" placeholder="História, profissão, personalidade, aparência e localização em Knox County..." style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14); font-family:inherit; resize:vertical;"></textarea>
+      </div>
+
+      <div style="margin-bottom:12px;">
+        <label for="testVoiceText">Frase de Teste:</label>
+        <textarea id="testVoiceText" rows="2" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14); font-family:inherit; resize:vertical;">Ei! Cuidado ali na esquina, tem dois infectados perto daquele carro de polícia!</textarea>
       </div>
 
       <div class="btn-row" style="margin-top:14px;">
-        <button type="button" class="btn btn-primary" onclick="testCustomVoice()">Testar Voz &amp; Frase Custom</button>
-        <button type="button" class="btn btn-secondary" onclick="testRadioVoice()">Ouvir Amostra da Clarice (102.2)</button>
+        <button type="button" class="btn btn-secondary" id="btnRandomNpc" onclick="generateDraftNpc()">Aleatório</button>
+        <button type="button" class="btn btn-secondary" id="btnRandomPhrase" onclick="generateRandomPhrase()">Nova Frase Aleatória</button>
+        <button type="button" class="btn btn-primary" onclick="testCustomVoice()">Executar</button>
+        <button type="button" class="btn btn-secondary" style="border:1px solid rgba(52,211,153,0.45); color:#34d399;" onclick="saveCurrentNpcToList()">Salvar</button>
       </div>
       <div class="alert-banner" id="voiceAlertBox"></div>
+    </div>
+
+    <!-- Card: Lista de NPCs Salvos -->
+    <div class="card">
+      <div class="card-title">NPCs Salvos (<span id="genCountLabel">0</span>)</div>
+      <p class="card-desc">Clique em um personagem salvo para ver o background completo, coordenadas no mapa Build 42, relações e conversar com ele.</p>
+
+      <div style="display:grid; grid-template-columns: 280px 1fr; gap:16px;">
+        <div>
+          <div id="genList" style="max-height:340px; overflow-y:auto; display:flex; flex-direction:column; gap:6px;">
+            <div style="font-size:0.84rem; color:var(--text-muted);">Nenhum NPC salvo ainda.</div>
+          </div>
+        </div>
+        <div id="genDetailBox" style="background:rgba(15,23,42,0.65); border:1px solid rgba(255,255,255,0.08); border-radius:10px; padding:14px;">
+          <div style="color:var(--text-muted); font-size:0.9rem;">Use <strong>Aleatório</strong> ou preencha os campos acima e clique em <strong>Salvar</strong>.</div>
+        </div>
+      </div>
     </div>
   </section>
 
@@ -1610,7 +1673,7 @@ function renderDashboardHtml() {
     function switchTab(tab) {
       const isMain = tab !== 'voices';
       document.getElementById('tabMain').style.display = isMain ? 'grid' : 'none';
-      document.getElementById('tabVoices').style.display = isMain ? 'none' : 'block';
+      document.getElementById('tabVoices').style.display = isMain ? 'none' : 'flex';
       document.getElementById('tabBtnMain').className = 'btn ' + (isMain ? 'btn-primary' : 'btn-secondary');
       document.getElementById('tabBtnVoices').className = 'btn ' + (isMain ? 'btn-secondary' : 'btn-primary');
     }
@@ -1733,18 +1796,18 @@ function renderDashboardHtml() {
     }
 
     async function testConnection() {
-      showAlert('Testando conexão com a IA da Clarice... aguarde.', false);
+      showAlert('Gerando frase aleatória de teste com o provedor ativo...', false);
       try {
         const res = await fetch('/api/test', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ message: "Oi Clarice, estou ouvindo seu walkie-talkie na 102.2! Onde você está?" })
+          body: JSON.stringify({})
         });
         const data = await res.json();
         if (data.success) {
-          showAlert('Sucesso! Resposta da Clarice: "' + data.result.reply + '"', false);
+          showAlert('Frase gerada: "' + data.result.reply + '"', false);
         } else {
-          showAlert('Falha no teste: ' + data.error, true);
+          showAlert('Falha no teste de texto: ' + data.error, true);
         }
       } catch (e) {
         showAlert('Erro ao testar: ' + e.message, true);
@@ -1888,6 +1951,117 @@ function renderDashboardHtml() {
 
     let generatedChars = [];
     let selectedGenCharId = null;
+    let currentDraftMeta = null;
+
+    async function generateDraftNpc() {
+      const btn = document.getElementById('btnRandomNpc');
+      const city = document.getElementById('genCity')?.value || 'random';
+      if (btn) { btn.disabled = true; btn.textContent = 'Gerando...'; }
+      showAlert('Gerando personagem aleatório + background + frase de teste com a IA...', false);
+      try {
+        const res = await fetch('/api/characters/generate-draft', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ city, gender: 'random' })
+        });
+        const data = await res.json();
+        if (!data.ok || !data.character) {
+          showAlert('Erro ao gerar rascunho: ' + (data.error || 'falha'), true);
+          return;
+        }
+        const c = data.character;
+        currentDraftMeta = c;
+        document.getElementById('npcNameInput').value = c.fullname || '';
+        const descParts = [];
+        if (c.profession) descParts.push(c.profession + ' (' + c.age + ' anos)');
+        if (c.personality?.backstory) descParts.push(c.personality.backstory);
+        if (c.spawnLocation) descParts.push('Local: ' + c.spawnLocation.town + ', ' + c.spawnLocation.street + ' (X=' + c.spawnLocation.x + ', Y=' + c.spawnLocation.y + ')');
+        if (c.quirk) descParts.push('Mania: ' + c.quirk);
+        document.getElementById('npcDescInput').value = descParts.join(' | ');
+        document.getElementById('testVoiceText').value = c.greeting || '';
+        const voiceSel = document.getElementById('testVoiceSelect');
+        if (voiceSel && c.kokoroVoice) voiceSel.value = c.kokoroVoice;
+        const langSel = document.getElementById('testVoiceLang');
+        if (langSel) langSel.value = 'pt-br';
+        const pitchEl = document.getElementById('testVoicePitch');
+        if (pitchEl && c.pitchFactor) {
+          pitchEl.value = c.pitchFactor;
+          document.getElementById('testVoicePitchLabel').textContent = Number(c.pitchFactor).toFixed(2) + 'x';
+        }
+        showAlert('Rascunho gerado: ' + c.fullname + '! Clique em Executar para ouvir ou Salvar para guardar na lista.', false);
+      } catch (e) {
+        showAlert('Erro ao gerar rascunho: ' + e.message, true);
+      } finally {
+        if (btn) { btn.disabled = false; btn.textContent = 'Aleatório'; }
+      }
+    }
+
+    async function generateRandomPhrase() {
+      const btn = document.getElementById('btnRandomPhrase');
+      const name = document.getElementById('npcNameInput')?.value.trim() || 'Sobrevivente';
+      const description = document.getElementById('npcDescInput')?.value.trim() || '';
+      const lang = document.getElementById('testVoiceLang')?.value || 'pt-br';
+      const mode = document.getElementById('testVoiceMode')?.value || 'FACE_TO_FACE';
+      if (btn) { btn.disabled = true; btn.textContent = 'Gerando frase...'; }
+      try {
+        const res = await fetch('/api/characters/random-phrase', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name, description, lang, mode })
+        });
+        const data = await res.json();
+        if (data.ok && data.phrase) {
+          document.getElementById('testVoiceText').value = data.phrase;
+          showAlert('Nova frase gerada! Clique em Executar para ouvir.', false);
+        } else {
+          showAlert('Erro ao gerar frase: ' + (data.error || 'falha'), true);
+        }
+      } catch (e) {
+        showAlert('Erro ao gerar frase: ' + e.message, true);
+      } finally {
+        if (btn) { btn.disabled = false; btn.textContent = 'Nova Frase Aleatória'; }
+      }
+    }
+
+    async function saveCurrentNpcToList() {
+      const name = document.getElementById('npcNameInput')?.value.trim();
+      if (!name) {
+        showAlert('Digite um Nome para salvar o personagem na lista!', true);
+        return;
+      }
+      const base = currentDraftMeta || {};
+      const payload = {
+        ...base,
+        fullname: name,
+        description: document.getElementById('npcDescInput')?.value.trim() || '',
+        greeting: document.getElementById('testVoiceText')?.value.trim() || '',
+        kokoroVoice: document.getElementById('testVoiceSelect')?.value || 'pf_dora',
+        lang: document.getElementById('testVoiceLang')?.value || 'pt-br',
+        mode: document.getElementById('testVoiceMode')?.value || 'FACE_TO_FACE',
+        pitchFactor: Number(document.getElementById('testVoicePitch')?.value || 1.0),
+        speed: Number(document.getElementById('testVoiceSpeed')?.value || 1.0)
+      };
+      try {
+        const res = await fetch('/api/characters/save', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        const data = await res.json();
+        if (data.ok) {
+          generatedChars = data.characters || generatedChars;
+          selectedGenCharId = data.character.id;
+          currentDraftMeta = data.character;
+          renderCharacterList();
+          renderSelectedCharacter();
+          showAlert('NPC "' + data.character.fullname + '" salvo na lista!', false);
+        } else {
+          showAlert('Erro ao salvar: ' + (data.error || 'falha'), true);
+        }
+      } catch (e) {
+        showAlert('Erro ao salvar: ' + e.message, true);
+      }
+    }
 
     function escHtml(s) {
       return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -1918,7 +2092,7 @@ function renderDashboardHtml() {
       }
       box.innerHTML = generatedChars.map(c => {
         const active = c.id === selectedGenCharId;
-        return '<div onclick="selectGeneratedChar(\'' + c.id + '\')" style="cursor:pointer; padding:8px 10px; border-radius:8px; border:1px solid ' + (active ? 'var(--primary)' : 'rgba(255,255,255,0.08)') + '; background:' + (active ? 'rgba(56,189,248,0.12)' : 'rgba(15,23,42,0.55)') + ';">'
+        return '<div onclick="selectGeneratedChar(\\'' + c.id + '\\')" style="cursor:pointer; padding:8px 10px; border-radius:8px; border:1px solid ' + (active ? 'var(--primary)' : 'rgba(255,255,255,0.08)') + '; background:' + (active ? 'rgba(56,189,248,0.12)' : 'rgba(15,23,42,0.55)') + ';">'
           + '<div style="font-weight:600; font-size:0.88rem;">' + escHtml(c.fullname) + ' (' + c.age + 'a)</div>'
           + '<div style="font-size:0.76rem; color:var(--text-muted);">' + escHtml(c.profession) + ' · ' + escHtml(c.kokoroVoice) + '</div>'
           + '</div>';
@@ -1953,7 +2127,7 @@ function renderDashboardHtml() {
         + '<div style="font-size:0.84rem; color:#38bdf8;">' + escHtml(c.profession) + ' — ' + escHtml(c.personality?.trait || '') + '</div></div>'
         + '<div style="display:flex; gap:6px;">'
         + '<button type="button" class="btn btn-secondary" style="padding:6px 10px; font-size:0.8rem;" onclick="speakGeneratedGreeting()">Ouvir Saudação</button>'
-        + '<button type="button" class="btn btn-secondary" style="padding:6px 10px; font-size:0.8rem; color:#f87171;" onclick="deleteGeneratedNpc(\'' + c.id + '\')">Excluir</button>'
+        + '<button type="button" class="btn btn-secondary" style="padding:6px 10px; font-size:0.8rem; color:#f87171;" onclick="deleteGeneratedNpc(\\'' + c.id + '\\')">Excluir</button>'
         + '</div></div>'
         + locHtml
         + '<div style="font-size:0.86rem; line-height:1.45; margin-bottom:8px;"><strong>Backstory:</strong> ' + escHtml(c.personality?.backstory || '') + '</div>'
