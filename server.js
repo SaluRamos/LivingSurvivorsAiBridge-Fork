@@ -45,7 +45,7 @@ const { audioIO, enhanceCapturedMicWav } = require("./audio-io");
 const { speakElenaReply } = require("./voice-engine");
 const { startBackgroundVisionRefresh } = require("./screen-vision");
 const lmGpu = require("./lmstudio-gpu");
-const { getMapIndex } = require("./map-data");
+const { getMapIndex, getVectorMapData, getZLevelsData, getFloorRooms, describeCoord } = require("./map-data");
 
 const CONFIG_FILE = path.join(__dirname, "config.json");
 const GENERATED_CHARS_FILE = path.join(__dirname, "generated-survivors.json");
@@ -903,6 +903,38 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (url.pathname === "/api/map/vector" && req.method === "GET") {
+    const vec = getVectorMapData();
+    res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+    res.end(JSON.stringify({ ok: true, ...vec }));
+    return;
+  }
+
+  if (url.pathname === "/api/map/zlevels" && req.method === "GET") {
+    const zl = getZLevelsData();
+    res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+    res.end(JSON.stringify({ ok: true, minZ: zl.minZ, maxZ: zl.maxZ, floorCounts: zl.floorCounts || {} }));
+    return;
+  }
+
+  if (url.pathname === "/api/map/floor" && req.method === "GET") {
+    const z = Math.round(Number(url.searchParams.get("z") || 0));
+    const rooms = getFloorRooms(z);
+    res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+    res.end(JSON.stringify({ ok: true, z, rooms }));
+    return;
+  }
+
+  if (url.pathname === "/api/map/describe" && req.method === "GET") {
+    const x = Number(url.searchParams.get("x") || 0);
+    const y = Number(url.searchParams.get("y") || 0);
+    const z = Number(url.searchParams.get("z") || 0);
+    const info = describeCoord(x, y, z);
+    res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+    res.end(JSON.stringify({ ok: true, ...info }));
+    return;
+  }
+
   // API: Gerador de Personagens Infinitos (LLM)
   if (url.pathname === "/api/characters" && req.method === "GET") {
     res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
@@ -1540,12 +1572,6 @@ function renderDashboardHtml() {
         <input type="password" id="openaiKey" placeholder="Cole sua chave sk-..." />
       </div>
 
-      <!-- Controle de Volume da Voz de Radio da Clarice -->
-      <div class="form-group" style="margin-top: 14px; padding-top: 14px; border-top: 1px solid rgba(255,255,255,0.08);">
-        <label for="voiceVolume">Volume da Voz da Clarice (Rádio / Presencial): <strong id="voiceVolumeLabel" style="color:#34d399;">150%</strong></label>
-        <input type="range" id="voiceVolume" min="50" max="250" step="10" value="150" style="width:100%; accent-color:#38bdf8; cursor:pointer;" oninput="document.getElementById('voiceVolumeLabel').textContent = this.value + '%'" onchange="saveConfiguration()" />
-      </div>
-
       <div class="btn-row">
         <button class="btn btn-primary" onclick="saveConfiguration()">Salvar Configuração</button>
         <button class="btn btn-secondary" onclick="testConnection()">Testar Geração de Texto</button>
@@ -1570,21 +1596,39 @@ function renderDashboardHtml() {
       <div class="card-title">Criador de NPCs &amp; Testador de Vozes Kokoro</div>
       <p class="card-desc">Gere um personagem aleatório com a IA, ajuste voz/tom/descrição/frase, teste sem salvar ou clique em <strong>Salvar</strong> para adicionar à lista abaixo.</p>
 
-      <div style="display:grid; grid-template-columns: 1.4fr 1fr 1fr; gap:12px; margin-bottom:12px;">
+      <div style="display:grid; grid-template-columns: 1.6fr 1fr; gap:12px; margin-bottom:12px;">
         <div>
           <label for="npcNameInput">Nome do Personagem:</label>
           <input type="text" id="npcNameInput" placeholder="Ex: Marcos Silva..." />
         </div>
         <div>
-          <label for="testVoicePreset">Perfil Rápido:</label>
-          <select id="testVoicePreset" onchange="onVoicePresetChange()" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
-            <option value="custom">Personalizado (Livre)</option>
+          <label for="genCity">Cidade de Spawn (<span id="mapResTotal">5843</span> casas):</label>
+          <select id="genCity" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
+            <option value="random" selected>Aleatória (Todo Knox Country)</option>
+          </select>
+        </div>
+      </div>
+
+      <div style="display:grid; grid-template-columns: 1fr 1fr; gap:12px; margin-bottom:12px;">
+        <div>
+          <label for="genAgeRange">Faixa de Idade (Aleatório):</label>
+          <select id="genAgeRange" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
+            <option value="random" selected>Aleatório</option>
+            <option value="0-12">0 - 12 anos</option>
+            <option value="12-18">12 - 18 anos</option>
+            <option value="18-25">18 - 25 anos</option>
+            <option value="25-35">25 - 35 anos</option>
+            <option value="35-50">35 - 50 anos</option>
+            <option value="50-65">50 - 65 anos</option>
+            <option value="65-90">65 - 90 anos</option>
           </select>
         </div>
         <div>
-          <label for="genCity">Cidade de Spawn (<span id="mapResTotal">5843</span> casas):</label>
-          <select id="genCity" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
-            <option value="random" selected>Aleatória (Todo Knox County)</option>
+          <label for="genGender">Sexo (Aleatório):</label>
+          <select id="genGender" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
+            <option value="random" selected>Aleatório</option>
+            <option value="male">Masculino</option>
+            <option value="female">Feminino</option>
           </select>
         </div>
       </div>
@@ -1632,7 +1676,7 @@ function renderDashboardHtml() {
 
       <div style="margin-bottom:12px;">
         <label for="npcDescInput">Descrição / Background do NPC:</label>
-        <textarea id="npcDescInput" rows="3" placeholder="História, profissão, personalidade, aparência e localização em Knox County..." style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14); font-family:inherit; resize:vertical;"></textarea>
+        <textarea id="npcDescInput" rows="6" placeholder="História, profissão, personalidade, aparência e localização em Knox Country..." style="width:100%; min-height:150px; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14); font-family:inherit; resize:vertical;"></textarea>
       </div>
 
       <div style="margin-bottom:12px;">
@@ -1647,6 +1691,41 @@ function renderDashboardHtml() {
         <button type="button" class="btn btn-secondary" style="border:1px solid rgba(52,211,153,0.45); color:#34d399;" onclick="saveCurrentNpcToList()">Salvar</button>
       </div>
       <div class="alert-banner" id="voiceAlertBox"></div>
+    </div>
+
+    <!-- Card: Mapa Interativo do Project Zomboid (Build 42) -->
+    <div class="card">
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:10px;">
+        <div>
+          <div class="card-title" style="margin-bottom:2px;">Mapa Interativo do Project Zomboid (Build 42)</div>
+          <div style="font-size:0.82rem; color:var(--text-muted);">Arraste para mover &bull; Scroll para zoom &bull; Clique para marcar ponto vermelho e capturar coordenadas reais</div>
+        </div>
+        <div style="display:flex; gap:8px; align-items:center;">
+          <select id="mapJumpCity" onchange="jumpMapToSelectedCity()" style="padding:8px 10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14); font-size:0.84rem;">
+            <option value="">Ir para cidade...</option>
+          </select>
+          <button type="button" class="btn btn-secondary" style="padding:8px 12px; font-size:0.84rem; flex:0 0 auto;" onclick="resetPzMapView()">Resetar Visão</button>
+        </div>
+      </div>
+
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:10px; padding:8px 12px; border-radius:8px; background:rgba(15,23,42,0.7); border:1px solid rgba(255,255,255,0.08); font-size:0.84rem;">
+        <div id="mapClickedInfo" style="color:#f87171; font-weight:600;">Clique no mapa para marcar um ponto vermelho (X, Y, Z=0).</div>
+        <div id="mapHoverCoord" style="font-family:'JetBrains Mono', monospace; color:#94a3b8;">Cursor: X=--, Y=--</div>
+      </div>
+
+      <div style="position:relative; width:100%;">
+        <canvas id="pzMapCanvas" style="width:100%; height:460px; display:block; border-radius:10px; background:#09111a; cursor:grab; border:1px solid rgba(255,255,255,0.12);"></canvas>
+
+        <!-- Controle vertical de Andares (Eixo Z: Poroes/Bunkers <-> Arranha-ceus) -->
+        <div style="position:absolute; right:14px; top:50%; transform:translateY(-50%); display:flex; flex-direction:column; align-items:center; width:46px; background:rgba(15,23,42,0.88); border:1px solid rgba(255,255,255,0.18); border-radius:999px; box-shadow:0 8px 24px rgba(0,0,0,0.45); backdrop-filter:blur(8px); overflow:hidden; user-select:none;">
+          <button type="button" title="Subir andar (+Z)" onclick="changePzFloor(1)" style="width:100%; height:44px; background:transparent; border:none; color:#f8fafc; font-size:22px; font-weight:600; cursor:pointer; line-height:1;">+</button>
+          <div onclick="setPzFloor(0)" title="Clique para voltar ao Térreo (Z=0)" style="width:100%; padding:6px 2px; text-align:center; border-top:1px solid rgba(255,255,255,0.1); border-bottom:1px solid rgba(255,255,255,0.1); cursor:pointer;">
+            <div style="font-size:10px; color:#94a3b8; letter-spacing:0.5px;">ANDAR</div>
+            <div id="mapFloorLabel" style="font-size:13px; font-weight:700; color:#38bdf8; font-family:'JetBrains Mono', monospace;">Z=0</div>
+          </div>
+          <button type="button" title="Descer andar (-Z)" onclick="changePzFloor(-1)" style="width:100%; height:44px; background:transparent; border:none; color:#f8fafc; font-size:22px; font-weight:600; cursor:pointer; line-height:1;">&minus;</button>
+        </div>
+      </div>
     </div>
 
     <!-- Card: Lista de NPCs Salvos -->
@@ -1676,6 +1755,9 @@ function renderDashboardHtml() {
       document.getElementById('tabVoices').style.display = isMain ? 'none' : 'flex';
       document.getElementById('tabBtnMain').className = 'btn ' + (isMain ? 'btn-primary' : 'btn-secondary');
       document.getElementById('tabBtnVoices').className = 'btn ' + (isMain ? 'btn-secondary' : 'btn-primary');
+      if (!isMain) {
+        setTimeout(() => { ensurePzMapLoaded(); resizeAndDrawPzMap(); }, 30);
+      }
     }
 
     function selectProvider(p) {
@@ -1703,10 +1785,12 @@ function renderDashboardHtml() {
         if (data.lmstudioModel) document.getElementById('lmstudioModel').value = data.lmstudioModel;
         await loadLmStudioDevices(data.lmstudioGpu, data.lmstudioGgufPath);
         if (data.openaiKey) document.getElementById('openaiKey').value = data.openaiKey;
-        if (typeof data.voiceVolume === 'number') {
+        const volEl = document.getElementById('voiceVolume');
+        if (volEl && typeof data.voiceVolume === 'number') {
           const pct = Math.round(data.voiceVolume * 100);
-          document.getElementById('voiceVolume').value = pct;
-          document.getElementById('voiceVolumeLabel').textContent = pct + '%';
+          volEl.value = pct;
+          const volLbl = document.getElementById('voiceVolumeLabel');
+          if (volLbl) volLbl.textContent = pct + '%';
         }
       } catch (e) {
         console.error(e);
@@ -1769,7 +1853,7 @@ function renderDashboardHtml() {
     }
 
     async function saveConfiguration() {
-      const volPct = Number(document.getElementById('voiceVolume').value || 150);
+      const volEl = document.getElementById('voiceVolume');
       const payload = {
         provider: currentProvider,
         geminiKey: document.getElementById('geminiKey').value.trim(),
@@ -1778,9 +1862,11 @@ function renderDashboardHtml() {
         ollamaModel: document.getElementById('ollamaModel').value.trim(),
         lmstudioUrl: document.getElementById('lmstudioUrl').value.trim(),
         lmstudioModel: document.getElementById('lmstudioModel').value.trim() || 'auto',
-        openaiKey: document.getElementById('openaiKey').value.trim(),
-        voiceVolume: Math.round(volPct) / 100
+        openaiKey: document.getElementById('openaiKey').value.trim()
       };
+      if (volEl) {
+        payload.voiceVolume = Math.round(Number(volEl.value || 150)) / 100;
+      }
 
       try {
         const res = await fetch('/api/config', {
@@ -1921,7 +2007,7 @@ function renderDashboardHtml() {
 
     async function testCustomVoice() {
       const voice = document.getElementById('testVoiceSelect').value;
-      const preset = document.getElementById('testVoicePreset').value;
+      const preset = document.getElementById('testVoicePreset')?.value || 'custom';
       const lang = document.getElementById('testVoiceLang').value;
       const mode = document.getElementById('testVoiceMode').value;
       const pitch = Number(document.getElementById('testVoicePitch').value);
@@ -1956,13 +2042,15 @@ function renderDashboardHtml() {
     async function generateDraftNpc() {
       const btn = document.getElementById('btnRandomNpc');
       const city = document.getElementById('genCity')?.value || 'random';
+      const gender = document.getElementById('genGender')?.value || 'random';
+      const ageRange = document.getElementById('genAgeRange')?.value || 'random';
       if (btn) { btn.disabled = true; btn.textContent = 'Gerando...'; }
       showAlert('Gerando personagem aleatório + background + frase de teste com a IA...', false);
       try {
         const res = await fetch('/api/characters/generate-draft', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ city, gender: 'random' })
+          body: JSON.stringify({ city, gender, ageRange, z: pzMapZ })
         });
         const data = await res.json();
         if (!data.ok || !data.character) {
@@ -1975,7 +2063,7 @@ function renderDashboardHtml() {
         const descParts = [];
         if (c.profession) descParts.push(c.profession + ' (' + c.age + ' anos)');
         if (c.personality?.backstory) descParts.push(c.personality.backstory);
-        if (c.spawnLocation) descParts.push('Local: ' + c.spawnLocation.town + ', ' + c.spawnLocation.street + ' (X=' + c.spawnLocation.x + ', Y=' + c.spawnLocation.y + ')');
+        if (c.spawnLocation) descParts.push('Local: ' + c.spawnLocation.town + ', ' + c.spawnLocation.street + ' (X=' + c.spawnLocation.x + ', Y=' + c.spawnLocation.y + ', Z=' + (c.spawnLocation.z ?? 0) + ')');
         if (c.quirk) descParts.push('Mania: ' + c.quirk);
         document.getElementById('npcDescInput').value = descParts.join(' | ');
         document.getElementById('testVoiceText').value = c.greeting || '';
@@ -1987,6 +2075,10 @@ function renderDashboardHtml() {
         if (pitchEl && c.pitchFactor) {
           pitchEl.value = c.pitchFactor;
           document.getElementById('testVoicePitchLabel').textContent = Number(c.pitchFactor).toFixed(2) + 'x';
+        }
+        if (c.spawnLocation && Number.isFinite(c.spawnLocation.x)) {
+          setMapMarker(c.spawnLocation.x, c.spawnLocation.y, false, c.spawnLocation.z ?? 0);
+          focusMapOn(c.spawnLocation.x, c.spawnLocation.y, 0.75);
         }
         showAlert('Rascunho gerado: ' + c.fullname + '! Clique em Executar para ouvir ou Salvar para guardar na lista.', false);
       } catch (e) {
@@ -2103,6 +2195,11 @@ function renderDashboardHtml() {
       selectedGenCharId = id;
       renderCharacterList();
       renderSelectedCharacter();
+      const c = generatedChars.find(x => x.id === id);
+      if (c && c.spawnLocation && Number.isFinite(c.spawnLocation.x)) {
+        setMapMarker(c.spawnLocation.x, c.spawnLocation.y, false, c.spawnLocation.z ?? 0);
+        focusMapOn(c.spawnLocation.x, c.spawnLocation.y, 0.75);
+      }
     }
 
     function renderSelectedCharacter() {
@@ -2136,11 +2233,13 @@ function renderDashboardHtml() {
         + '<div style="font-size:0.83rem; color:var(--text-muted); margin-bottom:6px;"><strong>Aparência:</strong> ' + escHtml(c.appearance || '') + ' · <strong>Mania:</strong> ' + escHtml(c.quirk || '') + '</div>'
         + '<div style="font-size:0.8rem; color:#34d399; margin-bottom:10px;">Voz Kokoro: <code>' + escHtml(c.kokoroVoice) + '</code> (pitch ' + c.pitchFactor + 'x) · Teimosia ' + (psy.stubbornness ?? 50) + ' | Empatia ' + (psy.empathy ?? 50) + ' | Coragem ' + (psy.courage ?? 50) + '</div>'
         + '<div style="font-size:0.85rem; background:rgba(0,0,0,0.28); padding:8px 10px; border-radius:8px; margin-bottom:10px; font-style:italic;">"' + escHtml(c.greeting || '') + '"</div>'
-        + '<div style="display:flex; gap:8px;">'
-        + '<input type="text" id="genChatInput" placeholder="Falar com ' + escHtml(c.fullname) + '..." style="flex:1; padding:8px 10px; border-radius:8px; background:rgba(15,23,42,0.9); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);" />'
-        + '<button type="button" class="btn btn-primary" style="padding:8px 14px;" onclick="chatWithGeneratedNpc()">Conversar + Ouvir</button>'
+        + '<div style="display:flex; gap:8px; align-items:center;">'
+        + '<input type="text" id="genChatInput" onkeydown="if(event.key===\\\'Enter\\\'){chatWithGeneratedNpc();}" placeholder="Falar com ' + escHtml(c.fullname) + '..." style="flex:1; padding:8px 10px; border-radius:8px; background:rgba(15,23,42,0.9); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);" />'
+        + '<button type="button" id="btnNpcMic" class="btn btn-secondary" style="flex:0 0 auto; padding:8px 12px; border:1px solid rgba(56,189,248,0.4);" onclick="toggleNpcMic()">Falar (Mic)</button>'
+        + '<button type="button" class="btn btn-primary" style="flex:0 0 auto; padding:8px 14px;" onclick="chatWithGeneratedNpc()">Conversar + Ouvir</button>'
         + '</div>'
-        + '<div id="genChatReply" style="margin-top:8px; font-size:0.86rem; color:#e2e8f0;"></div>';
+        + '<div id="genChatReply" style="margin-top:8px; font-size:0.86rem; color:#e2e8f0; max-height:140px; overflow-y:auto;"></div>';
+      renderNpcChatHistory(c);
     }
 
     async function loadMapTowns() {
@@ -2152,7 +2251,7 @@ function renderDashboardHtml() {
         if (totalEl) totalEl.textContent = String(data.totalResidences || 0);
         const sel = document.getElementById('genCity');
         if (sel && Array.isArray(data.towns)) {
-          sel.innerHTML = '<option value="random" selected>Aleatória (Todo Knox County)</option>' +
+          sel.innerHTML = '<option value="random" selected>Aleatória (Todo Knox Country)</option>' +
             data.towns.map(t => '<option value="' + escHtml(t.name) + '">' + escHtml(t.name) + ' (' + t.residenceCount + ' casas)</option>').join('');
         }
       } catch (e) {}
@@ -2211,23 +2310,120 @@ function renderDashboardHtml() {
       }
     }
 
-    async function chatWithGeneratedNpc() {
+    const npcChatHistories = {};
+    let activeMicRec = null;
+    let isMicListening = false;
+
+    function renderNpcChatHistory(c) {
+      const replyBox = document.getElementById('genChatReply');
+      if (!replyBox || !c) return;
+      const hist = npcChatHistories[c.id] || [];
+      if (hist.length === 0) {
+        replyBox.innerHTML = '';
+        return;
+      }
+      replyBox.innerHTML = hist.map(h =>
+        '<div style="margin-top:4px; line-height:1.35;">'
+        + (h.role === 'user'
+          ? '<span style="color:#94a3b8;"><strong>Você:</strong> ' + escHtml(h.text) + '</span>'
+          : '<span style="color:#e2e8f0;"><strong>' + escHtml(c.fullname) + ':</strong> "' + escHtml(h.text) + '"</span>')
+        + '</div>'
+      ).join('');
+      replyBox.scrollTop = replyBox.scrollHeight;
+    }
+
+    function toggleNpcMic() {
+      const c = generatedChars.find(x => x.id === selectedGenCharId);
+      if (!c) return;
+      const btn = document.getElementById('btnNpcMic');
+      const input = document.getElementById('genChatInput');
+      const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+      if (!SpeechRec) {
+        showAlert('Seu navegador não suporta Web Speech API. Use Chrome ou Edge em http://localhost:3000!', true);
+        return;
+      }
+      if (isMicListening && activeMicRec) {
+        try { activeMicRec.stop(); } catch (e) {}
+        return;
+      }
+
+      const rec = new SpeechRec();
+      activeMicRec = rec;
+      const langCode = String(c.lang || 'pt-br').toLowerCase();
+      rec.lang = langCode.startsWith('en') ? 'en-US' : (langCode.startsWith('es') ? 'es-ES' : 'pt-BR');
+      rec.interimResults = true;
+      rec.continuous = false;
+
+      rec.onstart = () => {
+        isMicListening = true;
+        if (btn) {
+          btn.textContent = 'Ouvindo... (Clique p/ Parar)';
+          btn.style.background = 'rgba(239, 68, 68, 0.25)';
+          btn.style.borderColor = '#ef4444';
+          btn.style.color = '#fca5a5';
+        }
+      };
+
+      rec.onresult = (event) => {
+        let interim = '';
+        let finalText = '';
+        for (let i = event.resultIndex; i < event.results.length; i++) {
+          const tr = event.results[i][0].transcript;
+          if (event.results[i].isFinal) finalText += tr;
+          else interim += tr;
+        }
+        if (input) input.value = (finalText || interim).trim();
+        if (finalText.trim()) {
+          chatWithGeneratedNpc(finalText.trim());
+        }
+      };
+
+      rec.onerror = (ev) => {
+        showAlert('Erro no microfone (' + ev.error + '). Verifique a permissão de microfone no navegador.', true);
+      };
+
+      rec.onend = () => {
+        isMicListening = false;
+        activeMicRec = null;
+        if (btn) {
+          btn.textContent = 'Falar (Mic)';
+          btn.style.background = '';
+          btn.style.borderColor = 'rgba(56,189,248,0.4)';
+          btn.style.color = '';
+        }
+      };
+
+      try {
+        rec.start();
+      } catch (e) {
+        showAlert('Não foi possível iniciar o microfone: ' + e.message, true);
+      }
+    }
+
+    async function chatWithGeneratedNpc(overrideText = null) {
       const c = generatedChars.find(x => x.id === selectedGenCharId);
       if (!c) return;
       const input = document.getElementById('genChatInput');
       const replyBox = document.getElementById('genChatReply');
-      const msg = (input?.value || '').trim() || 'Oi, qual é a sua história?';
-      if (replyBox) replyBox.textContent = 'Pensando...';
+      const msg = String(overrideText !== null ? overrideText : (input?.value || '')).trim() || 'Oi, qual é a sua história?';
+      if (!npcChatHistories[c.id]) npcChatHistories[c.id] = [];
+      const historySnapshot = npcChatHistories[c.id].slice(-8);
+      if (replyBox) {
+        replyBox.innerHTML += '<div style="margin-top:4px; color:#94a3b8;"><strong>Você:</strong> ' + escHtml(msg) + ' <em>(pensando...)</em></div>';
+        replyBox.scrollTop = replyBox.scrollHeight;
+      }
+      if (input) input.value = '';
       try {
         const res = await fetch('/api/characters/chat', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ characterId: c.id, message: msg, speak: true })
+          body: JSON.stringify({ characterId: c.id, message: msg, history: historySnapshot, speak: true })
         });
         const data = await res.json();
         if (data.ok) {
-          if (replyBox) replyBox.innerHTML = '<strong>' + escHtml(c.fullname) + ':</strong> "' + escHtml(data.reply) + '"';
-          if (input) input.value = '';
+          npcChatHistories[c.id].push({ role: 'user', text: msg });
+          npcChatHistories[c.id].push({ role: 'model', text: data.reply });
+          renderNpcChatHistory(c);
         } else {
           if (replyBox) replyBox.textContent = 'Erro: ' + data.error;
         }
@@ -2251,6 +2447,472 @@ function renderDashboardHtml() {
           renderSelectedCharacter();
         }
       } catch (e) {}
+    }
+
+    // ---------------------------------------------------------
+    // Mapa Interativo Build 42 (Canvas + Pan + Zoom + Pin)
+    // ---------------------------------------------------------
+    let pzMapData = null;
+    let pzMapLoading = false;
+    let pzMapCam = { x: 8500, y: 8000, scale: 0.055 };
+    let pzMapMarker = null; // { x, y, z, label }
+    let pzMapBound = false;
+    let pzMapZ = 0;
+    let pzZMeta = { minZ: -17, maxZ: 27, floorCounts: {} };
+    const pzRoomsCache = {};
+
+    async function ensurePzMapLoaded() {
+      if (pzMapData) {
+        resizeAndDrawPzMap();
+        return;
+      }
+      if (pzMapLoading) return;
+      pzMapLoading = true;
+      const infoEl = document.getElementById('mapClickedInfo');
+      if (infoEl && !pzMapMarker) infoEl.textContent = 'Carregando vetor e andares do mapa Build 42...';
+      try {
+        const [vRes, zRes] = await Promise.all([
+          fetch('/api/map/vector'),
+          fetch('/api/map/zlevels')
+        ]);
+        const data = await vRes.json();
+        const zData = await zRes.json();
+        if (zData.ok) {
+          pzZMeta = { minZ: zData.minZ ?? -17, maxZ: zData.maxZ ?? 27, floorCounts: zData.floorCounts || {} };
+        }
+        if (data.ok) {
+          pzMapData = data;
+          const jumpSel = document.getElementById('mapJumpCity');
+          if (jumpSel && Array.isArray(data.towns)) {
+            jumpSel.innerHTML = '<option value="">Ir para cidade...</option>' +
+              data.towns.map(t => '<option value="' + t.x + ',' + t.y + '">' + escHtml(t.name) + ' (' + t.x + ', ' + t.y + ')</option>').join('') +
+              '<option value="5578,12463,-17">Bunker Militar Secreto (Z=-17)</option>' +
+              '<option value="12640,1750,27">Edifício Bateman Louisville (Z=27)</option>';
+          }
+          if (!pzMapMarker && infoEl) {
+            infoEl.textContent = 'Clique no mapa para marcar um ponto vermelho (X, Y, Z=0).';
+          }
+          bindPzMapEvents();
+          resetPzMapView();
+        }
+      } catch (e) {
+        if (infoEl) infoEl.textContent = 'Erro ao carregar mapa: ' + e.message;
+      } finally {
+        pzMapLoading = false;
+      }
+    }
+
+    async function loadFloorRooms(z) {
+      const zi = Math.round(Number(z) || 0);
+      if (pzRoomsCache[zi]) return pzRoomsCache[zi];
+      try {
+        const res = await fetch('/api/map/floor?z=' + zi);
+        const d = await res.json();
+        if (d.ok && Array.isArray(d.rooms)) {
+          pzRoomsCache[zi] = d.rooms;
+          return d.rooms;
+        }
+      } catch (e) {}
+      return [];
+    }
+
+    async function setPzFloor(newZ) {
+      const clamped = Math.max(pzZMeta.minZ ?? -17, Math.min(pzZMeta.maxZ ?? 27, Math.round(newZ)));
+      pzMapZ = clamped;
+      const lbl = document.getElementById('mapFloorLabel');
+      if (lbl) {
+        lbl.textContent = 'Z=' + clamped;
+        lbl.style.color = clamped < 0 ? '#22d3ee' : (clamped > 0 ? '#fbbf24' : '#38bdf8');
+      }
+      await loadFloorRooms(clamped);
+      resizeAndDrawPzMap();
+      if (pzMapMarker) {
+        setMapMarker(pzMapMarker.x, pzMapMarker.y, true, clamped);
+      }
+    }
+
+    function changePzFloor(delta) {
+      setPzFloor(pzMapZ + delta);
+    }
+
+    function resetPzMapView() {
+      const canvas = document.getElementById('pzMapCanvas');
+      if (!canvas || !pzMapData) return;
+      const w = canvas.clientWidth || 900;
+      const h = canvas.clientHeight || 460;
+      const b = pzMapData.bounds || { minX: 0, minY: 0, maxX: 19800, maxY: 15900 };
+      const bw = Math.max(1, b.maxX - b.minX);
+      const bh = Math.max(1, b.maxY - b.minY);
+      pzMapCam.scale = Math.min(w / bw, h / bh) * 0.92;
+      pzMapCam.x = (b.minX + b.maxX) / 2;
+      pzMapCam.y = (b.minY + b.maxY) / 2;
+      resizeAndDrawPzMap();
+    }
+
+    function focusMapOn(wx, wy, zoomScale) {
+      pzMapCam.x = Number(wx) || 8500;
+      pzMapCam.y = Number(wy) || 8000;
+      if (zoomScale) pzMapCam.scale = zoomScale;
+      resizeAndDrawPzMap();
+    }
+
+    function jumpMapToSelectedCity() {
+      const v = document.getElementById('mapJumpCity')?.value;
+      if (!v) return;
+      const parts = v.split(',');
+      if (parts.length >= 2) {
+        const x = Number(parts[0]), y = Number(parts[1]);
+        const targetZ = parts.length >= 3 ? Number(parts[2]) : 0;
+        setPzFloor(targetZ);
+        focusMapOn(x, y, parts.length >= 3 ? 1.8 : 0.42);
+      }
+    }
+
+    async function setMapMarker(wx, wy, updateDraftSpawn = true, wz = null) {
+      const x = Math.round(wx);
+      const y = Math.round(wy);
+      const z = wz !== null ? Math.round(Number(wz) || 0) : pzMapZ;
+      pzMapMarker = { x, y, z, label: 'X=' + x + ', Y=' + y + ', Z=' + z };
+      resizeAndDrawPzMap();
+      const infoEl = document.getElementById('mapClickedInfo');
+      if (infoEl) infoEl.textContent = 'Ponto Vermelho: X=' + x + ', Y=' + y + ', Z=' + z + ' (consultando...)';
+      try {
+        const res = await fetch('/api/map/describe?x=' + x + '&y=' + y + '&z=' + z);
+        const d = await res.json();
+        if (d.ok) {
+          pzMapMarker.label = d.town + ' | ' + d.street + ' (' + x + ', ' + y + ', Z=' + z + ')';
+          if (infoEl) {
+            infoEl.textContent = 'Ponto Vermelho: X=' + x + ', Y=' + y + ', Z=' + z + ' — ' + d.town + ' · ' + d.street + ' [' + d.buildingLabel + ']';
+          }
+          if (updateDraftSpawn) {
+            if (!currentDraftMeta) currentDraftMeta = {};
+            currentDraftMeta.spawnLocation = {
+              town: d.town,
+              baseTown: d.baseTown,
+              street: d.street,
+              x, y, z,
+              buildingType: d.buildingLabel
+            };
+          }
+          resizeAndDrawPzMap();
+        }
+      } catch (e) {}
+    }
+
+    function bindPzMapEvents() {
+      const canvas = document.getElementById('pzMapCanvas');
+      if (!canvas || pzMapBound) return;
+      pzMapBound = true;
+
+      let dragging = false;
+      let startClientX = 0, startClientY = 0;
+      let startCamX = 0, startCamY = 0;
+      let maxMoved = 0;
+
+      const screenToWorld = (clientX, clientY) => {
+        const rect = canvas.getBoundingClientRect();
+        const sx = clientX - rect.left;
+        const sy = clientY - rect.top;
+        const wx = pzMapCam.x + (sx - rect.width / 2) / pzMapCam.scale;
+        const wy = pzMapCam.y + (sy - rect.height / 2) / pzMapCam.scale;
+        return { wx, wy, sx, sy, rect };
+      };
+
+      canvas.addEventListener('mousedown', (e) => {
+        if (e.button !== 0) return;
+        dragging = true;
+        startClientX = e.clientX;
+        startClientY = e.clientY;
+        startCamX = pzMapCam.x;
+        startCamY = pzMapCam.y;
+        maxMoved = 0;
+        canvas.style.cursor = 'grabbing';
+      });
+
+      window.addEventListener('mousemove', (e) => {
+        const hoverEl = document.getElementById('mapHoverCoord');
+        const rect = canvas.getBoundingClientRect();
+        if (hoverEl && e.clientX >= rect.left && e.clientX <= rect.right && e.clientY >= rect.top && e.clientY <= rect.bottom) {
+          const p = screenToWorld(e.clientX, e.clientY);
+          hoverEl.textContent = 'Cursor: X=' + Math.round(p.wx) + ', Y=' + Math.round(p.wy);
+        }
+        if (!dragging) return;
+        const dx = e.clientX - startClientX;
+        const dy = e.clientY - startClientY;
+        maxMoved = Math.max(maxMoved, Math.hypot(dx, dy));
+        pzMapCam.x = startCamX - dx / pzMapCam.scale;
+        pzMapCam.y = startCamY - dy / pzMapCam.scale;
+        resizeAndDrawPzMap();
+      });
+
+      window.addEventListener('mouseup', (e) => {
+        if (!dragging) return;
+        dragging = false;
+        canvas.style.cursor = 'grab';
+        if (maxMoved < 5) {
+          const rect = canvas.getBoundingClientRect();
+          if (e.clientX >= rect.left && e.clientX <= rect.right && e.clientY >= rect.top && e.clientY <= rect.bottom) {
+            const p = screenToWorld(e.clientX, e.clientY);
+            setMapMarker(p.wx, p.wy, true);
+          }
+        }
+      });
+
+      canvas.addEventListener('wheel', (e) => {
+        e.preventDefault();
+        const pBefore = screenToWorld(e.clientX, e.clientY);
+        const zoomFactor = e.deltaY < 0 ? 1.22 : (1 / 1.22);
+        const nextScale = Math.max(0.03, Math.min(14.0, pzMapCam.scale * zoomFactor));
+        pzMapCam.scale = nextScale;
+        pzMapCam.x = pBefore.wx - (pBefore.sx - pBefore.rect.width / 2) / nextScale;
+        pzMapCam.y = pBefore.wy - (pBefore.sy - pBefore.rect.height / 2) / nextScale;
+        resizeAndDrawPzMap();
+      }, { passive: false });
+
+      window.addEventListener('resize', resizeAndDrawPzMap);
+    }
+
+    function resizeAndDrawPzMap() {
+      const canvas = document.getElementById('pzMapCanvas');
+      if (!canvas || canvas.offsetParent === null) return;
+      const dpr = window.devicePixelRatio || 1;
+      const cw = canvas.clientWidth || 900;
+      const ch = canvas.clientHeight || 460;
+      if (canvas.width !== Math.round(cw * dpr) || canvas.height !== Math.round(ch * dpr)) {
+        canvas.width = Math.round(cw * dpr);
+        canvas.height = Math.round(ch * dpr);
+      }
+      const ctx = canvas.getContext('2d');
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+      // Fundo Knox Country
+      ctx.fillStyle = '#0c1614';
+      ctx.fillRect(0, 0, cw, ch);
+
+      if (!pzMapData) return;
+
+      const s = pzMapCam.scale;
+      const halfW = (cw / 2) / s;
+      const halfH = (ch / 2) / s;
+      const vMinX = pzMapCam.x - halfW;
+      const vMaxX = pzMapCam.x + halfW;
+      const vMinY = pzMapCam.y - halfH;
+      const vMaxY = pzMapCam.y + halfH;
+
+      const toSX = (wx) => (wx - pzMapCam.x) * s + cw / 2;
+      const toSY = (wy) => (wy - pzMapCam.y) * s + ch / 2;
+
+      // Grade de celulas (300x300) quando houver zoom medio
+      if (s >= 0.08) {
+        ctx.strokeStyle = 'rgba(255,255,255,0.04)';
+        ctx.lineWidth = 1;
+        const gx0 = Math.floor(vMinX / 300) * 300;
+        const gy0 = Math.floor(vMinY / 300) * 300;
+        ctx.beginPath();
+        for (let x = gx0; x <= vMaxX; x += 300) {
+          const sx = toSX(x);
+          ctx.moveTo(sx, 0); ctx.lineTo(sx, ch);
+        }
+        for (let y = gy0; y <= vMaxY; y += 300) {
+          const sy = toSY(y);
+          ctx.moveTo(0, sy); ctx.lineTo(cw, sy);
+        }
+        ctx.stroke();
+      }
+
+      // Rios e Agua (com stroke da mesma cor para eliminar frestas de 1px entre celulas)
+      ctx.fillStyle = '#153a5b';
+      ctx.strokeStyle = '#153a5b';
+      ctx.lineWidth = 1;
+      for (const poly of (pzMapData.water || [])) {
+        ctx.beginPath();
+        for (let i = 0; i < poly.length; i += 2) {
+          const sx = toSX(poly[i]);
+          const sy = toSY(poly[i + 1]);
+          if (i === 0) ctx.moveTo(sx, sy);
+          else ctx.lineTo(sx, sy);
+        }
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+      }
+
+      // Ruas locais (streets.xml) em zoom medio/alto
+      if (s >= 0.22 && Array.isArray(pzMapData.streetLines)) {
+        ctx.strokeStyle = 'rgba(71, 85, 105, 0.55)';
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        for (const st of pzMapData.streetLines) {
+          const pts = st[1];
+          if (!pts || pts.length < 4) continue;
+          ctx.lineWidth = Math.max(1.2, (st[0] || 8) * s * 0.65);
+          ctx.beginPath();
+          for (let i = 0; i < pts.length; i += 2) {
+            const sx = toSX(pts[i]);
+            const sy = toSY(pts[i + 1]);
+            if (i === 0) ctx.moveTo(sx, sy);
+            else ctx.lineTo(sx, sy);
+          }
+          ctx.stroke();
+        }
+      }
+
+      // Estradas e Ferrovias (Polygon vs LineString)
+      for (const r of (pzMapData.roads || [])) {
+        const t = r[0];
+        const pts = r[1];
+        const isLine = r[2] === 1;
+        if (s < 0.05 && t === 'l') continue;
+        const color = t === 'p' ? '#7c5f34' : (t === 'r' ? '#475569' : (t === 's' ? '#4b5563' : '#334155'));
+        ctx.beginPath();
+        for (let i = 0; i < pts.length; i += 2) {
+          const sx = toSX(pts[i]);
+          const sy = toSY(pts[i + 1]);
+          if (i === 0) ctx.moveTo(sx, sy);
+          else ctx.lineTo(sx, sy);
+        }
+        if (isLine) {
+          ctx.strokeStyle = color;
+          ctx.lineWidth = Math.max(1.5, 4 * s);
+          ctx.lineCap = 'round';
+          ctx.lineJoin = 'round';
+          ctx.stroke();
+        } else {
+          ctx.closePath();
+          ctx.fillStyle = color;
+          ctx.fill();
+        }
+      }
+
+      // Predios e Residencias (esmaecem quando visualizando poroes ou andares superiores)
+      const isGround = pzMapZ === 0;
+      for (const b of (pzMapData.buildings || [])) {
+        const bx = b[0], by = b[1], bw = b[2], bh = b[3], cat = b[4];
+        if (bx + bw < vMinX || bx > vMaxX || by + bh < vMinY || by > vMaxY) continue;
+        const sx = toSX(bx);
+        const sy = toSY(by);
+        const sw = Math.max(1.4, bw * s);
+        const sh = Math.max(1.4, bh * s);
+        if (isGround) {
+          ctx.fillStyle = cat === 0 ? '#d97706' : (cat === 1 ? '#38bdf8' : '#94a3b8');
+        } else {
+          ctx.fillStyle = 'rgba(148, 163, 184, 0.14)';
+        }
+        ctx.fillRect(sx, sy, sw, sh);
+      }
+
+      // Salas e Comodos do Andar Atual (pzMapZ)
+      const floorRooms = pzRoomsCache[pzMapZ] || [];
+      if (floorRooms.length > 0 && (pzMapZ !== 0 || s >= 0.45)) {
+        const roomFill = pzMapZ < 0 ? 'rgba(34, 211, 238, 0.55)' : (pzMapZ > 0 ? 'rgba(250, 204, 21, 0.52)' : 'rgba(251, 191, 36, 0.25)');
+        const roomStroke = pzMapZ < 0 ? '#67e8f9' : (pzMapZ > 0 ? '#fde047' : 'rgba(255,255,255,0.22)');
+        for (const rm of floorRooms) {
+          const rx = rm[0], ry = rm[1], rw = rm[2], rh = rm[3], rName = rm[4];
+          if (rx + rw < vMinX || rx > vMaxX || ry + rh < vMinY || ry > vMaxY) continue;
+          const sx = toSX(rx);
+          const sy = toSY(ry);
+          const sw = Math.max(pzMapZ !== 0 ? 4 : 1.5, rw * s);
+          const sh = Math.max(pzMapZ !== 0 ? 4 : 1.5, rh * s);
+          ctx.fillStyle = roomFill;
+          ctx.fillRect(sx, sy, sw, sh);
+          if (s >= 0.6) {
+            ctx.strokeStyle = roomStroke;
+            ctx.lineWidth = 1;
+            ctx.strokeRect(sx, sy, sw, sh);
+          }
+          if (s >= 2.2 && rName) {
+            ctx.font = '10px JetBrains Mono, monospace';
+            ctx.fillStyle = '#f8fafc';
+            ctx.textAlign = 'center';
+            ctx.fillText(rName, sx + sw / 2, sy + sh / 2 + 3);
+          }
+        }
+      }
+
+      // Nomes de Ruas (em zoom alto)
+      if (s >= 0.45) {
+        ctx.font = '11px Outfit, sans-serif';
+        ctx.fillStyle = 'rgba(226,232,240,0.72)';
+        ctx.textAlign = 'center';
+        for (const st of (pzMapData.streets || [])) {
+          if (st.x < vMinX || st.x > vMaxX || st.y < vMinY || st.y > vMaxY) continue;
+          ctx.fillText(st.name, toSX(st.x), toSY(st.y));
+        }
+      }
+
+      // Nomes das Cidades
+      ctx.font = '600 13px Outfit, sans-serif';
+      ctx.textAlign = 'center';
+      for (const t of (pzMapData.towns || [])) {
+        const sx = toSX(t.x);
+        const sy = toSY(t.y);
+        if (sx < -80 || sx > cw + 80 || sy < -30 || sy > ch + 30) continue;
+        ctx.fillStyle = 'rgba(0,0,0,0.65)';
+        ctx.fillText(t.name, sx + 1, sy + 1);
+        ctx.fillStyle = '#f8fafc';
+        ctx.fillText(t.name, sx, sy);
+      }
+
+      // Marcadores de NPCs Salvos (sempre visiveis em qualquer andar Z)
+      for (const c of generatedChars) {
+        if (!c.spawnLocation) continue;
+        const sx = toSX(c.spawnLocation.x);
+        const sy = toSY(c.spawnLocation.y);
+        if (sx < -20 || sx > cw + 20 || sy < -20 || sy > ch + 20) continue;
+        const cz = Number(c.spawnLocation.z ?? 0);
+        const sameZ = cz === pzMapZ;
+        ctx.beginPath();
+        ctx.arc(sx, sy, sameZ ? 4.5 : 5, 0, Math.PI * 2);
+        ctx.fillStyle = sameZ ? '#34d399' : '#22d3ee';
+        ctx.fill();
+        ctx.strokeStyle = sameZ ? '#064e3b' : '#ffffff';
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+        if (!sameZ && s >= 0.2) {
+          ctx.font = '600 10px JetBrains Mono, monospace';
+          ctx.fillStyle = '#67e8f9';
+          ctx.textAlign = 'left';
+          ctx.fillText('Z=' + cz, sx + 7, sy + 3);
+        }
+      }
+
+      // Marcador Vermelho do Clique / Spawn Atual (visivel mesmo quando Z != pzMapZ)
+      if (pzMapMarker) {
+        const mx = toSX(pzMapMarker.x);
+        const my = toSY(pzMapMarker.y);
+        const mz = Number(pzMapMarker.z ?? 0);
+        const diffZ = mz !== pzMapZ;
+
+        ctx.beginPath();
+        ctx.arc(mx, my, 13, 0, Math.PI * 2);
+        ctx.fillStyle = diffZ ? 'rgba(34, 211, 238, 0.22)' : 'rgba(239, 68, 68, 0.22)';
+        ctx.fill();
+        if (diffZ) {
+          ctx.save();
+          ctx.setLineDash([3, 3]);
+          ctx.strokeStyle = mz < 0 ? '#22d3ee' : '#fbbf24';
+          ctx.lineWidth = 1.5;
+          ctx.stroke();
+          ctx.restore();
+        }
+
+        ctx.beginPath();
+        ctx.arc(mx, my, 6, 0, Math.PI * 2);
+        ctx.fillStyle = '#ef4444';
+        ctx.fill();
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+
+        const coordTag = '(' + pzMapMarker.x + ', ' + pzMapMarker.y + ', Z=' + mz + ')';
+        ctx.font = '600 11px JetBrains Mono, monospace';
+        const tw = ctx.measureText(coordTag).width;
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.85)';
+        ctx.fillRect(mx + 8, my - 9, tw + 8, 17);
+        ctx.fillStyle = diffZ ? '#67e8f9' : '#fca5a5';
+        ctx.textAlign = 'left';
+        ctx.fillText(coordTag, mx + 12, my + 3);
+      }
     }
 
     loadConfig();

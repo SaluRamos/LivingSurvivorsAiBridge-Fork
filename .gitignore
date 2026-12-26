@@ -16,3 +16,5 @@ kokoro-tts/__pycache__/
 # Dados locais gerados em runtime
 generated-survivors.json
 pz-map-index.json
+pz-map-vector.json
+pz-map-zlevels.json

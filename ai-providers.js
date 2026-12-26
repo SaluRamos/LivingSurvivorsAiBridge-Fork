@@ -2065,7 +2065,7 @@ REGRAS ESTRITAS:
   return { ok: false, reason: "gemini_unavailable" };
 }
 
-async function callActiveLlmRaw(config, systemPrompt, userPrompt, temperature = 0.92, maxTokens = 750) {
+async function callActiveLlmRaw(config, systemPrompt, userPrompt, temperature = 0.92, maxTokens = 750, expectJson = false) {
   const provider = String(config?.provider || "lmstudio").toLowerCase();
 
   if (provider === "lmstudio") {
@@ -2161,21 +2161,39 @@ async function callActiveLlmRaw(config, systemPrompt, userPrompt, temperature = 
 
   if (provider === "gemini") {
     if (!config.geminiKey) throw new Error("Chave Gemini não configurada.");
-    const model = "gemini-2.5-flash";
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${config.geminiKey}`;
-    const res = await fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        systemInstruction: { parts: [{ text: systemPrompt }] },
-        contents: [{ role: "user", parts: [{ text: userPrompt }] }],
-        generationConfig: { temperature, maxOutputTokens: maxTokens, responseMimeType: "application/json" }
-      }),
-      signal: AbortSignal.timeout(20000)
-    });
-    if (!res.ok) throw new Error(`Gemini (${res.status}): ${(await res.text()).slice(0, 140)}`);
-    const json = await res.json();
-    return stripThinkBlocks(extractGeminiResponseText(json) || "");
+    const models = (typeof GEMINI_TEXT_MODELS !== "undefined" && Array.isArray(GEMINI_TEXT_MODELS) && GEMINI_TEXT_MODELS.length > 0)
+      ? GEMINI_TEXT_MODELS
+      : ["gemini-3.5-flash-lite", "gemini-flash-lite-latest", "gemini-3.5-flash", "gemini-flash-latest"];
+    let lastErr = null;
+    for (const model of models) {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${config.geminiKey}`;
+      const genCfg = { temperature, maxOutputTokens: maxTokens };
+      if (expectJson) genCfg.responseMimeType = "application/json";
+      try {
+        const res = await fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            systemInstruction: { parts: [{ text: systemPrompt }] },
+            contents: [{ role: "user", parts: [{ text: userPrompt }] }],
+            generationConfig: genCfg
+          }),
+          signal: AbortSignal.timeout(20000)
+        });
+        if (!res.ok) {
+          const errTxt = (await res.text()).slice(0, 180);
+          lastErr = new Error(`Gemini ${model} (${res.status}): ${errTxt}`);
+          if (res.status === 404 || res.status === 429 || res.status === 503) continue;
+          throw lastErr;
+        }
+        const json = await res.json();
+        const text = stripThinkBlocks(extractGeminiResponseText(json) || "");
+        if (text) return text;
+      } catch (e) {
+        lastErr = e;
+      }
+    }
+    throw lastErr || new Error("Nenhum modelo Gemini respondeu.");
   }
 
   throw new Error(`Provedor desconhecido: ${provider}`);
@@ -2185,14 +2203,32 @@ const { pickRandomResidence } = require("./map-data");
 
 const VALID_PT_KOKORO_VOICES = new Set(["pf_dora", "pm_alex", "pm_santa"]);
 
+const AGE_RANGE_BOUNDS = {
+  "0-12": [5, 12],
+  "12-18": [12, 18],
+  "18-25": [18, 25],
+  "25-35": [25, 35],
+  "35-50": [35, 50],
+  "50-65": [50, 65],
+  "65-90": [65, 90]
+};
+
 async function generateRandomCharacter(config, options = {}) {
   const theme = String(options.theme || "").trim();
   const requestedGender = String(options.gender || "random").toLowerCase();
+  const requestedAgeRange = String(options.ageRange || "random").trim();
   const requestedCity = String(options.city || "random").trim();
   const existingChars = Array.isArray(options.existingCharacters) ? options.existingCharacters : [];
   const seedHint = Math.floor(Math.random() * 1000000);
 
-  const residence = pickRandomResidence(requestedCity);
+  const bounds = AGE_RANGE_BOUNDS[requestedAgeRange] || null;
+  const minAge = bounds ? bounds[0] : 10;
+  const maxAge = bounds ? bounds[1] : 80;
+  const ageInstruction = bounds
+    ? `O personagem DEVE ter idade exatamente entre ${minAge} e ${maxAge} anos (e profissão/ocupação compatível com essa idade, ex: criança/estudante se menor de 18, aposentado se 65+).`
+    : "Escolha uma idade variada e realista (criança, jovem, adulto ou idoso).";
+
+  const residence = pickRandomResidence(requestedCity, options.z);
   const sameTownPeers = existingChars
     .filter(c => c && c.spawnLocation && (c.spawnLocation.baseTown === residence.baseTown || c.spawnLocation.town === residence.town))
     .slice(0, 4);
@@ -2202,29 +2238,29 @@ async function generateRandomCharacter(config, options = {}) {
 
   const peersContext = otherPeers.length > 0
     ? `\nSobreviventes já existentes na região (você PODE criar uma relação/história conectada com 0, 1 ou 2 deles se fizer sentido):\n` +
-      otherPeers.map(p => `- ID "${p.id}": ${p.fullname} (${p.age}a, ${p.profession}, local: ${p.spawnLocation?.town || "Knox County"}, ${p.spawnLocation?.street || ""})`).join("\n")
+      otherPeers.map(p => `- ID "${p.id}": ${p.fullname} (${p.age}a, ${p.profession}, local: ${p.spawnLocation?.town || "Knox Country"}, ${p.spawnLocation?.street || ""})`).join("\n")
     : "";
 
   const genderInstruction = requestedGender === "male"
-    ? "O personagem DEVE ser do gênero masculino (gender: \"male\")."
+    ? "O personagem DEVE ser do sexo masculino (gender: \"male\")."
     : (requestedGender === "female"
-      ? "O personagem DEVE ser do gênero feminino (gender: \"female\")."
-      : "Escolha aleatoriamente entre gênero masculino (\"male\") ou feminino (\"female\").");
+      ? "O personagem DEVE ser do sexo feminino (gender: \"female\")."
+      : "Escolha aleatoriamente entre sexo masculino (\"male\") ou feminino (\"female\").");
 
   const themeInstruction = theme && theme.toLowerCase() !== "aleatório" && theme.toLowerCase() !== "aleatorio"
     ? `Tema / Arquétipo desejado: "${theme}".`
     : "Crie um arquétipo totalmente original, variado e imprevisível (evite clichês repetidos).";
 
-  const systemPrompt = `Você é um escritor criativo especialista em Project Zomboid (Knox County, Kentucky, apocalipse zumbi de 1993).
+  const systemPrompt = `Você é um escritor criativo especialista em Project Zomboid (Knox Country, Kentucky, apocalipse zumbi de 1993).
 Gere um sobrevivente único e realista em PORTUGUÊS DO BRASIL, retornando APENAS um objeto JSON válido (sem texto antes ou depois, sem markdown).
-O personagem está abrigado em uma residência real localizada em: ${residence.town} (próximo à rua "${residence.street}", coordenadas X=${residence.x}, Y=${residence.y}).
+O personagem está abrigado em um local real (${residence.type || "Residência"}) localizado em: ${residence.town} (próximo à rua "${residence.street}", coordenadas X=${residence.x}, Y=${residence.y}, Z=${residence.z || 0}).
 O backstory DEVE mencionar naturalmente essa cidade (${residence.baseTown}) e/ou essa região/rua!
 Estrutura obrigatória do JSON:
 {
   "fullname": "Nome e Sobrenome realistas",
-  "age": 32,
+  "age": ${bounds ? Math.round((minAge + maxAge) / 2) : 32},
   "gender": "male" ou "female",
-  "profession": "Profissão antes do apocalipse",
+  "profession": "Profissão ou ocupação compatível com a idade",
   "personality": {
     "trait": "Traço principal em 2 a 4 palavras",
     "backstory": "História rica e específica de 3 a 5 frases sobre quem era antes do surto em ${residence.baseTown}, o que perdeu e como se abrigou nessa residência."
@@ -2249,13 +2285,14 @@ Estrutura obrigatória do JSON:
   const userPrompt = `Seed aleatória: #${seedHint}.
 Cidade/Local de Spawn: ${residence.town} (${residence.street}, X=${residence.x}, Y=${residence.y}).
 ${genderInstruction}
+${ageInstruction}
 ${themeInstruction}${peersContext}
 Responda exclusivamente com o JSON do personagem.`;
 
   let parsed = null;
   let lastParseErr = null;
   for (let attempt = 0; attempt < 2; attempt++) {
-    const raw = await callActiveLlmRaw(config, systemPrompt, userPrompt, attempt === 0 ? 0.88 : 0.65, 950);
+    const raw = await callActiveLlmRaw(config, systemPrompt, userPrompt, attempt === 0 ? 0.88 : 0.65, 950, true);
     const match = raw.match(/\{[\s\S]*\}/);
     if (!match) {
       lastParseErr = new Error("A IA não retornou um JSON válido para o personagem.");
@@ -2274,22 +2311,33 @@ Responda exclusivamente com o JSON do personagem.`;
   if (!parsed) {
     throw lastParseErr || new Error("Falha ao interpretar JSON do personagem.");
   }
-  const gender = String(parsed.gender || "").toLowerCase().startsWith("f") ? "female" : "male";
-  const age = Math.max(12, Math.min(82, Math.round(Number(parsed.age) || 30)));
+  const gender = requestedGender === "male"
+    ? "male"
+    : (requestedGender === "female"
+      ? "female"
+      : (String(parsed.gender || "").toLowerCase().startsWith("f") ? "female" : "male"));
+  let age = Math.round(Number(parsed.age) || Math.round((minAge + maxAge) / 2));
+  if (bounds) {
+    if (age < minAge || age > maxAge) {
+      age = minAge + Math.floor(Math.random() * (maxAge - minAge + 1));
+    }
+  } else {
+    age = Math.max(5, Math.min(90, age));
+  }
   const clampStat = (v, def) => Math.max(10, Math.min(95, Math.round(Number(v ?? def))));
 
   let kokoroVoice = String(parsed.kokoroVoice || "").trim();
-  if (!VALID_PT_KOKORO_VOICES.has(kokoroVoice)) {
-    if (gender === "female" || age <= 13) kokoroVoice = "pf_dora";
-    else if (age >= 42) kokoroVoice = "pm_santa";
+  if (!VALID_PT_KOKORO_VOICES.has(kokoroVoice) || gender === "female" || age <= 12) {
+    if (gender === "female" || age <= 12) kokoroVoice = "pf_dora";
+    else if (age >= 45) kokoroVoice = "pm_santa";
     else kokoroVoice = "pm_alex";
   }
 
   let pitchFactor = Number(parsed.pitchFactor);
-  if (!Number.isFinite(pitchFactor) || pitchFactor < 0.78 || pitchFactor > 1.30) {
-    if (age <= 13) pitchFactor = 1.18;
+  if (!Number.isFinite(pitchFactor) || pitchFactor < 0.78 || pitchFactor > 1.30 || age <= 12) {
+    if (age <= 12) pitchFactor = 1.20;
     else if (gender === "female") pitchFactor = 1.00;
-    else if (age >= 45) pitchFactor = 0.94;
+    else if (age >= 50) pitchFactor = 0.92;
     else pitchFactor = 1.00;
   }
 
