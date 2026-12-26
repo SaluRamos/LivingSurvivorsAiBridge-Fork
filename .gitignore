@@ -1,6 +1,18 @@
-# NUNCA envie suas chaves pessoais de API para o GitHub!
+# NUNCA envie chaves pessoais, ambientes virtuais ou modelos pesados para o GitHub!
 config.json
 node_modules/
 *.log
 *.wav
 *.pcm
+
+# Ambiente Python e modelos Kokoro-82M (baixados localmente)
+kokoro-tts/.venv/
+kokoro-tts/models/
+kokoro-tts/__pycache__/
+*.onnx
+*.bin
+*.gguf
+
+# Dados locais gerados em runtime
+generated-survivors.json
+pz-map-index.json

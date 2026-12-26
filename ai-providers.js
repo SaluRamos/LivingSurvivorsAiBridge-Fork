@@ -734,6 +734,67 @@ async function callGemini(config, survivor, message, history, questContext) {
   });
 
   let lastError = null;
+  if (isLmStudio) {
+    try {
+      const rawBase = String(config.lmstudioUrl || "http://127.0.0.1:1234").trim();
+      const baseUrl = rawBase.replace(/\/+$/, "").replace(/\/v1$/i, "");
+      const model = await resolveLMStudioModel(baseUrl, config.lmstudioModel);
+      const res = await fetch(`${baseUrl}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: model,
+          messages: [{ role: "user", content: prompt }],
+          temperature: 0.85,
+          max_tokens: 450,
+          stream: false
+        }),
+        signal: AbortSignal.timeout(15000)
+      });
+      if (res.ok) {
+        const json = await res.json();
+        const rawText = stripThinkBlocks(json.choices?.[0]?.message?.content);
+        const match = rawText.match(/\{[\s\S]*\}/);
+        if (match) {
+          const parsed = JSON.parse(match[0]);
+          const validIds = new Set([idA, idB]);
+          const rawTurns = Array.isArray(parsed.turns) ? parsed.turns : [];
+          const cleanTurns = [];
+          for (const t of rawTurns) {
+            if (!t || !validIds.has(String(t.speakerId || ""))) continue;
+            const cleanTxt = sanitizeSocialText(t.text);
+            if (cleanTxt.length < 3) continue;
+            cleanTurns.push({
+              speakerId: String(t.speakerId),
+              text: cleanTxt,
+              mood: String(t.mood || "HOPEFUL").toUpperCase()
+            });
+            if (cleanTurns.length >= 4) break;
+          }
+          if (cleanTurns.length >= 2) {
+            const clampDelta = (v) => Math.max(-8, Math.min(8, Math.round(Number(v) || 0)));
+            if (onLog) {
+              onLog("SOCIAL", `Diálogo espontâneo gerado (${nameA} <-> ${nameB} | ${cleanTurns.length} falas | LM Studio: ${model})`);
+            }
+            return {
+              ok: true,
+              topic: sanitizeSocialText(parsed.topic || evt.type || "conversa").slice(0, 48),
+              turns: cleanTurns,
+              affinityDelta: clampDelta(parsed.affinityDelta),
+              tensionDelta: clampDelta(parsed.tensionDelta),
+              memorySummary: sanitizeSocialText(parsed.memorySummary || `${nameA} e ${nameB} conversaram durante ${evt.type || "a jornada"}.`)
+            };
+          }
+        }
+      }
+    } catch (err) {
+      if (onLog) {
+        onLog("SOCIAL", `Aviso LM Studio social: ${err.message.slice(0, 80)}`);
+      }
+    }
+    return { ok: false, reason: "lmstudio_unavailable" };
+  }
+
   const now = Date.now();
   const deadline = now + 18000;
   const activeModels = GEMINI_TEXT_MODELS.filter((m) => (llmModelCooldownUntil.get(m) || 0) <= now);
@@ -882,6 +943,77 @@ async function callOllama(config, survivor, message, history, questContext) {
 
   const json = await res.json();
   const rawText = json.message?.content;
+  return parseAIResponse(rawText);
+}
+
+async function resolveLMStudioModel(baseUrl, configuredModel) {
+  const explicit = String(configuredModel || "").trim();
+  if (explicit && explicit.toLowerCase() !== "auto") {
+    return explicit;
+  }
+  try {
+    const res = await fetch(`${baseUrl}/v1/models`, {
+      method: "GET",
+      signal: AbortSignal.timeout(2500)
+    });
+    if (res.ok) {
+      const json = await res.json();
+      const models = Array.isArray(json?.data) ? json.data : [];
+      const chatModel = models.find((m) => m?.id && !String(m.id).toLowerCase().includes("embed"));
+      if (chatModel?.id) return chatModel.id;
+      if (models[0]?.id) return models[0].id;
+    }
+  } catch (e) {}
+  return "local-model";
+}
+
+function stripThinkBlocks(text) {
+  return String(text || "").replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
+}
+
+async function callLMStudio(config, survivor, message, history, questContext) {
+  const rawBase = String(config.lmstudioUrl || "http://127.0.0.1:1234").trim();
+  const baseUrl = rawBase.replace(/\/+$/, "").replace(/\/v1$/i, "");
+  const model = await resolveLMStudioModel(baseUrl, config.lmstudioModel);
+  const url = `${baseUrl}/v1/chat/completions`;
+
+  const playerLang = detectPlayerLanguage(message);
+  const systemPrompt = buildSystemPrompt(survivor, questContext, playerLang);
+  const messages = [{ role: "system", content: systemPrompt }];
+  if (Array.isArray(history)) {
+    for (const h of history) {
+      if (h && typeof h.text === "string" && h.text.trim().length > 0) {
+        messages.push({
+          role: h.role === "user" ? "user" : "assistant",
+          content: h.text
+        });
+      }
+    }
+  }
+  messages.push({ role: "user", content: message });
+
+  const body = {
+    model: model,
+    messages: messages,
+    temperature: 0.72,
+    max_tokens: 420,
+    stream: false
+  };
+
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(25000)
+  });
+
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`Erro LM Studio (${res.status}): ${errText.slice(0, 180)}`);
+  }
+
+  const json = await res.json();
+  const rawText = stripThinkBlocks(json.choices?.[0]?.message?.content);
   return parseAIResponse(rawText);
 }
 
@@ -1406,6 +1538,9 @@ async function generateDialogue(config, survivor, message, history, questContext
       case "ollama":
         result = await callOllama(config, survivor, message, history, questContext);
         break;
+      case "lmstudio":
+        result = await callLMStudio(config, survivor, message, history, questContext);
+        break;
       case "openai":
         result = await callOpenAI(config, survivor, message, history, questContext);
         break;
@@ -1548,7 +1683,68 @@ Formato JSON obrigatório:
 
     let lastErr = null;
     const keys = parseGeminiKeys(config.geminiKey);
-    const now = Date.now();
+    if (isLmStudio) {
+    try {
+      const rawBase = String(config.lmstudioUrl || "http://127.0.0.1:1234").trim();
+      const baseUrl = rawBase.replace(/\/+$/, "").replace(/\/v1$/i, "");
+      const model = await resolveLMStudioModel(baseUrl, config.lmstudioModel);
+      const res = await fetch(`${baseUrl}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: model,
+          messages: [{ role: "user", content: prompt }],
+          temperature: 0.85,
+          max_tokens: 450,
+          stream: false
+        }),
+        signal: AbortSignal.timeout(15000)
+      });
+      if (res.ok) {
+        const json = await res.json();
+        const rawText = stripThinkBlocks(json.choices?.[0]?.message?.content);
+        const match = rawText.match(/\{[\s\S]*\}/);
+        if (match) {
+          const parsed = JSON.parse(match[0]);
+          const validIds = new Set([idA, idB]);
+          const rawTurns = Array.isArray(parsed.turns) ? parsed.turns : [];
+          const cleanTurns = [];
+          for (const t of rawTurns) {
+            if (!t || !validIds.has(String(t.speakerId || ""))) continue;
+            const cleanTxt = sanitizeSocialText(t.text);
+            if (cleanTxt.length < 3) continue;
+            cleanTurns.push({
+              speakerId: String(t.speakerId),
+              text: cleanTxt,
+              mood: String(t.mood || "HOPEFUL").toUpperCase()
+            });
+            if (cleanTurns.length >= 4) break;
+          }
+          if (cleanTurns.length >= 2) {
+            const clampDelta = (v) => Math.max(-8, Math.min(8, Math.round(Number(v) || 0)));
+            if (onLog) {
+              onLog("SOCIAL", `Diálogo espontâneo gerado (${nameA} <-> ${nameB} | ${cleanTurns.length} falas | LM Studio: ${model})`);
+            }
+            return {
+              ok: true,
+              topic: sanitizeSocialText(parsed.topic || evt.type || "conversa").slice(0, 48),
+              turns: cleanTurns,
+              affinityDelta: clampDelta(parsed.affinityDelta),
+              tensionDelta: clampDelta(parsed.tensionDelta),
+              memorySummary: sanitizeSocialText(parsed.memorySummary || `${nameA} e ${nameB} conversaram durante ${evt.type || "a jornada"}.`)
+            };
+          }
+        }
+      }
+    } catch (err) {
+      if (onLog) {
+        onLog("SOCIAL", `Aviso LM Studio social: ${err.message.slice(0, 80)}`);
+      }
+    }
+    return { ok: false, reason: "lmstudio_unavailable" };
+  }
+
+  const now = Date.now();
     const deadline = now + 25000;
     const activeVoiceModels = GEMINI_VOICE_MODELS.filter((m) => (llmModelCooldownUntil.get(m) || 0) <= now);
     const modelsToTry = activeVoiceModels.length > 0 ? activeVoiceModels : GEMINI_VOICE_MODELS;
@@ -1682,8 +1878,9 @@ function sanitizeSocialText(str) {
 }
 
 async function generateSocialDialogue(config, socialPayload, onLog = null) {
+  const isLmStudio = String(config?.provider || "").toLowerCase() === "lmstudio";
   const keys = parseGeminiKeys(config?.geminiKey);
-  if (!keys || keys.length === 0) {
+  if (!isLmStudio && (!keys || keys.length === 0)) {
     return { ok: false, reason: "no_gemini_key" };
   }
 
@@ -1734,6 +1931,67 @@ REGRAS ESTRITAS:
   "tensionDelta": 0,
   "memorySummary": "Resumo em 1 frase curta do que aconteceu nesta conversa."
 }`;
+
+  if (isLmStudio) {
+    try {
+      const rawBase = String(config.lmstudioUrl || "http://127.0.0.1:1234").trim();
+      const baseUrl = rawBase.replace(/\/+$/, "").replace(/\/v1$/i, "");
+      const model = await resolveLMStudioModel(baseUrl, config.lmstudioModel);
+      const res = await fetch(`${baseUrl}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: model,
+          messages: [{ role: "user", content: prompt }],
+          temperature: 0.85,
+          max_tokens: 450,
+          stream: false
+        }),
+        signal: AbortSignal.timeout(15000)
+      });
+      if (res.ok) {
+        const json = await res.json();
+        const rawText = stripThinkBlocks(json.choices?.[0]?.message?.content);
+        const match = rawText.match(/\{[\s\S]*\}/);
+        if (match) {
+          const parsed = JSON.parse(match[0]);
+          const validIds = new Set([idA, idB]);
+          const rawTurns = Array.isArray(parsed.turns) ? parsed.turns : [];
+          const cleanTurns = [];
+          for (const t of rawTurns) {
+            if (!t || !validIds.has(String(t.speakerId || ""))) continue;
+            const cleanTxt = sanitizeSocialText(t.text);
+            if (cleanTxt.length < 3) continue;
+            cleanTurns.push({
+              speakerId: String(t.speakerId),
+              text: cleanTxt,
+              mood: String(t.mood || "HOPEFUL").toUpperCase()
+            });
+            if (cleanTurns.length >= 4) break;
+          }
+          if (cleanTurns.length >= 2) {
+            const clampDelta = (v) => Math.max(-8, Math.min(8, Math.round(Number(v) || 0)));
+            if (onLog) {
+              onLog("SOCIAL", `Diálogo espontâneo gerado (${nameA} <-> ${nameB} | ${cleanTurns.length} falas | LM Studio: ${model})`);
+            }
+            return {
+              ok: true,
+              topic: sanitizeSocialText(parsed.topic || evt.type || "conversa").slice(0, 48),
+              turns: cleanTurns,
+              affinityDelta: clampDelta(parsed.affinityDelta),
+              tensionDelta: clampDelta(parsed.tensionDelta),
+              memorySummary: sanitizeSocialText(parsed.memorySummary || `${nameA} e ${nameB} conversaram durante ${evt.type || "a jornada"}.`)
+            };
+          }
+        }
+      }
+    } catch (err) {
+      if (onLog) {
+        onLog("SOCIAL", `Aviso LM Studio social: ${err.message.slice(0, 80)}`);
+      }
+    }
+    return { ok: false, reason: "lmstudio_unavailable" };
+  }
 
   const now = Date.now();
   const activeModels = GEMINI_TEXT_MODELS.filter((m) => (llmModelCooldownUntil.get(m) || 0) <= now);
@@ -1807,10 +2065,292 @@ REGRAS ESTRITAS:
   return { ok: false, reason: "gemini_unavailable" };
 }
 
+async function callActiveLlmRaw(config, systemPrompt, userPrompt, temperature = 0.92, maxTokens = 750) {
+  const provider = String(config?.provider || "lmstudio").toLowerCase();
+
+  if (provider === "lmstudio") {
+    const rawBase = String(config.lmstudioUrl || "http://127.0.0.1:1234").trim();
+    const baseUrl = rawBase.replace(/\/+$/, "").replace(/\/v1$/i, "");
+    const model = await resolveLMStudioModel(baseUrl, config.lmstudioModel);
+    const res = await fetch(`${baseUrl}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model,
+        messages: [
+          { role: "system", content: systemPrompt },
+          { role: "user", content: userPrompt }
+        ],
+        temperature,
+        max_tokens: maxTokens,
+        stream: false
+      }),
+      signal: AbortSignal.timeout(30000)
+    });
+    if (!res.ok) throw new Error(`LM Studio (${res.status}): ${(await res.text()).slice(0, 140)}`);
+    const json = await res.json();
+    return stripThinkBlocks(json.choices?.[0]?.message?.content || "");
+  }
+
+  if (provider === "ollama") {
+    const baseUrl = String(config.ollamaUrl || "http://127.0.0.1:11434").replace(/\/+$/, "");
+    const model = config.ollamaModel || "llama3";
+    const res = await fetch(`${baseUrl}/api/chat`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model,
+        messages: [
+          { role: "system", content: systemPrompt },
+          { role: "user", content: userPrompt }
+        ],
+        stream: false,
+        format: "json",
+        options: { temperature }
+      }),
+      signal: AbortSignal.timeout(30000)
+    });
+    if (!res.ok) throw new Error(`Ollama (${res.status}): ${(await res.text()).slice(0, 140)}`);
+    const json = await res.json();
+    return stripThinkBlocks(json.message?.content || "");
+  }
+
+  if (provider === "groq") {
+    if (!config.groqKey) throw new Error("Chave Groq não configurada.");
+    const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+      method: "POST",
+      headers: { "Authorization": `Bearer ${config.groqKey}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "llama-3.3-70b-versatile",
+        messages: [
+          { role: "system", content: systemPrompt },
+          { role: "user", content: userPrompt }
+        ],
+        temperature,
+        max_tokens: maxTokens,
+        response_format: { type: "json_object" }
+      }),
+      signal: AbortSignal.timeout(20000)
+    });
+    if (!res.ok) throw new Error(`Groq (${res.status}): ${(await res.text()).slice(0, 140)}`);
+    const json = await res.json();
+    return stripThinkBlocks(json.choices?.[0]?.message?.content || "");
+  }
+
+  if (provider === "openai") {
+    if (!config.openaiKey) throw new Error("Chave OpenAI não configurada.");
+    const res = await fetch("https://api.openai.com/v1/chat/completions", {
+      method: "POST",
+      headers: { "Authorization": `Bearer ${config.openaiKey}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "gpt-4o-mini",
+        messages: [
+          { role: "system", content: systemPrompt },
+          { role: "user", content: userPrompt }
+        ],
+        temperature,
+        max_tokens: maxTokens,
+        response_format: { type: "json_object" }
+      }),
+      signal: AbortSignal.timeout(20000)
+    });
+    if (!res.ok) throw new Error(`OpenAI (${res.status}): ${(await res.text()).slice(0, 140)}`);
+    const json = await res.json();
+    return stripThinkBlocks(json.choices?.[0]?.message?.content || "");
+  }
+
+  if (provider === "gemini") {
+    if (!config.geminiKey) throw new Error("Chave Gemini não configurada.");
+    const model = "gemini-2.5-flash";
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${config.geminiKey}`;
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: systemPrompt }] },
+        contents: [{ role: "user", parts: [{ text: userPrompt }] }],
+        generationConfig: { temperature, maxOutputTokens: maxTokens, responseMimeType: "application/json" }
+      }),
+      signal: AbortSignal.timeout(20000)
+    });
+    if (!res.ok) throw new Error(`Gemini (${res.status}): ${(await res.text()).slice(0, 140)}`);
+    const json = await res.json();
+    return stripThinkBlocks(extractGeminiResponseText(json) || "");
+  }
+
+  throw new Error(`Provedor desconhecido: ${provider}`);
+}
+
+const { pickRandomResidence } = require("./map-data");
+
+const VALID_PT_KOKORO_VOICES = new Set(["pf_dora", "pm_alex", "pm_santa"]);
+
+async function generateRandomCharacter(config, options = {}) {
+  const theme = String(options.theme || "").trim();
+  const requestedGender = String(options.gender || "random").toLowerCase();
+  const requestedCity = String(options.city || "random").trim();
+  const existingChars = Array.isArray(options.existingCharacters) ? options.existingCharacters : [];
+  const seedHint = Math.floor(Math.random() * 1000000);
+
+  const residence = pickRandomResidence(requestedCity);
+  const sameTownPeers = existingChars
+    .filter(c => c && c.spawnLocation && (c.spawnLocation.baseTown === residence.baseTown || c.spawnLocation.town === residence.town))
+    .slice(0, 4);
+  const otherPeers = sameTownPeers.length > 0
+    ? sameTownPeers
+    : existingChars.slice(0, 3);
+
+  const peersContext = otherPeers.length > 0
+    ? `\nSobreviventes já existentes na região (você PODE criar uma relação/história conectada com 0, 1 ou 2 deles se fizer sentido):\n` +
+      otherPeers.map(p => `- ID "${p.id}": ${p.fullname} (${p.age}a, ${p.profession}, local: ${p.spawnLocation?.town || "Knox County"}, ${p.spawnLocation?.street || ""})`).join("\n")
+    : "";
+
+  const genderInstruction = requestedGender === "male"
+    ? "O personagem DEVE ser do gênero masculino (gender: \"male\")."
+    : (requestedGender === "female"
+      ? "O personagem DEVE ser do gênero feminino (gender: \"female\")."
+      : "Escolha aleatoriamente entre gênero masculino (\"male\") ou feminino (\"female\").");
+
+  const themeInstruction = theme && theme.toLowerCase() !== "aleatório" && theme.toLowerCase() !== "aleatorio"
+    ? `Tema / Arquétipo desejado: "${theme}".`
+    : "Crie um arquétipo totalmente original, variado e imprevisível (evite clichês repetidos).";
+
+  const systemPrompt = `Você é um escritor criativo especialista em Project Zomboid (Knox County, Kentucky, apocalipse zumbi de 1993).
+Gere um sobrevivente único e realista em PORTUGUÊS DO BRASIL, retornando APENAS um objeto JSON válido (sem texto antes ou depois, sem markdown).
+O personagem está abrigado em uma residência real localizada em: ${residence.town} (próximo à rua "${residence.street}", coordenadas X=${residence.x}, Y=${residence.y}).
+O backstory DEVE mencionar naturalmente essa cidade (${residence.baseTown}) e/ou essa região/rua!
+Estrutura obrigatória do JSON:
+{
+  "fullname": "Nome e Sobrenome realistas",
+  "age": 32,
+  "gender": "male" ou "female",
+  "profession": "Profissão antes do apocalipse",
+  "personality": {
+    "trait": "Traço principal em 2 a 4 palavras",
+    "backstory": "História rica e específica de 3 a 5 frases sobre quem era antes do surto em ${residence.baseTown}, o que perdeu e como se abrigou nessa residência."
+  },
+  "psychology": {
+    "values": "Valores morais, medos profundos e limites do que aceita ou recusa fazer.",
+    "stubbornness": 0 a 100,
+    "empathy": 0 a 100,
+    "courage": 0 a 100,
+    "independence": 0 a 100
+  },
+  "appearance": "Descrição curta da aparência e roupas gastas",
+  "quirk": "Uma mania, tique verbal ou hábito marcante",
+  "relationships": [
+    { "targetId": "ID de outro NPC existente (opcional)", "targetName": "Nome", "relation": "Como se conhecem ou o que aconteceu entre eles" }
+  ],
+  "kokoroVoice": "pf_dora" (para mulher/criança) ou "pm_alex" (homem jovem/adulto) ou "pm_santa" (homem maduro/grave),
+  "pitchFactor": 0.90 a 1.18,
+  "greeting": "Uma frase falada em primeira pessoa de 1 a 2 sentenças ao encontrar o jogador pela primeira vez."
+}`;
+
+  const userPrompt = `Seed aleatória: #${seedHint}.
+Cidade/Local de Spawn: ${residence.town} (${residence.street}, X=${residence.x}, Y=${residence.y}).
+${genderInstruction}
+${themeInstruction}${peersContext}
+Responda exclusivamente com o JSON do personagem.`;
+
+  let parsed = null;
+  let lastParseErr = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const raw = await callActiveLlmRaw(config, systemPrompt, userPrompt, attempt === 0 ? 0.88 : 0.65, 950);
+    const match = raw.match(/\{[\s\S]*\}/);
+    if (!match) {
+      lastParseErr = new Error("A IA não retornou um JSON válido para o personagem.");
+      continue;
+    }
+    const cleaned = match[0]
+      .replace(/,\s*([}\]])/g, "$1")
+      .replace(/[\u0000-\u0019]+/g, " ");
+    try {
+      parsed = JSON.parse(cleaned);
+      break;
+    } catch (e) {
+      lastParseErr = e;
+    }
+  }
+  if (!parsed) {
+    throw lastParseErr || new Error("Falha ao interpretar JSON do personagem.");
+  }
+  const gender = String(parsed.gender || "").toLowerCase().startsWith("f") ? "female" : "male";
+  const age = Math.max(12, Math.min(82, Math.round(Number(parsed.age) || 30)));
+  const clampStat = (v, def) => Math.max(10, Math.min(95, Math.round(Number(v ?? def))));
+
+  let kokoroVoice = String(parsed.kokoroVoice || "").trim();
+  if (!VALID_PT_KOKORO_VOICES.has(kokoroVoice)) {
+    if (gender === "female" || age <= 13) kokoroVoice = "pf_dora";
+    else if (age >= 42) kokoroVoice = "pm_santa";
+    else kokoroVoice = "pm_alex";
+  }
+
+  let pitchFactor = Number(parsed.pitchFactor);
+  if (!Number.isFinite(pitchFactor) || pitchFactor < 0.78 || pitchFactor > 1.30) {
+    if (age <= 13) pitchFactor = 1.18;
+    else if (gender === "female") pitchFactor = 1.00;
+    else if (age >= 45) pitchFactor = 0.94;
+    else pitchFactor = 1.00;
+  }
+
+  const validPeerIds = new Set(otherPeers.map(p => p.id));
+  const relationships = Array.isArray(parsed.relationships)
+    ? parsed.relationships
+        .filter(r => r && r.relation && (!r.targetId || validPeerIds.has(String(r.targetId)) || String(r.targetName || "").trim()))
+        .slice(0, 3)
+        .map(r => ({
+          targetId: r.targetId ? String(r.targetId) : "",
+          targetName: String(r.targetName || "").trim(),
+          relation: String(r.relation || "").trim()
+        }))
+    : [];
+
+  const id = `gen_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+  return {
+    id,
+    fullname: String(parsed.fullname || "Sobrevivente Desconhecido").trim(),
+    age,
+    gender,
+    profession: String(parsed.profession || "Sobrevivente").trim(),
+    personality: {
+      trait: String(parsed.personality?.trait || "Cauteloso e pragmático").trim(),
+      backstory: String(parsed.personality?.backstory || `Sobreviveu aos primeiros dias em ${residence.baseTown}.`).trim()
+    },
+    psychology: {
+      values: String(parsed.psychology?.values || "Valoriza lealdade e sobrevivência.").trim(),
+      stubbornness: clampStat(parsed.psychology?.stubbornness, 55),
+      empathy: clampStat(parsed.psychology?.empathy, 60),
+      courage: clampStat(parsed.psychology?.courage, 55),
+      independence: clampStat(parsed.psychology?.independence, 65)
+    },
+    appearance: String(parsed.appearance || "Roupas gastas de Knox County.").trim(),
+    quirk: String(parsed.quirk || "Observa todas as saídas antes de falar.").trim(),
+    spawnLocation: {
+      town: residence.town,
+      baseTown: residence.baseTown,
+      street: residence.street,
+      x: residence.x,
+      y: residence.y,
+      z: residence.z || 0,
+      buildingType: residence.type || "Residential"
+    },
+    relationships,
+    kokoroVoice,
+    pitchFactor: Math.round(pitchFactor * 100) / 100,
+    greeting: String(parsed.greeting || "Ei, abaixa essa arma... você ainda respira, né?").trim(),
+    needs: { hunger: 30, thirst: 28, fatigue: 35, health: 95 },
+    trust: 50,
+    state: { currentOrder: "Aguardando" },
+    createdAt: new Date().toISOString(),
+    providerUsed: String(config?.provider || "lmstudio").toUpperCase()
+  };
+}
+
 module.exports = {
   generateDialogue,
   generateVoiceDialogue,
   generateSocialDialogue,
+  generateRandomCharacter,
   buildSystemPrompt,
   parseAIResponse,
   getOfflineSurvivorFallback

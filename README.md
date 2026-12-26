@@ -1,35 +1,41 @@
-# Living Survivors AI — Bridge Server (IA + Voz para Project Zomboid Build 42)
+# Living Survivors AI — Bridge Server (Fork)
 
-Este é o servidor local gratuito que conecta o mod **Living Survivors AI** (da Steam Workshop) à Inteligência Artificial (**Google Gemini** — com plano gratuito!) e ao motor de **vozes exclusivas** dos personagens.
+Servidor local para conectar o mod **Living Survivors AI** (Project Zomboid Build 42) a modelos de IA locais e em nuvem, com síntese de voz neural em tempo real, indexação de mapa Build 42 e gerador infinito de personagens.
 
----
-
-## Como Instalar e Usar (Passo a Passo Rápido)
-
-### 1. Instale o Node.js (apenas na primeira vez)
-Baixe e instale a versão **LTS** gratuita em: https://nodejs.org/
-
-### 2. Crie sua chave gratuita da API Gemini
-1. Acesse: https://aistudio.google.com/apikey
-2. Faça login com sua conta Google e clique em **"Create API Key"**.
-3. Copie a chave gerada (ela é gratuita e fica salva **somente no seu PC**).
-
-### 3. Inicie o servidor antes de abrir o Project Zomboid
-1. Extraia este ZIP em qualquer pasta do seu computador.
-2. Dê clique duplo em **`iniciar_servidor.bat`**.
-3. O navegador abrirá automaticamente em `http://localhost:3000`.
-4. Cole sua chave da API Gemini no painel e clique em **Salvar**.
-5. Mantenha a janela preta do servidor aberta enquanto joga Project Zomboid!
+Repositório: `SaluRamos/LivingSurvivorsAiBridge-Fork`
 
 ---
 
-## Controles no Jogo
-- **Tecla `[K]`**: Abrir / Fechar o Walkie-Talkie
-- **Tecla `[V]`**: Falar pelo microfone com o NPC (aperte para começar, aperte de novo para enviar)
-- **Botão `Falar c/ Todos`** (ou clique direito no mundo): Dar ordens táticas para todos os aliados próximos (até 18m)
+## Principais Recursos deste Fork
+
+- **Suporte nativo ao LM Studio (Local)**:
+  - Conecta em `http://127.0.0.1:1234` (API compatível com OpenAI rodando 100% na sua GPU local).
+  - Seletor de **Placa de Vídeo (GPU)** e modelo `.gguf` na interface web (`lmstudio-gpu.js` / `llama-server` na porta `1235`).
+- **Voz Neural Local com Kokoro-82M (`kokoro-tts/`)**:
+  - 54 vozes neurais locais em `127.0.0.1:8880` (`kokoro_server.py` + `kokoro-onnx`), integradas ao pipeline de áudio presencial e filtro de Walkie-Talkie (`102.2 MHz`).
+  - **Aba Testador de Vozes (Kokoro)** na interface web para testar todas as 54 vozes, perfis de personagens, idiomas, pitch, velocidade e frases customizadas.
+- **Gerador de Personagens Infinitos (LLM)**:
+  - Gera sobreviventes completos (nome, idade, profissão, traço, backstory, psicologia, aparência, mania, voz Kokoro e saudação) usando o provedor de IA ativo.
+- **Indexação Oficial do Mapa Build 42 (`map-data.js`)**:
+  - Lê `worldmap.xml`, `streets.xml` e `worldmap-annotations.lua` da instalação local do Project Zomboid para posicionar NPCs em residências reais das 12 cidades de Knox County e criar relações/histórias entre NPCs da mesma região.
+
+---
+
+## Como Instalar e Usar
+
+### 1. Pré-requisitos
+- **Node.js LTS** (https://nodejs.org/)
+- **Project Zomboid Build 42**
+- Opcional para IA 100% local: **LM Studio** (com um modelo GGUF carregado) ou **Ollama**
+- Opcional para voz neural local: **Python 3.10+** em `kokoro-tts/.venv` com `kokoro-onnx` e os arquivos `kokoro-v1.0.onnx` e `voices-v1.0.bin` dentro de `kokoro-tts/models/`
+
+### 2. Iniciar o Servidor
+1. Execute **`iniciar_servidor.bat`**.
+2. Abra **`http://localhost:3000`** no navegador.
+3. Escolha o provedor de IA no dropdown (**LM Studio**, **Ollama**, **Google Gemini**, **Groq** ou **OpenAI**) e clique em **Salvar Configuração**.
 
 ---
 
 ## Privacidade e Segurança
-- Sua chave de API fica salva **apenas localmente** em `config.json` no seu computador.
-- Este servidor roda 100% em `localhost` (seu próprio PC) e não envia seus dados para terceiros.
+- Chaves de API e configurações locais ficam salvas apenas em `config.json` (ignorado pelo `.gitignore`).
+- Os modelos `.onnx`, `.bin`, `.gguf` e o ambiente Python `.venv` também são ignorados no Git.

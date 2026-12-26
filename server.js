@@ -39,12 +39,32 @@
 const http = require("http");
 const fs = require("fs");
 const path = require("path");
-const { generateDialogue, generateVoiceDialogue, generateSocialDialogue } = require("./ai-providers");
+const { spawn } = require("child_process");
+const { generateDialogue, generateVoiceDialogue, generateSocialDialogue, generateRandomCharacter } = require("./ai-providers");
 const { audioIO, enhanceCapturedMicWav } = require("./audio-io");
 const { speakElenaReply } = require("./voice-engine");
 const { startBackgroundVisionRefresh } = require("./screen-vision");
+const lmGpu = require("./lmstudio-gpu");
+const { getMapIndex } = require("./map-data");
 
 const CONFIG_FILE = path.join(__dirname, "config.json");
+const GENERATED_CHARS_FILE = path.join(__dirname, "generated-survivors.json");
+
+function loadGeneratedCharacters() {
+  try {
+    if (fs.existsSync(GENERATED_CHARS_FILE)) {
+      const data = JSON.parse(fs.readFileSync(GENERATED_CHARS_FILE, "utf8"));
+      if (Array.isArray(data)) return data;
+    }
+  } catch (e) {}
+  return [];
+}
+
+function saveGeneratedCharacters(list) {
+  try {
+    fs.writeFileSync(GENERATED_CHARS_FILE, JSON.stringify(list, null, 2), "utf8");
+  } catch (e) {}
+}
 let config = {
   provider: "gemini",
   geminiKey: "",
@@ -52,6 +72,12 @@ let config = {
   openaiKey: "",
   ollamaUrl: "http://127.0.0.1:11434",
   ollamaModel: "llama3:latest",
+  lmstudioUrl: "http://127.0.0.1:1234",
+  lmstudioModel: "auto",
+  lmstudioGpu: "app",
+  lmstudioGgufPath: "",
+  ttsProvider: "kokoro",
+  kokoroUrl: "http://127.0.0.1:8880",
   voiceVolume: 1.5,
   port: 3000
 };
@@ -720,6 +746,65 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  // API: LM Studio GPUs & Modelos GGUF locais
+  if (url.pathname === "/api/lmstudio/devices" && req.method === "GET") {
+    const devRes = await lmGpu.listDevices();
+    const models = lmGpu.listLocalGgufModels();
+    res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+    res.end(JSON.stringify({
+      ...devRes,
+      models,
+      selectedGpu: config.lmstudioGpu || "app",
+      selectedGgufPath: config.lmstudioGgufPath || "",
+      managed: lmGpu.getManagedInfo()
+    }));
+    return;
+  }
+
+  if (url.pathname === "/api/lmstudio/gpu" && req.method === "POST") {
+    let body = "";
+    req.on("data", chunk => body += chunk);
+    req.on("end", async () => {
+      try {
+        const data = JSON.parse(body || "{}");
+        const deviceId = String(data.deviceId || "app").trim();
+        const modelPath = String(data.modelPath || "").trim();
+
+        if (deviceId === "app" || !deviceId) {
+          lmGpu.stopGpuServer();
+          saveConfig({
+            provider: "lmstudio",
+            lmstudioGpu: "app",
+            lmstudioUrl: "http://127.0.0.1:1234"
+          });
+          addLog("CONFIG", "LM Studio configurado para usar o app padrão (http://127.0.0.1:1234).");
+          res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+          res.end(JSON.stringify({ ok: true, lmstudioUrl: "http://127.0.0.1:1234", message: "Usando servidor do LM Studio App (porta 1234)." }));
+          return;
+        }
+
+        const started = await lmGpu.startOnGpu(deviceId, modelPath, 1235, addLog);
+        saveConfig({
+          provider: "lmstudio",
+          lmstudioGpu: deviceId,
+          lmstudioGgufPath: modelPath,
+          lmstudioUrl: started.url,
+          lmstudioModel: "auto"
+        });
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({
+          ok: true,
+          lmstudioUrl: started.url,
+          message: `Modelo carregado na GPU ${deviceId} (porta 1235)!`
+        }));
+      } catch (e) {
+        res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: e.message }));
+      }
+    });
+    return;
+  }
+
   // API: Config
   if (url.pathname === "/api/config") {
     if (req.method === "GET") {
@@ -811,25 +896,228 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  // API: Teste de Voz Infantil da Clarice (102.2 MHz + Bip + Efeito Walkie-Talkie)
-  if (url.pathname === "/api/test-voice" && req.method === "POST") {
-    try {
-      const sampleLine = "Alô? Tem alguém me ouvindo na 102.2 MHz? Meu nome é Clarice, eu tenho doze anos e fiquei sozinha na minha casa em Irvington, perto da minha casa na árvore! Tem monstros lá fora, vem me resgatar por favor!";
-      const sampleCtx = {
-        communicationMode: "RADIO",
-        stage: "STAGE_1_HOUSE_JOURNEY",
-        urgencyLevel: "MODERADA",
-        radioBatteryPercent: 78
-      };
-      addLog("VOZ", "Gerando amostra da voz juvenil de 12 anos da Clarice + Bip e filtro de Walkie-Talkie...");
-      const vRes = await speakElenaReply(config, sampleLine, sampleCtx, addLog);
-      res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
-      res.end(JSON.stringify({ success: true, voice: vRes, text: sampleLine }));
-    } catch (err) {
-      addLog("ERRO", `Erro no teste de voz: ${err.message}`);
-      res.writeHead(500, { "Content-Type": "application/json; charset=utf-8" });
-      res.end(JSON.stringify({ success: false, error: err.message }));
+  // API: Dados do Mapa Build 42 (Cidades e Residencias)
+  if (url.pathname === "/api/map/towns" && req.method === "GET") {
+    const idx = getMapIndex();
+    const counts = {};
+    for (const r of (idx.residences || [])) {
+      const k = r.baseTown || r.town;
+      counts[k] = (counts[k] || 0) + 1;
     }
+    const towns = (idx.towns || []).map(t => ({
+      ...t,
+      residenceCount: counts[t.name] || 0
+    }));
+    res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+    res.end(JSON.stringify({ ok: true, totalResidences: idx.totalResidences || 0, towns }));
+    return;
+  }
+
+  if (url.pathname === "/api/map/residences" && req.method === "GET") {
+    const idx = getMapIndex();
+    const townQ = String(url.searchParams.get("town") || "").trim().toLowerCase();
+    const limit = Math.min(200, Math.max(1, Number(url.searchParams.get("limit") || 50)));
+    let list = idx.residences || [];
+    if (townQ && townQ !== "random" && townQ !== "aleatório") {
+      list = list.filter(r =>
+        String(r.town || "").toLowerCase().includes(townQ) ||
+        String(r.baseTown || "").toLowerCase().includes(townQ)
+      );
+    }
+    res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+    res.end(JSON.stringify({ ok: true, total: list.length, residences: list.slice(0, limit) }));
+    return;
+  }
+
+  // API: Gerador de Personagens Infinitos (LLM)
+  if (url.pathname === "/api/characters" && req.method === "GET") {
+    res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+    res.end(JSON.stringify({ ok: true, characters: loadGeneratedCharacters() }));
+    return;
+  }
+
+  if (url.pathname === "/api/characters/generate" && req.method === "POST") {
+    let body = "";
+    req.on("data", chunk => body += chunk);
+    req.on("end", async () => {
+      try {
+        const payload = body.trim() ? JSON.parse(body) : {};
+        const existingList = loadGeneratedCharacters();
+        addLog("IA", `Gerando novo sobrevivente aleatório via [${config.provider.toUpperCase()}] (Cidade: ${payload.city || "Aleatória"})...`);
+        const character = await generateRandomCharacter(config, { ...payload, existingCharacters: existingList });
+        existingList.unshift(character);
+        saveGeneratedCharacters(existingList.slice(0, 100));
+        addLog("IA", `Personagem gerado: ${character.fullname} (${character.age}a, ${character.profession}) em ${character.spawnLocation?.town || "Knox County"} (${character.spawnLocation?.x}, ${character.spawnLocation?.y})`);
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: true, character, characters: existingList.slice(0, 100) }));
+      } catch (err) {
+        addLog("ERRO", `Falha ao gerar personagem: ${err.message}`);
+        res.writeHead(500, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      }
+    });
+    return;
+  }
+
+  if (url.pathname === "/api/characters/chat" && req.method === "POST") {
+    let body = "";
+    req.on("data", chunk => body += chunk);
+    req.on("end", async () => {
+      try {
+        const payload = JSON.parse(body || "{}");
+        const list = loadGeneratedCharacters();
+        const character = list.find(c => c.id === payload.characterId);
+        if (!character) {
+          res.writeHead(404, { "Content-Type": "application/json; charset=utf-8" });
+          res.end(JSON.stringify({ ok: false, error: "Personagem não encontrado." }));
+          return;
+        }
+        const msg = String(payload.message || "").trim() || "Oi, quem é você? Como sobreviveu até aqui?";
+        const history = Array.isArray(payload.history) ? payload.history : [];
+        const ctx = {
+          communicationMode: "FACE_TO_FACE",
+          selectedLanguage: "PT",
+          stage: "FREE_ROAM",
+          psychology: {
+            ...(character.psychology || {}),
+            stress: 28,
+            morale: 68,
+            fear: 22,
+            energy: 80,
+            stance: "OPINIONATED_ALLY",
+            stanceReason: "Tem personalidade própria e reage conforme seu backstory."
+          }
+        };
+        addLog("PZ", `[SIMULAÇÃO] Para "${character.fullname}": "${msg}"`);
+        const aiRes = await generateDialogue(config, character, msg, history, ctx);
+        addLog("IA", `[${character.fullname}]: "${aiRes.reply}"`);
+        let voiceRes = null;
+        if (payload.speak !== false) {
+          voiceRes = await speakElenaReply(config, aiRes.reply, ctx, addLog, {
+            kokoroVoice: character.kokoroVoice,
+            kokoroLang: "pt-br",
+            pitchFactor: character.pitchFactor
+          }, character);
+        }
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: true, reply: aiRes.reply, action: aiRes.action, voice: voiceRes }));
+      } catch (err) {
+        addLog("ERRO", `Erro no chat do personagem: ${err.message}`);
+        res.writeHead(500, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      }
+    });
+    return;
+  }
+
+  if (url.pathname === "/api/characters/delete" && req.method === "POST") {
+    let body = "";
+    req.on("data", chunk => body += chunk);
+    req.on("end", () => {
+      try {
+        const payload = JSON.parse(body || "{}");
+        const list = loadGeneratedCharacters().filter(c => c.id !== payload.characterId);
+        saveGeneratedCharacters(list);
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: true, characters: list }));
+      } catch (err) {
+        res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      }
+    });
+    return;
+  }
+
+  // API: Listar todas as vozes Kokoro + Perfis de Personagens
+  if (url.pathname === "/api/voices" && req.method === "GET") {
+    const fallbackVoices = [
+      "af_alloy", "af_aoede", "af_bella", "af_heart", "af_jessica", "af_kore", "af_nicole",
+      "af_nova", "af_river", "af_sarah", "af_sky", "am_adam", "am_echo", "am_eric",
+      "am_fenrir", "am_liam", "am_michael", "am_onyx", "am_puck", "am_santa",
+      "bf_alice", "bf_emma", "bf_isabella", "bf_lily", "bm_daniel", "bm_fable", "bm_george", "bm_lewis",
+      "ef_dora", "em_alex", "em_santa", "ff_siwis", "hf_alpha", "hf_beta", "hm_omega", "hm_psi",
+      "if_sara", "im_nicola", "jf_alpha", "jf_gongitsune", "jf_nezumi", "jf_tebukuro", "jm_kumo",
+      "pf_dora", "pm_alex", "pm_santa",
+      "zf_xiaobei", "zf_xiaoni", "zf_xiaoxiao", "zf_xiaoyi", "zm_yunjian", "zm_yunxi", "zm_yunxia", "zm_yunyang"
+    ];
+    let voices = fallbackVoices;
+    let kokoroOnline = false;
+    try {
+      const baseUrl = String(config.kokoroUrl || "http://127.0.0.1:8880").replace(/\/+$/, "");
+      const kRes = await fetch(`${baseUrl}/voices`, { signal: AbortSignal.timeout(2500) });
+      if (kRes.ok) {
+        const kData = await kRes.json();
+        if (Array.isArray(kData.voices) && kData.voices.length > 0) {
+          voices = kData.voices;
+          kokoroOnline = true;
+        }
+      }
+    } catch (e) {}
+
+    const presets = [
+      { id: "custom", label: "Personalizado (Livre)", voice: "pf_dora", pitch: 1.00, lang: "pt-br" },
+      { id: "clementine", label: "Clarice (12 anos - Infantil)", voice: "pf_dora", pitch: 1.18, lang: "pt-br" },
+      { id: "kenny", label: "Kenny (50 anos - Grave)", voice: "pm_santa", pitch: 0.94, lang: "pt-br" },
+      { id: "rick", label: "Rick Grimes (45 anos - Líder)", voice: "pm_alex", pitch: 0.96, lang: "pt-br" },
+      { id: "glenn", label: "Glenn (28 anos - Jovem)", voice: "pm_alex", pitch: 1.04, lang: "pt-br" },
+      { id: "maggie", label: "Maggie (27 anos - Feminino)", voice: "pf_dora", pitch: 1.00, lang: "pt-br" }
+    ];
+
+    res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+    res.end(JSON.stringify({ ok: true, kokoroOnline, voices, presets }));
+    return;
+  }
+
+  // API: Teste de Voz (Clarice padrão ou Voz/Frase Customizada)
+  if (url.pathname === "/api/test-voice" && req.method === "POST") {
+    let body = "";
+    req.on("data", chunk => body += chunk);
+    req.on("end", async () => {
+      try {
+        const payload = body.trim() ? JSON.parse(body) : {};
+        const sampleLine = (payload.text && String(payload.text).trim())
+          ? String(payload.text).trim()
+          : "Alô? Tem alguém me ouvindo na 102.2 MHz? Meu nome é Clarice, eu tenho doze anos e fiquei sozinha na minha casa em Irvington, perto da minha casa na árvore! Tem monstros lá fora, vem me resgatar por favor!";
+        const commMode = payload.mode === "FACE_TO_FACE" ? "FACE_TO_FACE" : "RADIO";
+        const langCode = String(payload.lang || "pt-br").toLowerCase();
+        const selectedLang = langCode.startsWith("en") ? "EN" : (langCode.startsWith("es") ? "ES" : "PT");
+        const sampleCtx = {
+          communicationMode: commMode,
+          selectedLanguage: selectedLang,
+          stage: "STAGE_1_HOUSE_JOURNEY",
+          urgencyLevel: "MODERADA",
+          radioBatteryPercent: 78
+        };
+
+        const presetMap = {
+          clementine: { id: "survivor_clementine_01", fullname: "Clarice", age: 12, gender: "female" },
+          kenny: { id: "survivor_kenny_01", fullname: "Kenny", age: 50, gender: "male" },
+          rick: { id: "survivor_rick_01", fullname: "Rick", age: 45, gender: "male" },
+          glenn: { id: "survivor_glenn_01", fullname: "Glenn", age: 28, gender: "male" },
+          maggie: { id: "survivor_maggie_01", fullname: "Maggie", age: 27, gender: "female" }
+        };
+        const survivor = payload.preset && presetMap[payload.preset] ? presetMap[payload.preset] : null;
+        const aiMeta = {};
+        if (payload.voice) aiMeta.kokoroVoice = String(payload.voice).trim();
+        if (payload.lang) aiMeta.kokoroLang = langCode;
+        if (payload.pitch !== undefined && payload.pitch !== null && payload.pitch !== "") {
+          aiMeta.pitchFactor = Number(payload.pitch);
+        }
+        if (payload.speed !== undefined && payload.speed !== null && payload.speed !== "") {
+          aiMeta.kokoroSpeed = Number(payload.speed);
+        }
+
+        const voiceDesc = aiMeta.kokoroVoice || (survivor ? survivor.fullname : "Clarice");
+        addLog("VOZ", `Testando voz [${voiceDesc}] (${commMode}, ${langCode}, pitch=${aiMeta.pitchFactor ?? "auto"}): "${sampleLine.slice(0, 70)}${sampleLine.length > 70 ? "..." : ""}"`);
+        const vRes = await speakElenaReply(config, sampleLine, sampleCtx, addLog, aiMeta, survivor);
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ success: true, voice: vRes, text: sampleLine }));
+      } catch (err) {
+        addLog("ERRO", `Erro no teste de voz: ${err.message}`);
+        res.writeHead(500, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ success: false, error: err.message }));
+      }
+    });
     return;
   }
 
@@ -1113,29 +1401,26 @@ function renderDashboardHtml() {
     </div>
   </header>
 
-  <main>
+  <nav style="display:flex; gap:10px; padding:14px 32px 0; max-width:1400px; width:100%; margin:0 auto;">
+    <button type="button" id="tabBtnMain" class="btn btn-primary" style="flex:0 0 auto; padding:10px 20px;" onclick="switchTab('main')">Principal (IA &amp; NPCs)</button>
+    <button type="button" id="tabBtnVoices" class="btn btn-secondary" style="flex:0 0 auto; padding:10px 20px;" onclick="switchTab('voices')">Testador de Vozes (Kokoro)</button>
+  </nav>
+
+  <main id="tabMain">
     <!-- Card de Configuracao -->
     <div class="card">
       <div class="card-title">Configuração do Provedor de IA</div>
       <p class="card-desc">Escolha onde a inteligência dos sobreviventes será processada. Todas as chaves ficam armazenadas localmente no seu computador, fora dos arquivos do jogo.</p>
 
-      <div class="provider-grid">
-        <div class="provider-btn active" id="btnGemini" onclick="selectProvider('gemini')">
-          <div class="provider-name">Google Gemini</div>
-          <div class="provider-badge">100% Gratuito (15 RPM)</div>
-        </div>
-        <div class="provider-btn" id="btnGroq" onclick="selectProvider('groq')">
-          <div class="provider-name">Groq Cloud</div>
-          <div class="provider-badge">100% Gratuito (Llama 3)</div>
-        </div>
-        <div class="provider-btn" id="btnOllama" onclick="selectProvider('ollama')">
-          <div class="provider-name">Ollama (Local)</div>
-          <div class="provider-badge">Roda no seu PC (Sem Net)</div>
-        </div>
-        <div class="provider-btn" id="btnOpenai" onclick="selectProvider('openai')">
-          <div class="provider-name">OpenAI</div>
-          <div class="provider-badge">GPT-4o-mini (BYOK)</div>
-        </div>
+      <div class="form-group">
+        <label for="providerSelect">Provedor de IA Ativo:</label>
+        <select id="providerSelect" onchange="selectProvider(this.value)" style="width:100%; padding:11px 12px; border-radius:10px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(56,189,248,0.45); font-size:14px; font-weight:500;">
+          <option value="lmstudio">LM Studio (Local — Roda na sua GPU)</option>
+          <option value="ollama">Ollama (Local — Sem Internet)</option>
+          <option value="gemini">Google Gemini (Nuvem Grátis — 15 RPM)</option>
+          <option value="groq">Groq Cloud (Nuvem Grátis — Llama 3)</option>
+          <option value="openai">OpenAI (GPT-4o-mini — Chave Própria)</option>
+        </select>
       </div>
 
       <!-- Campo Gemini -->
@@ -1158,6 +1443,25 @@ function renderDashboardHtml() {
         <input type="text" id="ollamaUrl" value="http://127.0.0.1:11434" />
         <label for="ollamaModel" style="margin-top:10px;">Nome do Modelo no Ollama:</label>
         <input type="text" id="ollamaModel" value="llama3:latest" placeholder="ex: llama3, qwen2.5:7b" />
+      </div>
+
+      <!-- Campo LM Studio -->
+      <div class="form-group" id="groupLmstudio" style="display:none;">
+        <label for="lmstudioUrl">URL do Servidor LM Studio:</label>
+        <input type="text" id="lmstudioUrl" value="http://127.0.0.1:1234" />
+        <label for="lmstudioModel" style="margin-top:10px;">ID do Modelo no LM Studio ("auto" usa o modelo carregado):</label>
+        <input type="text" id="lmstudioModel" value="auto" placeholder="auto ou ex: qwen3.8-4b-distill" />
+        <label for="lmstudioGpu" style="margin-top:10px;">Placa de Vídeo (GPU) para LM Studio:</label>
+        <select id="lmstudioGpu" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
+          <option value="app">LM Studio App Padrão (porta 1234)</option>
+        </select>
+        <label for="lmstudioGguf" style="margin-top:10px;">Modelo GGUF (quando selecionar GPU específica):</label>
+        <div style="display:flex; gap:8px;">
+          <select id="lmstudioGguf" style="flex:1; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
+            <option value="">Carregando modelos...</option>
+          </select>
+          <button type="button" class="btn btn-secondary" onclick="applyLmStudioGpu()">Aplicar GPU</button>
+        </div>
       </div>
 
       <!-- Campo OpenAI -->
@@ -1189,19 +1493,137 @@ function renderDashboardHtml() {
         <div class="log-line"><span class="log-time">[00:00:00]</span><span class="log-type type-PZ">INFO</span>Aguardando conexões do Project Zomboid...</div>
       </div>
     </div>
+
+    <!-- Card: Gerador de Personagens Infinitos (LLM) -->
+    <div class="card" style="grid-column: 1 / -1;">
+      <div class="card-title">Gerador de Personagens Infinitos (LLM Local / Cloud)</div>
+      <p class="card-desc">Gere sobreviventes únicos com nome, profissão, backstory completo, psicologia, mania e voz Kokoro usando o provedor de IA ativo.</p>
+
+      <div style="display:grid; grid-template-columns: 2fr 1fr 1fr auto; gap:10px; align-items:end; margin-bottom:14px;">
+        <div>
+          <label for="genTheme" style="display:block; font-size:0.82rem; color:var(--text-muted); margin-bottom:4px;">Arquétipo / Tema (opcional):</label>
+          <input type="text" id="genTheme" placeholder="Aleatório (ou ex: médico traumatizado, mecânico sarcástico...)" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);" />
+        </div>
+        <div>
+          <label for="genCity" style="display:block; font-size:0.82rem; color:var(--text-muted); margin-bottom:4px;">Cidade de Spawn (<span id="mapResTotal">5843</span> casas):</label>
+          <select id="genCity" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
+            <option value="random" selected>Aleatória (Todo Knox County)</option>
+          </select>
+        </div>
+        <div>
+          <label for="genGender" style="display:block; font-size:0.82rem; color:var(--text-muted); margin-bottom:4px;">Gênero:</label>
+          <select id="genGender" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
+            <option value="random" selected>Aleatório</option>
+            <option value="male">Masculino</option>
+            <option value="female">Feminino</option>
+          </select>
+        </div>
+        <button type="button" class="btn btn-primary" id="btnGenChar" onclick="generateInfiniteCharacter()">Gerar Novo NPC</button>
+      </div>
+
+      <div style="display:grid; grid-template-columns: 260px 1fr; gap:16px;">
+        <div>
+          <div style="font-size:0.82rem; color:var(--text-muted); margin-bottom:6px;">NPCs Gerados (<span id="genCountLabel">0</span>):</div>
+          <div id="genList" style="max-height:300px; overflow-y:auto; display:flex; flex-direction:column; gap:6px;">
+            <div style="font-size:0.84rem; color:var(--text-muted);">Nenhum NPC gerado ainda.</div>
+          </div>
+        </div>
+        <div id="genDetailBox" style="background:rgba(15,23,42,0.65); border:1px solid rgba(255,255,255,0.08); border-radius:10px; padding:14px;">
+          <div style="color:var(--text-muted); font-size:0.9rem;">Clique em <strong>Gerar Novo NPC</strong> para criar um personagem completo com a IA conectada.</div>
+        </div>
+      </div>
+    </div>
   </main>
+
+  <!-- Aba 2: Testador de Vozes Kokoro -->
+  <section id="tabVoices" style="display:none; max-width:900px; width:100%; margin:0 auto; padding:24px 32px;">
+    <div class="card">
+      <div class="card-title">Testador de Vozes Kokoro &amp; Frases Custom</div>
+      <p class="card-desc">Escolha qualquer uma das 54 vozes do Kokoro-82M ou um perfil de personagem e digite qualquer frase para ouvir agora.</p>
+
+      <div style="display:grid; grid-template-columns: 1fr 1fr; gap:12px; margin-bottom:12px;">
+        <div>
+          <label for="testVoicePreset">Perfil de Personagem:</label>
+          <select id="testVoicePreset" onchange="onVoicePresetChange()" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
+            <option value="custom">Personalizado (Livre)</option>
+          </select>
+        </div>
+        <div>
+          <label for="testVoiceSelect">Voz Kokoro (<span id="voiceCountLabel">54</span>):</label>
+          <select id="testVoiceSelect" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
+            <option value="pf_dora">pf_dora (PT Feminina)</option>
+          </select>
+        </div>
+      </div>
+
+      <div style="display:grid; grid-template-columns: 1fr 1fr; gap:12px; margin-bottom:12px;">
+        <div>
+          <label for="testVoiceLang">Idioma / Sotaque:</label>
+          <select id="testVoiceLang" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
+            <option value="pt-br" selected>Português (pt-br)</option>
+            <option value="en-us">Inglês US (en-us)</option>
+            <option value="en-gb">Inglês UK (en-gb)</option>
+            <option value="es">Espanhol (es)</option>
+            <option value="fr-fr">Francês (fr-fr)</option>
+            <option value="it">Italiano (it)</option>
+            <option value="ja">Japonês (ja)</option>
+            <option value="zh">Chinês (zh)</option>
+            <option value="hi">Hindi (hi)</option>
+          </select>
+        </div>
+        <div>
+          <label for="testVoiceMode">Efeito de Áudio:</label>
+          <select id="testVoiceMode" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
+            <option value="FACE_TO_FACE" selected>Presencial (Voz Limpa)</option>
+            <option value="RADIO">Rádio 102.2 MHz (Walkie-Talkie)</option>
+          </select>
+        </div>
+      </div>
+
+      <div style="display:grid; grid-template-columns: 1fr 1fr; gap:12px; margin-bottom:12px;">
+        <div>
+          <label for="testVoicePitch">Pitch (Tom): <strong id="testVoicePitchLabel" style="color:#38bdf8;">1.00x</strong></label>
+          <input type="range" id="testVoicePitch" min="0.75" max="1.35" step="0.02" value="1.00" style="width:100%; accent-color:#38bdf8; cursor:pointer;" oninput="document.getElementById('testVoicePitchLabel').textContent = Number(this.value).toFixed(2) + 'x'" />
+        </div>
+        <div>
+          <label for="testVoiceSpeed">Velocidade: <strong id="testVoiceSpeedLabel" style="color:#38bdf8;">1.00x</strong></label>
+          <input type="range" id="testVoiceSpeed" min="0.75" max="1.35" step="0.05" value="1.00" style="width:100%; accent-color:#38bdf8; cursor:pointer;" oninput="document.getElementById('testVoiceSpeedLabel').textContent = Number(this.value).toFixed(2) + 'x'" />
+        </div>
+      </div>
+
+      <div style="margin-bottom:12px;">
+        <label for="testVoiceText">Frase Customizada:</label>
+        <textarea id="testVoiceText" rows="3" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14); font-family:inherit; resize:vertical;">Ei! Cuidado ali na esquina, tem dois infectados perto daquele carro de polícia!</textarea>
+      </div>
+
+      <div class="btn-row" style="margin-top:14px;">
+        <button type="button" class="btn btn-primary" onclick="testCustomVoice()">Testar Voz &amp; Frase Custom</button>
+        <button type="button" class="btn btn-secondary" onclick="testRadioVoice()">Ouvir Amostra da Clarice (102.2)</button>
+      </div>
+      <div class="alert-banner" id="voiceAlertBox"></div>
+    </div>
+  </section>
 
   <script>
     let currentProvider = "gemini";
 
+    function switchTab(tab) {
+      const isMain = tab !== 'voices';
+      document.getElementById('tabMain').style.display = isMain ? 'grid' : 'none';
+      document.getElementById('tabVoices').style.display = isMain ? 'none' : 'block';
+      document.getElementById('tabBtnMain').className = 'btn ' + (isMain ? 'btn-primary' : 'btn-secondary');
+      document.getElementById('tabBtnVoices').className = 'btn ' + (isMain ? 'btn-secondary' : 'btn-primary');
+    }
+
     function selectProvider(p) {
       currentProvider = p;
-      document.querySelectorAll('.provider-btn').forEach(b => b.classList.remove('active'));
-      document.getElementById('btn' + p.charAt(0).toUpperCase() + p.slice(1)).classList.add('active');
+      const sel = document.getElementById('providerSelect');
+      if (sel) sel.value = p;
 
       document.getElementById('groupGemini').style.display = p === 'gemini' ? 'block' : 'none';
       document.getElementById('groupGroq').style.display = p === 'groq' ? 'block' : 'none';
       document.getElementById('groupOllama').style.display = p === 'ollama' ? 'block' : 'none';
+      document.getElementById('groupLmstudio').style.display = p === 'lmstudio' ? 'block' : 'none';
       document.getElementById('groupOpenai').style.display = p === 'openai' ? 'block' : 'none';
     }
 
@@ -1214,6 +1636,9 @@ function renderDashboardHtml() {
         if (data.groqKey) document.getElementById('groqKey').value = data.groqKey;
         if (data.ollamaUrl) document.getElementById('ollamaUrl').value = data.ollamaUrl;
         if (data.ollamaModel) document.getElementById('ollamaModel').value = data.ollamaModel;
+        if (data.lmstudioUrl) document.getElementById('lmstudioUrl').value = data.lmstudioUrl;
+        if (data.lmstudioModel) document.getElementById('lmstudioModel').value = data.lmstudioModel;
+        await loadLmStudioDevices(data.lmstudioGpu, data.lmstudioGgufPath);
         if (data.openaiKey) document.getElementById('openaiKey').value = data.openaiKey;
         if (typeof data.voiceVolume === 'number') {
           const pct = Math.round(data.voiceVolume * 100);
@@ -1225,6 +1650,61 @@ function renderDashboardHtml() {
       }
     }
 
+    async function loadLmStudioDevices(selectedGpu, selectedGguf) {
+      try {
+        const res = await fetch('/api/lmstudio/devices');
+        const data = await res.json();
+        const gpuSel = document.getElementById('lmstudioGpu');
+        const ggufSel = document.getElementById('lmstudioGguf');
+        if (!gpuSel || !ggufSel) return;
+
+        gpuSel.innerHTML = '<option value="app">LM Studio App Padrão (porta 1234)</option>';
+        for (const d of (data.devices || [])) {
+          const opt = document.createElement('option');
+          opt.value = d.id;
+          opt.textContent = d.id + ': ' + d.label;
+          gpuSel.appendChild(opt);
+        }
+        gpuSel.value = selectedGpu || data.selectedGpu || 'app';
+
+        ggufSel.innerHTML = '';
+        if (!data.models || data.models.length === 0) {
+          ggufSel.innerHTML = '<option value="">Nenhum arquivo .gguf encontrado</option>';
+        } else {
+          for (const m of data.models) {
+            const opt = document.createElement('option');
+            opt.value = m.path;
+            opt.textContent = m.name + ' (' + m.sizeGb + ' GB)';
+            ggufSel.appendChild(opt);
+          }
+          const targetPath = selectedGguf || data.selectedGgufPath;
+          if (targetPath) ggufSel.value = targetPath;
+        }
+      } catch (e) {}
+    }
+
+    async function applyLmStudioGpu() {
+      const deviceId = document.getElementById('lmstudioGpu').value;
+      const modelPath = document.getElementById('lmstudioGguf').value;
+      showAlert('Aplicando configuração de GPU (' + deviceId + ')... aguarde.', false);
+      try {
+        const res = await fetch('/api/lmstudio/gpu', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ deviceId, modelPath })
+        });
+        const data = await res.json();
+        if (data.ok) {
+          if (data.lmstudioUrl) document.getElementById('lmstudioUrl').value = data.lmstudioUrl;
+          showAlert(data.message, false);
+        } else {
+          showAlert('Erro ao aplicar GPU: ' + (data.error || 'falha desconhecida'), true);
+        }
+      } catch (e) {
+        showAlert('Erro ao aplicar GPU: ' + e.message, true);
+      }
+    }
+
     async function saveConfiguration() {
       const volPct = Number(document.getElementById('voiceVolume').value || 150);
       const payload = {
@@ -1233,6 +1713,8 @@ function renderDashboardHtml() {
         groqKey: document.getElementById('groqKey').value.trim(),
         ollamaUrl: document.getElementById('ollamaUrl').value.trim(),
         ollamaModel: document.getElementById('ollamaModel').value.trim(),
+        lmstudioUrl: document.getElementById('lmstudioUrl').value.trim(),
+        lmstudioModel: document.getElementById('lmstudioModel').value.trim() || 'auto',
         openaiKey: document.getElementById('openaiKey').value.trim(),
         voiceVolume: Math.round(volPct) / 100
       };
@@ -1285,11 +1767,14 @@ function renderDashboardHtml() {
     }
 
     function showAlert(msg, isError) {
-      const box = document.getElementById('alertBox');
-      box.textContent = msg;
-      box.className = 'alert-banner ' + (isError ? 'alert-error' : 'alert-success');
-      box.style.display = 'block';
-      setTimeout(() => { box.style.display = 'none'; }, 8000);
+      for (const id of ['alertBox', 'voiceAlertBox']) {
+        const box = document.getElementById(id);
+        if (!box) continue;
+        box.textContent = msg;
+        box.className = 'alert-banner ' + (isError ? 'alert-error' : 'alert-success');
+        box.style.display = 'block';
+        setTimeout(() => { box.style.display = 'none'; }, 8000);
+      }
     }
 
     async function pollLogs() {
@@ -1309,11 +1794,337 @@ function renderDashboardHtml() {
       } catch (e) {}
     }
 
+    let voicePresets = [];
+
+    function formatKokoroVoiceLabel(v) {
+      const prefixMap = {
+        pf: "PT-BR Fem", pm: "PT-BR Masc",
+        af: "EN-US Fem", am: "EN-US Masc",
+        bf: "EN-UK Fem", bm: "EN-UK Masc",
+        ef: "ES Fem", em: "ES Masc",
+        ff: "FR Fem", hf: "HI Fem", hm: "HI Masc",
+        if: "IT Fem", im: "IT Masc",
+        jf: "JA Fem", jm: "JA Masc",
+        zf: "ZH Fem", zm: "ZH Masc"
+      };
+      const p = v.slice(0, 2);
+      const tag = prefixMap[p] || p.toUpperCase();
+      return v + " (" + tag + ")";
+    }
+
+    async function loadVoices() {
+      try {
+        const res = await fetch('/api/voices');
+        const data = await res.json();
+        if (!data.ok) return;
+        voicePresets = data.presets || [];
+        const presetSel = document.getElementById('testVoicePreset');
+        if (presetSel && voicePresets.length) {
+          presetSel.innerHTML = voicePresets.map(p =>
+            '<option value="' + p.id + '">' + p.label + '</option>'
+          ).join('');
+        }
+        const voiceSel = document.getElementById('testVoiceSelect');
+        const countLabel = document.getElementById('voiceCountLabel');
+        if (voiceSel && Array.isArray(data.voices)) {
+          if (countLabel) countLabel.textContent = String(data.voices.length);
+          const sorted = [...data.voices].sort((a, b) => {
+            const aPt = a.startsWith('p') ? 0 : 1;
+            const bPt = b.startsWith('p') ? 0 : 1;
+            return aPt - bPt || a.localeCompare(b);
+          });
+          voiceSel.innerHTML = sorted.map(v =>
+            '<option value="' + v + '">' + formatKokoroVoiceLabel(v) + '</option>'
+          ).join('');
+          voiceSel.value = sorted.includes('pf_dora') ? 'pf_dora' : sorted[0];
+        }
+      } catch (e) {}
+    }
+
+    function onVoicePresetChange() {
+      const id = document.getElementById('testVoicePreset').value;
+      const preset = voicePresets.find(p => p.id === id);
+      if (!preset) return;
+      const voiceSel = document.getElementById('testVoiceSelect');
+      if (voiceSel && preset.voice) voiceSel.value = preset.voice;
+      const langSel = document.getElementById('testVoiceLang');
+      if (langSel && preset.lang) langSel.value = preset.lang;
+      const pitchEl = document.getElementById('testVoicePitch');
+      if (pitchEl && preset.pitch) {
+        pitchEl.value = preset.pitch;
+        document.getElementById('testVoicePitchLabel').textContent = Number(preset.pitch).toFixed(2) + 'x';
+      }
+    }
+
+    async function testCustomVoice() {
+      const voice = document.getElementById('testVoiceSelect').value;
+      const preset = document.getElementById('testVoicePreset').value;
+      const lang = document.getElementById('testVoiceLang').value;
+      const mode = document.getElementById('testVoiceMode').value;
+      const pitch = Number(document.getElementById('testVoicePitch').value);
+      const speed = Number(document.getElementById('testVoiceSpeed').value);
+      const text = document.getElementById('testVoiceText').value.trim();
+      if (!text) {
+        showAlert('Digite uma frase para testar a voz!', true);
+        return;
+      }
+      showAlert('Gerando voz [' + voice + '] no Kokoro-82M...', false);
+      try {
+        const res = await fetch('/api/test-voice', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text, voice, lang, mode, pitch, speed, preset: preset === 'custom' ? null : preset })
+        });
+        const data = await res.json();
+        if (data.success) {
+          showAlert('Tocando ' + voice + ' (' + data.voice.durationSec + 's via ' + data.voice.ttsSource + ')!', false);
+        } else {
+          showAlert('Falha no teste de voz: ' + data.error, true);
+        }
+      } catch (e) {
+        showAlert('Erro no teste de voz: ' + e.message, true);
+      }
+    }
+
+    let generatedChars = [];
+    let selectedGenCharId = null;
+
+    function escHtml(s) {
+      return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    }
+
+    async function loadCharacters() {
+      try {
+        const res = await fetch('/api/characters');
+        const data = await res.json();
+        if (!data.ok) return;
+        generatedChars = data.characters || [];
+        if (!selectedGenCharId && generatedChars.length > 0) {
+          selectedGenCharId = generatedChars[0].id;
+        }
+        renderCharacterList();
+        renderSelectedCharacter();
+      } catch (e) {}
+    }
+
+    function renderCharacterList() {
+      const box = document.getElementById('genList');
+      const countEl = document.getElementById('genCountLabel');
+      if (countEl) countEl.textContent = String(generatedChars.length);
+      if (!box) return;
+      if (generatedChars.length === 0) {
+        box.innerHTML = '<div style="font-size:0.84rem; color:var(--text-muted);">Nenhum NPC gerado ainda.</div>';
+        return;
+      }
+      box.innerHTML = generatedChars.map(c => {
+        const active = c.id === selectedGenCharId;
+        return '<div onclick="selectGeneratedChar(\'' + c.id + '\')" style="cursor:pointer; padding:8px 10px; border-radius:8px; border:1px solid ' + (active ? 'var(--primary)' : 'rgba(255,255,255,0.08)') + '; background:' + (active ? 'rgba(56,189,248,0.12)' : 'rgba(15,23,42,0.55)') + ';">'
+          + '<div style="font-weight:600; font-size:0.88rem;">' + escHtml(c.fullname) + ' (' + c.age + 'a)</div>'
+          + '<div style="font-size:0.76rem; color:var(--text-muted);">' + escHtml(c.profession) + ' · ' + escHtml(c.kokoroVoice) + '</div>'
+          + '</div>';
+      }).join('');
+    }
+
+    function selectGeneratedChar(id) {
+      selectedGenCharId = id;
+      renderCharacterList();
+      renderSelectedCharacter();
+    }
+
+    function renderSelectedCharacter() {
+      const box = document.getElementById('genDetailBox');
+      if (!box) return;
+      const c = generatedChars.find(x => x.id === selectedGenCharId);
+      if (!c) {
+        box.innerHTML = '<div style="color:var(--text-muted); font-size:0.9rem;">Clique em <strong>Gerar Novo NPC</strong> para criar um personagem completo com a IA conectada.</div>';
+        return;
+      }
+      const psy = c.psychology || {};
+      const loc = c.spawnLocation || null;
+      const locHtml = loc
+        ? '<div style="font-size:0.82rem; color:#fbbf24; margin-bottom:6px;"><strong>Residência (Build 42):</strong> ' + escHtml(loc.town) + ' — ' + escHtml(loc.street) + ' (X=' + loc.x + ', Y=' + loc.y + ', Z=' + (loc.z || 0) + ') <a href="https://projectzomboidmap.com/?x=' + loc.x + '&y=' + loc.y + '&z=0" target="_blank" style="color:#38bdf8; text-decoration:underline; margin-left:6px;">Ver no Mapa</a></div>'
+        : '';
+      const rels = Array.isArray(c.relationships) && c.relationships.length > 0
+        ? '<div style="font-size:0.82rem; color:#c084fc; margin-bottom:6px;"><strong>Relações:</strong> ' + c.relationships.map(r => escHtml(r.targetName || 'Sobrevivente') + ' (' + escHtml(r.relation) + ')').join(' · ') + '</div>'
+        : '';
+      box.innerHTML =
+        '<div style="display:flex; justify-content:space-between; align-items:flex-start; gap:10px; margin-bottom:10px;">'
+        + '<div><div style="font-size:1.1rem; font-weight:700;">' + escHtml(c.fullname) + ' · ' + c.age + ' anos (' + (c.gender === 'female' ? 'Fem' : 'Masc') + ')</div>'
+        + '<div style="font-size:0.84rem; color:#38bdf8;">' + escHtml(c.profession) + ' — ' + escHtml(c.personality?.trait || '') + '</div></div>'
+        + '<div style="display:flex; gap:6px;">'
+        + '<button type="button" class="btn btn-secondary" style="padding:6px 10px; font-size:0.8rem;" onclick="speakGeneratedGreeting()">Ouvir Saudação</button>'
+        + '<button type="button" class="btn btn-secondary" style="padding:6px 10px; font-size:0.8rem; color:#f87171;" onclick="deleteGeneratedNpc(\'' + c.id + '\')">Excluir</button>'
+        + '</div></div>'
+        + locHtml
+        + '<div style="font-size:0.86rem; line-height:1.45; margin-bottom:8px;"><strong>Backstory:</strong> ' + escHtml(c.personality?.backstory || '') + '</div>'
+        + rels
+        + '<div style="font-size:0.83rem; color:var(--text-muted); margin-bottom:6px;"><strong>Valores:</strong> ' + escHtml(psy.values || '') + '</div>'
+        + '<div style="font-size:0.83rem; color:var(--text-muted); margin-bottom:6px;"><strong>Aparência:</strong> ' + escHtml(c.appearance || '') + ' · <strong>Mania:</strong> ' + escHtml(c.quirk || '') + '</div>'
+        + '<div style="font-size:0.8rem; color:#34d399; margin-bottom:10px;">Voz Kokoro: <code>' + escHtml(c.kokoroVoice) + '</code> (pitch ' + c.pitchFactor + 'x) · Teimosia ' + (psy.stubbornness ?? 50) + ' | Empatia ' + (psy.empathy ?? 50) + ' | Coragem ' + (psy.courage ?? 50) + '</div>'
+        + '<div style="font-size:0.85rem; background:rgba(0,0,0,0.28); padding:8px 10px; border-radius:8px; margin-bottom:10px; font-style:italic;">"' + escHtml(c.greeting || '') + '"</div>'
+        + '<div style="display:flex; gap:8px;">'
+        + '<input type="text" id="genChatInput" placeholder="Falar com ' + escHtml(c.fullname) + '..." style="flex:1; padding:8px 10px; border-radius:8px; background:rgba(15,23,42,0.9); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);" />'
+        + '<button type="button" class="btn btn-primary" style="padding:8px 14px;" onclick="chatWithGeneratedNpc()">Conversar + Ouvir</button>'
+        + '</div>'
+        + '<div id="genChatReply" style="margin-top:8px; font-size:0.86rem; color:#e2e8f0;"></div>';
+    }
+
+    async function loadMapTowns() {
+      try {
+        const res = await fetch('/api/map/towns');
+        const data = await res.json();
+        if (!data.ok) return;
+        const totalEl = document.getElementById('mapResTotal');
+        if (totalEl) totalEl.textContent = String(data.totalResidences || 0);
+        const sel = document.getElementById('genCity');
+        if (sel && Array.isArray(data.towns)) {
+          sel.innerHTML = '<option value="random" selected>Aleatória (Todo Knox County)</option>' +
+            data.towns.map(t => '<option value="' + escHtml(t.name) + '">' + escHtml(t.name) + ' (' + t.residenceCount + ' casas)</option>').join('');
+        }
+      } catch (e) {}
+    }
+
+    async function generateInfiniteCharacter() {
+      const btn = document.getElementById('btnGenChar');
+      const theme = document.getElementById('genTheme').value.trim();
+      const city = document.getElementById('genCity').value;
+      const gender = document.getElementById('genGender').value;
+      if (btn) { btn.disabled = true; btn.textContent = 'Gerando...'; }
+      showAlert('Pedindo para a IA criar um novo sobrevivente completo...', false);
+      try {
+        const res = await fetch('/api/characters/generate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ theme, city, gender })
+        });
+        const data = await res.json();
+        if (data.ok && data.character) {
+          generatedChars = data.characters || [data.character, ...generatedChars];
+          selectedGenCharId = data.character.id;
+          renderCharacterList();
+          renderSelectedCharacter();
+          showAlert('Novo NPC criado: ' + data.character.fullname + '!', false);
+        } else {
+          showAlert('Erro ao gerar personagem: ' + (data.error || 'falha desconhecida'), true);
+        }
+      } catch (e) {
+        showAlert('Erro ao gerar personagem: ' + e.message, true);
+      } finally {
+        if (btn) { btn.disabled = false; btn.textContent = 'Gerar Novo NPC'; }
+      }
+    }
+
+    async function speakGeneratedGreeting() {
+      const c = generatedChars.find(x => x.id === selectedGenCharId);
+      if (!c) return;
+      showAlert('Sintetizando saudação de ' + c.fullname + ' (' + c.kokoroVoice + ')...', false);
+      try {
+        const res = await fetch('/api/test-voice', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            text: c.greeting,
+            voice: c.kokoroVoice,
+            lang: 'pt-br',
+            mode: 'FACE_TO_FACE',
+            pitch: c.pitchFactor
+          })
+        });
+        const data = await res.json();
+        if (!data.success) showAlert('Erro na voz: ' + data.error, true);
+      } catch (e) {
+        showAlert('Erro na voz: ' + e.message, true);
+      }
+    }
+
+    async function chatWithGeneratedNpc() {
+      const c = generatedChars.find(x => x.id === selectedGenCharId);
+      if (!c) return;
+      const input = document.getElementById('genChatInput');
+      const replyBox = document.getElementById('genChatReply');
+      const msg = (input?.value || '').trim() || 'Oi, qual é a sua história?';
+      if (replyBox) replyBox.textContent = 'Pensando...';
+      try {
+        const res = await fetch('/api/characters/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ characterId: c.id, message: msg, speak: true })
+        });
+        const data = await res.json();
+        if (data.ok) {
+          if (replyBox) replyBox.innerHTML = '<strong>' + escHtml(c.fullname) + ':</strong> "' + escHtml(data.reply) + '"';
+          if (input) input.value = '';
+        } else {
+          if (replyBox) replyBox.textContent = 'Erro: ' + data.error;
+        }
+      } catch (e) {
+        if (replyBox) replyBox.textContent = 'Erro: ' + e.message;
+      }
+    }
+
+    async function deleteGeneratedNpc(id) {
+      try {
+        const res = await fetch('/api/characters/delete', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ characterId: id })
+        });
+        const data = await res.json();
+        if (data.ok) {
+          generatedChars = data.characters || [];
+          selectedGenCharId = generatedChars[0]?.id || null;
+          renderCharacterList();
+          renderSelectedCharacter();
+        }
+      } catch (e) {}
+    }
+
     loadConfig();
+    loadVoices();
+    loadMapTowns();
+    loadCharacters();
     setInterval(pollLogs, 1500);
   </script>
 </body>
 </html>`;
+}
+
+let kokoroChild = null;
+
+function startKokoroServerIfInstalled() {
+  const ttsMode = String(config.ttsProvider || "kokoro").toLowerCase();
+  if (ttsMode !== "kokoro" && ttsMode !== "auto") return;
+
+  const pyExe = path.join(__dirname, "kokoro-tts", ".venv", "Scripts", "python.exe");
+  const script = path.join(__dirname, "kokoro-tts", "kokoro_server.py");
+  const model = path.join(__dirname, "kokoro-tts", "models", "kokoro-v1.0.onnx");
+  if (!fs.existsSync(pyExe) || !fs.existsSync(script) || !fs.existsSync(model)) return;
+
+  try {
+    kokoroChild = spawn(pyExe, [script], {
+      cwd: path.join(__dirname, "kokoro-tts"),
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true
+    });
+    kokoroChild.stdout.on("data", (d) => {
+      const line = String(d || "").trim();
+      if (line) addLog("VOZ", line);
+    });
+    kokoroChild.stderr.on("data", (d) => {
+      const line = String(d || "").trim();
+      if (line && !line.includes("UserWarning")) addLog("VOZ", `[Kokoro] ${line.slice(0, 140)}`);
+    });
+    kokoroChild.on("exit", () => { kokoroChild = null; });
+    const cleanup = () => {
+      if (kokoroChild && !kokoroChild.killed) {
+        try { kokoroChild.kill(); } catch (e) {}
+      }
+    };
+    process.on("exit", () => { cleanup(); lmGpu.stopGpuServer(); });
+    process.on("SIGINT", () => { cleanup(); lmGpu.stopGpuServer(); process.exit(0); });
+  } catch (e) {
+    addLog("AVISO", `Não foi possível iniciar Kokoro-82M automaticamente: ${e.message}`);
+  }
 }
 
 // Inicia servidor HTTP e pre-aquece worker nativo de audio do Windows
@@ -1331,6 +2142,12 @@ server.listen(PORT, async () => {
   addLog("CONFIG", `Servidor intermediario Living Survivors iniciado na porta ${PORT}!`);
   addLog("CONFIG", `Painel de controle: http://localhost:${PORT}`);
   addLog("CONFIG", `Canais IPC monitorados (${watched.length}): ${watched.join(" | ")}`);
+  startKokoroServerIfInstalled();
+  if (config.provider === "lmstudio" && config.lmstudioGpu && config.lmstudioGpu !== "app" && config.lmstudioGgufPath) {
+    lmGpu.startOnGpu(config.lmstudioGpu, config.lmstudioGgufPath, 1235, addLog).catch((e) => {
+      addLog("AVISO", `GPU dedicada (${config.lmstudioGpu}) não iniciou automaticamente: ${e.message}`);
+    });
+  }
   try {
     const st = await audioIO.getStatus();
     addLog("VOZ", `Motor de Voz e Rádio pronto! Microfones detectados no Windows: ${st.micDevices} (${st.micSummary || "Padrão"})`);

@@ -26,6 +26,8 @@ const CHILD_PITCH_FACTOR = 1.24;
 const SURVIVOR_VOICE_PROFILES = {
   survivor_clementine_01: {
     voiceName: "Leda",
+    kokoroVoice: "pf_dora",
+    kokoroPitch: 1.18,
     pitchFactor: 1.24,
     isChild: true,
     highPassHz: 280,
@@ -34,6 +36,8 @@ const SURVIVOR_VOICE_PROFILES = {
   },
   survivor_elena_01: {
     voiceName: "Leda",
+    kokoroVoice: "pf_dora",
+    kokoroPitch: 1.18,
     pitchFactor: 1.24,
     isChild: true,
     highPassHz: 280,
@@ -42,6 +46,8 @@ const SURVIVOR_VOICE_PROFILES = {
   },
   survivor_kenny_01: {
     voiceName: "Enceladus",
+    kokoroVoice: "pm_santa",
+    kokoroPitch: 0.96,
     pitchFactor: 0.98,
     highPassHz: 110,
     stylePrompt: "Say naturally in Portuguese:",
@@ -50,6 +56,8 @@ const SURVIVOR_VOICE_PROFILES = {
   },
   survivor_maggie_01: {
     voiceName: "Aoede",
+    kokoroVoice: "pf_dora",
+    kokoroPitch: 1.00,
     pitchFactor: 1.00,
     highPassHz: 170,
     stylePrompt: "Say naturally in Portuguese:",
@@ -58,6 +66,8 @@ const SURVIVOR_VOICE_PROFILES = {
   },
   survivor_glenn_01: {
     voiceName: "Puck",
+    kokoroVoice: "pm_alex",
+    kokoroPitch: 1.00,
     pitchFactor: 1.00,
     highPassHz: 120,
     stylePrompt: "Say naturally in Portuguese:",
@@ -66,6 +76,8 @@ const SURVIVOR_VOICE_PROFILES = {
   },
   survivor_rick_01: {
     voiceName: "Charon",
+    kokoroVoice: "pm_alex",
+    kokoroPitch: 0.94,
     pitchFactor: 1.00,
     highPassHz: 110,
     stylePrompt: "Say naturally in Portuguese:",
@@ -74,6 +86,8 @@ const SURVIVOR_VOICE_PROFILES = {
   },
   survivor_governor_01: {
     voiceName: "Fenrir",
+    kokoroVoice: "pm_santa",
+    kokoroPitch: 0.88,
     pitchFactor: 0.88,
     highPassHz: 95,
     stylePrompt: "Say coldly, menacingly and arrogantly like a ruthless villain in Portuguese:",
@@ -93,9 +107,26 @@ function getSurvivorVoiceProfile(survivor = null, questContext = null) {
   if (lowerName.includes("marcus") || lowerName.includes("vance") || lowerName.includes("rick")) return SURVIVOR_VOICE_PROFILES.survivor_rick_01;
   if (lowerName.includes("daniel") || lowerName.includes("glenn")) return SURVIVOR_VOICE_PROFILES.survivor_glenn_01;
   if (lowerName.includes("hannah") || lowerName.includes("maggie")) return SURVIVOR_VOICE_PROFILES.survivor_maggie_01;
-  if (id.startsWith("alife_")) {
+  if (survivor?.kokoroVoice) {
     const gender = String(survivor?.gender || "").toLowerCase();
+    const age = Number(survivor?.age || 30);
+    const pitch = Number(survivor?.pitchFactor) || (age <= 13 ? 1.18 : 1.0);
+    return {
+      voiceName: "Leda",
+      kokoroVoice: String(survivor.kokoroVoice),
+      kokoroPitch: pitch,
+      pitchFactor: pitch,
+      isChild: age > 0 && age <= 13,
+      highPassHz: gender.startsWith("f") ? 170 : 110,
+      label: String(survivor.fullname || "NPC").toUpperCase().replace(/\s+/g, "_"),
+      sapiRate: 0
+    };
+  }
+  if (id.startsWith("alife_") || id.startsWith("gen_")) {
+    const gender = String(survivor?.gender || "").toLowerCase();
+    const age = Number(survivor?.age || 30);
     if (gender.startsWith("f")) return SURVIVOR_VOICE_PROFILES.survivor_maggie_01;
+    if (age >= 42) return SURVIVOR_VOICE_PROFILES.survivor_kenny_01;
     return SURVIVOR_VOICE_PROFILES.survivor_glenn_01;
   }
   return SURVIVOR_VOICE_PROFILES.survivor_clementine_01;
@@ -737,33 +768,90 @@ function renderElenaVoiceWav(rawPcm24kBuffer, questContext, volumeBoost = 1.5, a
   return float32ToWavBuffer(fullRadioStream);
 }
 
+function resolveKokoroLang(questContext) {
+  const sel = String(questContext?.selectedLanguage || "").toUpperCase();
+  if (sel === "EN") return "en-us";
+  if (sel === "ES") return "es";
+  return "pt-br";
+}
+
+async function callKokoroTts(kokoroUrl, spokenText, questContext, survivor, aiMeta = {}) {
+  const baseUrl = String(kokoroUrl || "http://127.0.0.1:8880").replace(/\/+$/, "");
+  const profile = getSurvivorVoiceProfile(survivor, questContext);
+  const voice = aiMeta?.kokoroVoice || profile.kokoroVoice || "pf_dora";
+  const lang = aiMeta?.kokoroLang || resolveKokoroLang(questContext);
+  const parsedSpeed = Number(aiMeta?.kokoroSpeed);
+  const speed = Number.isFinite(parsedSpeed) && parsedSpeed >= 0.5 && parsedSpeed <= 2.0 ? parsedSpeed : 1.0;
+
+  const res = await fetch(`${baseUrl}/tts`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      text: spokenText,
+      voice: voice,
+      lang: lang,
+      speed: speed
+    }),
+    signal: AbortSignal.timeout(12000)
+  });
+
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`Erro Kokoro (${res.status}): ${errText.slice(0, 120)}`);
+  }
+
+  const ab = await res.arrayBuffer();
+  const pcm = Buffer.from(ab);
+  if (pcm.length < 64) {
+    throw new Error("Kokoro retornou audio vazio");
+  }
+  return { pcm, voice };
+}
+
 // Pipeline completo: Sintetiza a voz exclusiva do sobrevivente (Clementine, Kenny, Glenn, Maggie, Rick) + Filtro Walkie-Talkie + Toca no Windows
 async function speakElenaReply(config, replyText, questContext, onLog, aiMeta = {}, survivor = null) {
   const spokenText = cleanTextForSpeech(replyText, questContext);
   if (!spokenText) return { ok: false, reason: "empty_text" };
 
   const profile = getSurvivorVoiceProfile(survivor, questContext);
+  const ttsMode = String(config?.ttsProvider || "kokoro").toLowerCase();
   let rawPcm = null;
   let ttsSource = profile.label || "GEMINI_TTS";
-  let isSapiFallback = false;
+  let pitchOverride = profile.pitchFactor;
 
-  try {
-    if (config.geminiKey) {
+  if (ttsMode === "kokoro" || (ttsMode === "auto" && !config.geminiKey)) {
+    try {
+      const kRes = await callKokoroTts(config.kokoroUrl, spokenText, questContext, survivor, aiMeta);
+      rawPcm = kRes.pcm;
+      ttsSource = `${profile.label} (Kokoro:${kRes.voice})`;
+      const customPitch = Number(aiMeta?.pitchFactor);
+      pitchOverride = Number.isFinite(customPitch) && customPitch >= 0.5 && customPitch <= 1.6
+        ? customPitch
+        : (profile.kokoroPitch || profile.pitchFactor);
+    } catch (kErr) {
+      if (onLog) {
+        onLog("VOZ", `Aviso Kokoro-82M: ${kErr.message.slice(0, 80)}`);
+      }
+    }
+  }
+
+  if (!rawPcm && config.geminiKey && ttsMode !== "sapi") {
+    try {
       const ttsRes = await callGeminiEmotionalTts(config.geminiKey, spokenText, questContext, aiMeta, onLog, survivor);
       rawPcm = ttsRes.pcm;
       ttsSource = `${profile.label} (${ttsRes.modelUsed})`;
-    }
-  } catch (err) {
-    if (onLog) {
-      onLog("VOZ", `Aviso: Aguardando liberação de canal Gemini TTS para ${profile.label} (${err.message.slice(0, 70)})...`);
-    }
-    if (config.geminiKey) {
+      pitchOverride = profile.pitchFactor;
+    } catch (err) {
+      if (onLog) {
+        onLog("VOZ", `Aviso: Aguardando liberação de canal Gemini TTS para ${profile.label} (${err.message.slice(0, 70)})...`);
+      }
       try {
         await sleep(3500);
         modelCooldownUntil.clear();
         const retryRes = await callGeminiEmotionalTts(config.geminiKey, spokenText, questContext, aiMeta, onLog, survivor);
         rawPcm = retryRes.pcm;
         ttsSource = `${profile.label} (${retryRes.modelUsed})`;
+        pitchOverride = profile.pitchFactor;
       } catch (retryErr) {
         if (onLog) {
           onLog("VOZ", `Erro Gemini TTS após nova tentativa: ${retryErr.message.slice(0, 80)}`);
@@ -773,17 +861,15 @@ async function speakElenaReply(config, replyText, questContext, onLog, aiMeta = 
   }
 
   if (!rawPcm) {
-    // Nunca usa a voz robotica SAPI do Windows se houver chave Gemini configurada
-    if (config.geminiKey) {
+    if (config.geminiKey && ttsMode === "gemini") {
       return { ok: false, reason: "tts_busy" };
     }
     ttsSource = "OFFLINE_SAPI_PTBR";
-    isSapiFallback = true;
     rawPcm = await audioIO.synthesizeSapiFallbackPcm(spokenText, profile.sapiRate ?? 1);
   }
 
   const volumeBoost = config?.voiceVolume ?? 1.5;
-  const finalWavBuf = renderElenaVoiceWav(rawPcm, questContext, volumeBoost, profile.pitchFactor, survivor);
+  const finalWavBuf = renderElenaVoiceWav(rawPcm, questContext, volumeBoost, pitchOverride, survivor);
   const outDir = path.join(os.tmpdir(), "living_survivors_ai_audio");
   if (!fs.existsSync(outDir)) {
     fs.mkdirSync(outDir, { recursive: true });
