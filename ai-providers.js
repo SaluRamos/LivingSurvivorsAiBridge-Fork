@@ -2199,7 +2199,7 @@ async function callActiveLlmRaw(config, systemPrompt, userPrompt, temperature = 
   throw new Error(`Provedor desconhecido: ${provider}`);
 }
 
-const { pickRandomResidence } = require("./map-data");
+const { pickRandomResidence, describeCoord } = require("./map-data");
 
 const VALID_PT_KOKORO_VOICES = new Set(["pf_dora", "pm_alex", "pm_santa"]);
 
@@ -2213,22 +2213,79 @@ const AGE_RANGE_BOUNDS = {
   "65-90": [65, 90]
 };
 
-async function generateRandomCharacter(config, options = {}) {
+const PERSONALITY_TRAITS = [
+  "Corajoso e protetor",
+  "Cauteloso e desconfiado",
+  "Sarcástico e pragmático",
+  "Empático e calmo",
+  "Teimoso e impulsivo",
+  "Analítico e organizado",
+  "Assustado e ansioso",
+  "Carismático e otimista",
+  "Solitário e frio",
+  "Irônico e bem-humorado"
+];
+
+function randInt(min, max) {
+  return min + Math.floor(Math.random() * (max - min + 1));
+}
+
+function pickRandomVoiceFor(gender, age) {
+  let kokoroVoice = "pm_alex";
+  let pitchFactor = 1.0;
+  if (age <= 12) {
+    kokoroVoice = "pf_dora";
+    pitchFactor = 1.16 + Math.random() * 0.10;
+  } else if (gender === "female") {
+    kokoroVoice = "pf_dora";
+    pitchFactor = 0.94 + Math.random() * 0.12;
+  } else if (age >= 45) {
+    kokoroVoice = "pm_santa";
+    pitchFactor = 0.88 + Math.random() * 0.10;
+  } else {
+    kokoroVoice = Math.random() < 0.25 ? "pm_santa" : "pm_alex";
+    pitchFactor = 0.94 + Math.random() * 0.12;
+  }
+  return {
+    kokoroVoice,
+    pitchFactor: Math.round(pitchFactor * 100) / 100
+  };
+}
+
+function buildRandomCharacterPrompt(options = {}) {
   const theme = String(options.theme || "").trim();
   const requestedGender = String(options.gender || "random").toLowerCase();
   const requestedAgeRange = String(options.ageRange || "random").trim();
+  const requestedPersonality = String(options.personality || "random").trim();
   const requestedCity = String(options.city || "random").trim();
   const existingChars = Array.isArray(options.existingCharacters) ? options.existingCharacters : [];
-  const seedHint = Math.floor(Math.random() * 1000000);
+
+  const gender = requestedGender === "male"
+    ? "male"
+    : (requestedGender === "female"
+      ? "female"
+      : (Math.random() < 0.5 ? "male" : "female"));
 
   const bounds = AGE_RANGE_BOUNDS[requestedAgeRange] || null;
-  const minAge = bounds ? bounds[0] : 10;
-  const maxAge = bounds ? bounds[1] : 80;
-  const ageInstruction = bounds
-    ? `O personagem DEVE ter idade exatamente entre ${minAge} e ${maxAge} anos (e profissão/ocupação compatível com essa idade, ex: criança/estudante se menor de 18, aposentado se 65+).`
-    : "Escolha uma idade variada e realista (criança, jovem, adulto ou idoso).";
+  const age = bounds ? randInt(bounds[0], bounds[1]) : randInt(10, 78);
 
-  const residence = pickRandomResidence(requestedCity, options.z);
+  const trait = (requestedPersonality && requestedPersonality.toLowerCase() !== "random" && requestedPersonality.toLowerCase() !== "aleatório")
+    ? requestedPersonality
+    : PERSONALITY_TRAITS[Math.floor(Math.random() * PERSONALITY_TRAITS.length)];
+
+  const psychologyStats = {
+    stubbornness: randInt(15, 95),
+    empathy: randInt(15, 95),
+    courage: randInt(15, 95),
+    independence: randInt(15, 95)
+  };
+
+  const { kokoroVoice, pitchFactor } = pickRandomVoiceFor(gender, age);
+
+  const residence = options.fixedLocation || pickRandomResidence(requestedCity, options.z);
+  const descInfo = describeCoord(residence.x, residence.y, residence.z || 0);
+  const locationLabel = residence.buildingLabel || descInfo.buildingLabel || residence.type || "Residência";
+  const locationLine = `${descInfo.town || residence.town} · ${descInfo.street || residence.street} [${locationLabel}] (coordenada X=${residence.x}, Y=${residence.y}, Z=${residence.z || 0})`;
   const sameTownPeers = existingChars
     .filter(c => c && c.spawnLocation && (c.spawnLocation.baseTown === residence.baseTown || c.spawnLocation.town === residence.town))
     .slice(0, 4);
@@ -2241,53 +2298,63 @@ async function generateRandomCharacter(config, options = {}) {
       otherPeers.map(p => `- ID "${p.id}": ${p.fullname} (${p.age}a, ${p.profession}, local: ${p.spawnLocation?.town || "Knox Country"}, ${p.spawnLocation?.street || ""})`).join("\n")
     : "";
 
-  const genderInstruction = requestedGender === "male"
-    ? "O personagem DEVE ser do sexo masculino (gender: \"male\")."
-    : (requestedGender === "female"
-      ? "O personagem DEVE ser do sexo feminino (gender: \"female\")."
-      : "Escolha aleatoriamente entre sexo masculino (\"male\") ou feminino (\"female\").");
-
-  const themeInstruction = theme && theme.toLowerCase() !== "aleatório" && theme.toLowerCase() !== "aleatorio"
-    ? `Tema / Arquétipo desejado: "${theme}".`
-    : "Crie um arquétipo totalmente original, variado e imprevisível (evite clichês repetidos).";
+  const genderLabel = gender === "female" ? "Feminino" : "Masculino";
+  const themeLine = theme && theme.toLowerCase() !== "aleatório" && theme.toLowerCase() !== "aleatorio"
+    ? `\nTema / Arquétipo desejado: "${theme}".`
+    : "";
 
   const systemPrompt = `Você é um escritor criativo especialista em Project Zomboid (Knox Country, Kentucky, apocalipse zumbi de 1993).
-Gere um sobrevivente único e realista em PORTUGUÊS DO BRASIL, retornando APENAS um objeto JSON válido (sem texto antes ou depois, sem markdown).
-O personagem está abrigado em um local real (${residence.type || "Residência"}) localizado em: ${residence.town} (próximo à rua "${residence.street}", coordenadas X=${residence.x}, Y=${residence.y}, Z=${residence.z || 0}).
-O backstory DEVE mencionar naturalmente essa cidade (${residence.baseTown}) e/ou essa região/rua!
+Retorne APENAS um objeto JSON válido em PORTUGUÊS DO BRASIL (sem texto antes ou depois, sem markdown).
+Os atributos fixos do personagem já foram definidos — NÃO altere idade, sexo nem personalidade.
 Estrutura obrigatória do JSON:
 {
-  "fullname": "Nome e Sobrenome realistas",
-  "age": ${bounds ? Math.round((minAge + maxAge) / 2) : 32},
-  "gender": "male" ou "female",
-  "profession": "Profissão ou ocupação compatível com a idade",
-  "personality": {
-    "trait": "Traço principal em 2 a 4 palavras",
-    "backstory": "História rica e específica de 3 a 5 frases sobre quem era antes do surto em ${residence.baseTown}, o que perdeu e como se abrigou nessa residência."
-  },
-  "psychology": {
-    "values": "Valores morais, medos profundos e limites do que aceita ou recusa fazer.",
-    "stubbornness": 0 a 100,
-    "empathy": 0 a 100,
-    "courage": 0 a 100,
-    "independence": 0 a 100
-  },
+  "fullname": "Nome e Sobrenome realistas compatíveis com sexo e idade",
+  "profession": "Profissão ou ocupação compatível com a idade (${age} anos)",
+  "backstory": "História rica e específica de 3 a 5 frases sobre quem era antes do surto em ${residence.baseTown}, o que perdeu e como se abrigou próximo a ${residence.street}.",
+  "values": "Valores morais, medos profundos e limites do que aceita ou recusa fazer.",
   "appearance": "Descrição curta da aparência e roupas gastas",
   "quirk": "Uma mania, tique verbal ou hábito marcante",
   "relationships": [
     { "targetId": "ID de outro NPC existente (opcional)", "targetName": "Nome", "relation": "Como se conhecem ou o que aconteceu entre eles" }
   ],
-  "kokoroVoice": "pf_dora" (para mulher/criança) ou "pm_alex" (homem jovem/adulto) ou "pm_santa" (homem maduro/grave),
-  "pitchFactor": 0.90 a 1.18,
   "greeting": "Uma frase falada em primeira pessoa de 1 a 2 sentenças ao encontrar o jogador pela primeira vez."
 }`;
 
-  const userPrompt = `Seed aleatória: #${seedHint}.
-Cidade/Local de Spawn: ${residence.town} (${residence.street}, X=${residence.x}, Y=${residence.y}).
-${genderInstruction}
-${ageInstruction}
-${themeInstruction}${peersContext}
+  const userPrompt = `Dados do sobrevivente:
+- Sexo: ${genderLabel}
+- Idade: ${age} anos
+- Personalidade: ${trait}
+- Localização: ${locationLine}${themeLine}${peersContext}
 Responda exclusivamente com o JSON do personagem.`;
+
+  return {
+    systemPrompt,
+    userPrompt,
+    residence,
+    otherPeers,
+    gender,
+    age,
+    trait,
+    psychologyStats,
+    kokoroVoice,
+    pitchFactor
+  };
+}
+
+async function generateRandomCharacter(config, options = {}) {
+  const {
+    systemPrompt,
+    userPrompt: defaultUserPrompt,
+    residence,
+    otherPeers,
+    gender,
+    age,
+    trait,
+    psychologyStats,
+    kokoroVoice,
+    pitchFactor
+  } = buildRandomCharacterPrompt(options);
+  const userPrompt = String(options.customUserPrompt || "").trim() || defaultUserPrompt;
 
   let parsed = null;
   let lastParseErr = null;
@@ -2311,35 +2378,6 @@ Responda exclusivamente com o JSON do personagem.`;
   if (!parsed) {
     throw lastParseErr || new Error("Falha ao interpretar JSON do personagem.");
   }
-  const gender = requestedGender === "male"
-    ? "male"
-    : (requestedGender === "female"
-      ? "female"
-      : (String(parsed.gender || "").toLowerCase().startsWith("f") ? "female" : "male"));
-  let age = Math.round(Number(parsed.age) || Math.round((minAge + maxAge) / 2));
-  if (bounds) {
-    if (age < minAge || age > maxAge) {
-      age = minAge + Math.floor(Math.random() * (maxAge - minAge + 1));
-    }
-  } else {
-    age = Math.max(5, Math.min(90, age));
-  }
-  const clampStat = (v, def) => Math.max(10, Math.min(95, Math.round(Number(v ?? def))));
-
-  let kokoroVoice = String(parsed.kokoroVoice || "").trim();
-  if (!VALID_PT_KOKORO_VOICES.has(kokoroVoice) || gender === "female" || age <= 12) {
-    if (gender === "female" || age <= 12) kokoroVoice = "pf_dora";
-    else if (age >= 45) kokoroVoice = "pm_santa";
-    else kokoroVoice = "pm_alex";
-  }
-
-  let pitchFactor = Number(parsed.pitchFactor);
-  if (!Number.isFinite(pitchFactor) || pitchFactor < 0.78 || pitchFactor > 1.30 || age <= 12) {
-    if (age <= 12) pitchFactor = 1.20;
-    else if (gender === "female") pitchFactor = 1.00;
-    else if (age >= 50) pitchFactor = 0.92;
-    else pitchFactor = 1.00;
-  }
 
   const validPeerIds = new Set(otherPeers.map(p => p.id));
   const relationships = Array.isArray(parsed.relationships)
@@ -2361,15 +2399,12 @@ Responda exclusivamente com o JSON do personagem.`;
     gender,
     profession: String(parsed.profession || "Sobrevivente").trim(),
     personality: {
-      trait: String(parsed.personality?.trait || "Cauteloso e pragmático").trim(),
-      backstory: String(parsed.personality?.backstory || `Sobreviveu aos primeiros dias em ${residence.baseTown}.`).trim()
+      trait,
+      backstory: String(parsed.backstory || parsed.personality?.backstory || `Sobreviveu aos primeiros dias em ${residence.baseTown}.`).trim()
     },
     psychology: {
-      values: String(parsed.psychology?.values || "Valoriza lealdade e sobrevivência.").trim(),
-      stubbornness: clampStat(parsed.psychology?.stubbornness, 55),
-      empathy: clampStat(parsed.psychology?.empathy, 60),
-      courage: clampStat(parsed.psychology?.courage, 55),
-      independence: clampStat(parsed.psychology?.independence, 65)
+      values: String(parsed.values || parsed.psychology?.values || "Valoriza lealdade e sobrevivência.").trim(),
+      ...psychologyStats
     },
     appearance: String(parsed.appearance || "Roupas gastas de Knox County.").trim(),
     quirk: String(parsed.quirk || "Observa todas as saídas antes de falar.").trim(),
@@ -2390,7 +2425,8 @@ Responda exclusivamente com o JSON do personagem.`;
     trust: 50,
     state: { currentOrder: "Aguardando" },
     createdAt: new Date().toISOString(),
-    providerUsed: String(config?.provider || "lmstudio").toUpperCase()
+    providerUsed: String(config?.provider || "lmstudio").toUpperCase(),
+    promptSent: `[SYSTEM]\n${systemPrompt}\n\n[USER]\n${userPrompt}`
   };
 }
 
@@ -2408,13 +2444,16 @@ async function generateRandomPhraseForNpc(config, options = {}) {
     ? "falando pelo rádio walkie-talkie (curto e urgente)"
     : "falando presencialmente com outro sobrevivente";
 
+  const { getTtsPromptHint } = require("./tts-models");
+  const ttsTagHint = getTtsPromptHint(config?.ttsProvider);
   const systemPrompt = `Você escreve falas curtas e realistas para NPCs de Project Zomboid (apocalipse zumbi, Kentucky 1993).
-Responda APENAS com a fala em primeira pessoa ${langHint}, sem aspas extras, sem nome antes, sem markdown, 1 a 2 frases curtas.`;
+Responda APENAS com a fala em primeira pessoa ${langHint}, sem aspas extras, sem nome antes, sem markdown, 1 a 2 frases curtas.
+${ttsTagHint}`;
 
   const userPrompt = `Personagem: ${name}
-Descrição/background: ${description || "Sobrevivente comum em Knox County."}
+Descrição/background: ${description || "Sobrevivente comum em Knox Country."}
 Contexto: ${modeHint}.
-Crie uma frase nova e diferente que esse personagem diria agora (seed #${Math.floor(Math.random() * 100000)}).`;
+Crie uma frase nova e diferente que esse personagem diria agora.`;
 
   const raw = await callActiveLlmRaw(config, systemPrompt, userPrompt, 0.95, 420);
   const cleaned = String(raw || "")
@@ -2431,6 +2470,7 @@ module.exports = {
   generateDialogue,
   generateVoiceDialogue,
   generateSocialDialogue,
+  buildRandomCharacterPrompt,
   generateRandomCharacter,
   generateRandomPhraseForNpc,
   buildSystemPrompt,

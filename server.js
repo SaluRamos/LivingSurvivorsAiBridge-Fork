@@ -40,12 +40,15 @@ const http = require("http");
 const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
-const { generateDialogue, generateVoiceDialogue, generateSocialDialogue, generateRandomCharacter, generateRandomPhraseForNpc } = require("./ai-providers");
+const { generateDialogue, generateVoiceDialogue, generateSocialDialogue, buildRandomCharacterPrompt, generateRandomCharacter, generateRandomPhraseForNpc } = require("./ai-providers");
 const { audioIO, enhanceCapturedMicWav } = require("./audio-io");
 const { speakElenaReply } = require("./voice-engine");
 const { startBackgroundVisionRefresh } = require("./screen-vision");
 const lmGpu = require("./lmstudio-gpu");
 const { getMapIndex, getVectorMapData, getZLevelsData, getFloorRooms, describeCoord } = require("./map-data");
+const { ensureKokoroInstalled } = require("./kokoro-setup");
+const { ensureChatterboxInstalled } = require("./chatterbox-setup");
+const { getAllTtsModels } = require("./tts-models");
 
 const CONFIG_FILE = path.join(__dirname, "config.json");
 const GENERATED_CHARS_FILE = path.join(__dirname, "generated-survivors.json");
@@ -67,6 +70,7 @@ function saveGeneratedCharacters(list) {
 }
 let config = {
   provider: "gemini",
+  characterProvider: "same",
   geminiKey: "",
   groqKey: "",
   openaiKey: "",
@@ -76,8 +80,11 @@ let config = {
   lmstudioModel: "auto",
   lmstudioGpu: "app",
   lmstudioGgufPath: "",
+  kokoroGpu: "cpu",
+  chatterboxGpu: "auto",
   ttsProvider: "kokoro",
   kokoroUrl: "http://127.0.0.1:8880",
+  chatterboxUrl: "http://127.0.0.1:8881",
   voiceVolume: 1.5,
   port: 3000
 };
@@ -773,7 +780,6 @@ const server = http.createServer(async (req, res) => {
         if (deviceId === "app" || !deviceId) {
           lmGpu.stopGpuServer();
           saveConfig({
-            provider: "lmstudio",
             lmstudioGpu: "app",
             lmstudioUrl: "http://127.0.0.1:1234"
           });
@@ -785,7 +791,6 @@ const server = http.createServer(async (req, res) => {
 
         const started = await lmGpu.startOnGpu(deviceId, modelPath, 1235, addLog);
         saveConfig({
-          provider: "lmstudio",
           lmstudioGpu: deviceId,
           lmstudioGgufPath: modelPath,
           lmstudioUrl: started.url,
@@ -797,6 +802,137 @@ const server = http.createServer(async (req, res) => {
           lmstudioUrl: started.url,
           message: `Modelo carregado na GPU ${deviceId} (porta 1235)!`
         }));
+      } catch (e) {
+        res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: e.message }));
+      }
+    });
+    return;
+  }
+
+  // API: Registro de modelos TTS (tags, descricao, GPU e auto-setup)
+  if (url.pathname === "/api/tts/models" && req.method === "GET") {
+    res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+    res.end(JSON.stringify({ ok: true, active: config.ttsProvider || "kokoro", models: getAllTtsModels() }));
+    return;
+  }
+
+  // API: Listar GPUs disponíveis para o Chatterbox Turbo (CUDA + CPU)
+  if (url.pathname === "/api/chatterbox/devices" && req.method === "GET") {
+    const baseUrl = String(config.chatterboxUrl || "http://127.0.0.1:8881").replace(/\/+$/, "");
+    let devices = [
+      { id: "auto", label: "Automático (CUDA se disponível, senão CPU)" },
+      { id: "cuda:0", label: "CUDA 0 (GPU NVIDIA)" },
+      { id: "cpu", label: "CPU (Processador — Lento)" }
+    ];
+    let activeDevice = config.chatterboxGpu || "auto";
+    let online = false;
+    try {
+      const cbRes = await fetch(`${baseUrl}/devices`, { signal: AbortSignal.timeout(2500) });
+      if (cbRes.ok) {
+        const cbData = await cbRes.json();
+        if (Array.isArray(cbData.devices) && cbData.devices.length > 0) devices = cbData.devices;
+        if (cbData.activeDevice) activeDevice = cbData.activeDevice;
+        online = true;
+      }
+    } catch (e) {}
+    res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+    res.end(JSON.stringify({ ok: true, online, activeDevice, selectedGpu: config.chatterboxGpu || "auto", devices }));
+    return;
+  }
+
+  // API: Aplicar e salvar GPU do Chatterbox Turbo
+  if (url.pathname === "/api/chatterbox/gpu" && req.method === "POST") {
+    let body = "";
+    req.on("data", chunk => body += chunk);
+    req.on("end", async () => {
+      try {
+        const payload = JSON.parse(body || "{}");
+        const device = String(payload.device || "auto").trim();
+        saveConfig({ chatterboxGpu: device });
+        const baseUrl = String(config.chatterboxUrl || "http://127.0.0.1:8881").replace(/\/+$/, "");
+        let used = device;
+        try {
+          const cbRes = await fetch(`${baseUrl}/device`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ device }),
+            signal: AbortSignal.timeout(30000)
+          });
+          const cbData = await cbRes.json();
+          if (!cbRes.ok || !cbData.ok) throw new Error(cbData.error || `HTTP ${cbRes.status}`);
+          used = cbData.device || device;
+        } catch (cbErr) {
+          addLog("AVISO", `GPU do Chatterbox Turbo salva (${device}), será usada ao iniciar o motor: ${cbErr.message}`);
+        }
+        addLog("VOZ", `Dispositivo do Chatterbox Turbo alterado para [${used}] e salvo nas configurações!`);
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: true, device: used, message: `Chatterbox Turbo configurado para [${used}] e salvo!` }));
+      } catch (e) {
+        res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: e.message }));
+      }
+    });
+    return;
+  }
+
+  // API: Listar GPUs disponíveis para o Kokoro-TTS (DirectML + CPU)
+  if (url.pathname === "/api/kokoro/devices" && req.method === "GET") {
+    const baseUrl = String(config.kokoroUrl || "http://127.0.0.1:8880").replace(/\/+$/, "");
+    let devices = [{ id: "cpu", label: "CPU (Processador — Padrão)" }];
+    let activeDevice = config.kokoroGpu || "cpu";
+    let online = false;
+    try {
+      const kRes = await fetch(`${baseUrl}/devices`, { signal: AbortSignal.timeout(2500) });
+      if (kRes.ok) {
+        const kData = await kRes.json();
+        if (Array.isArray(kData.devices) && kData.devices.length > 0) devices = kData.devices;
+        if (kData.activeDevice) activeDevice = kData.activeDevice;
+        online = true;
+      }
+    } catch (e) {}
+    if (!online) {
+      try {
+        const lmInfo = await lmGpu.listDevices();
+        (lmInfo.devices || []).forEach((d, idx) => {
+          devices.push({ id: `dml:${idx}`, label: `GPU ${idx}: ${d.label}` });
+        });
+      } catch (e) {}
+    }
+    res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+    res.end(JSON.stringify({ ok: true, online, activeDevice, selectedGpu: config.kokoroGpu || "cpu", devices }));
+    return;
+  }
+
+  // API: Aplicar e salvar GPU para o Kokoro-TTS
+  if (url.pathname === "/api/kokoro/gpu" && req.method === "POST") {
+    let body = "";
+    req.on("data", chunk => body += chunk);
+    req.on("end", async () => {
+      try {
+        const payload = JSON.parse(body || "{}");
+        const device = String(payload.device || "cpu").trim();
+        saveConfig({ kokoroGpu: device });
+        const baseUrl = String(config.kokoroUrl || "http://127.0.0.1:8880").replace(/\/+$/, "");
+        let used = device;
+        try {
+          const kRes = await fetch(`${baseUrl}/device`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ device }),
+            signal: AbortSignal.timeout(20000)
+          });
+          const kData = await kRes.json();
+          if (!kRes.ok || !kData.ok) {
+            throw new Error(kData.error || `HTTP ${kRes.status}`);
+          }
+          used = kData.device || device;
+        } catch (kErr) {
+          addLog("AVISO", `GPU do Kokoro salva (${device}), será usada ao iniciar o Kokoro: ${kErr.message}`);
+        }
+        addLog("VOZ", `Dispositivo do Kokoro-TTS alterado para [${used}] e salvo nas configurações!`);
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: true, device: used, message: `Kokoro-TTS configurado para [${used}] e salvo!` }));
       } catch (e) {
         res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
         res.end(JSON.stringify({ ok: false, error: e.message }));
@@ -832,7 +968,10 @@ const server = http.createServer(async (req, res) => {
           if (updates.openaiKey && updates.openaiKey.includes("...")) delete updates.openaiKey;
 
           saveConfig(updates);
-          addLog("CONFIG", `Configuração atualizada! Provedor ativo: [${config.provider.toUpperCase()}]`);
+          if (config.ttsProvider === "chatterbox-turbo") {
+            startChatterboxServerIfSelected();
+          }
+          addLog("CONFIG", `Configuração atualizada! Provedor: [${config.provider.toUpperCase()}] | TTS: [${String(config.ttsProvider || "kokoro").toUpperCase()}]`);
           res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
           res.end(JSON.stringify({ success: true, message: "Configuração salva com sucesso!" }));
         } catch (e) {
@@ -942,6 +1081,25 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (url.pathname === "/api/characters/preview-prompt" && req.method === "POST") {
+    let body = "";
+    req.on("data", chunk => body += chunk);
+    req.on("end", () => {
+      try {
+        const payload = body.trim() ? JSON.parse(body) : {};
+        const existingList = loadGeneratedCharacters();
+        const built = buildRandomCharacterPrompt({ ...payload, existingCharacters: existingList });
+        const fullPrompt = `[SYSTEM]\n${built.systemPrompt}\n\n[USER]\n${built.userPrompt}`;
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: true, fullPrompt, residence: built.residence }));
+      } catch (err) {
+        res.writeHead(500, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      }
+    });
+    return;
+  }
+
   if (url.pathname === "/api/characters/generate-draft" && req.method === "POST") {
     let body = "";
     req.on("data", chunk => body += chunk);
@@ -949,9 +1107,17 @@ const server = http.createServer(async (req, res) => {
       try {
         const payload = body.trim() ? JSON.parse(body) : {};
         const existingList = loadGeneratedCharacters();
-        addLog("IA", `Gerando rascunho aleatório via [${config.provider.toUpperCase()}] (Cidade: ${payload.city || "Aleatória"})...`);
-        const character = await generateRandomCharacter(config, { ...payload, existingCharacters: existingList });
-        addLog("IA", `Rascunho criado: ${character.fullname} (${character.age}a, ${character.profession}) em ${character.spawnLocation?.town || "Knox County"}`);
+        const charProvider = (config.characterProvider && config.characterProvider !== "same") ? config.characterProvider : config.provider;
+        if (charProvider === "lmstudio" && config.lmstudioGpu && config.lmstudioGpu !== "app" && config.lmstudioGgufPath) {
+          try {
+            const started = await lmGpu.startOnGpu(config.lmstudioGpu, config.lmstudioGgufPath, 1235, addLog);
+            if (started?.url && config.lmstudioUrl !== started.url) saveConfig({ lmstudioUrl: started.url });
+          } catch (e) {}
+        }
+        const charConfig = { ...config, provider: charProvider };
+        addLog("IA", `Gerando rascunho aleatório via [${charProvider.toUpperCase()}] (Cidade: ${payload.city || "Aleatória"})...`);
+        const character = await generateRandomCharacter(charConfig, { ...payload, existingCharacters: existingList });
+        addLog("IA", `Rascunho criado: ${character.fullname} (${character.age}a, ${character.profession}) em ${character.spawnLocation?.town || "Knox Country"}`);
         res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
         res.end(JSON.stringify({ ok: true, character }));
       } catch (err) {
@@ -1045,8 +1211,16 @@ const server = http.createServer(async (req, res) => {
       try {
         const payload = body.trim() ? JSON.parse(body) : {};
         const existingList = loadGeneratedCharacters();
-        addLog("IA", `Gerando novo sobrevivente aleatório via [${config.provider.toUpperCase()}] (Cidade: ${payload.city || "Aleatória"})...`);
-        const character = await generateRandomCharacter(config, { ...payload, existingCharacters: existingList });
+        const charProvider = (config.characterProvider && config.characterProvider !== "same") ? config.characterProvider : config.provider;
+        if (charProvider === "lmstudio" && config.lmstudioGpu && config.lmstudioGpu !== "app" && config.lmstudioGgufPath) {
+          try {
+            const started = await lmGpu.startOnGpu(config.lmstudioGpu, config.lmstudioGgufPath, 1235, addLog);
+            if (started?.url && config.lmstudioUrl !== started.url) saveConfig({ lmstudioUrl: started.url });
+          } catch (e) {}
+        }
+        const charConfig = { ...config, provider: charProvider };
+        addLog("IA", `Gerando novo sobrevivente aleatório via [${charProvider.toUpperCase()}] (Cidade: ${payload.city || "Aleatória"})...`);
+        const character = await generateRandomCharacter(charConfig, { ...payload, existingCharacters: existingList });
         existingList.unshift(character);
         saveGeneratedCharacters(existingList.slice(0, 100));
         addLog("IA", `Personagem gerado: ${character.fullname} (${character.age}a, ${character.profession}) em ${character.spawnLocation?.town || "Knox County"} (${character.spawnLocation?.x}, ${character.spawnLocation?.y})`);
@@ -1515,8 +1689,20 @@ function renderDashboardHtml() {
       <p class="card-desc">Escolha onde a inteligência dos sobreviventes será processada. Todas as chaves ficam armazenadas localmente no seu computador, fora dos arquivos do jogo.</p>
 
       <div class="form-group">
-        <label for="providerSelect">Provedor de IA Ativo:</label>
+        <label for="providerSelect">Provedor de IA para Falas / Diálogos:</label>
         <select id="providerSelect" onchange="selectProvider(this.value)" style="width:100%; padding:11px 12px; border-radius:10px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(56,189,248,0.45); font-size:14px; font-weight:500;">
+          <option value="lmstudio">LM Studio (Local — Roda na sua GPU)</option>
+          <option value="ollama">Ollama (Local — Sem Internet)</option>
+          <option value="gemini">Google Gemini (Nuvem Grátis — 15 RPM)</option>
+          <option value="groq">Groq Cloud (Nuvem Grátis — Llama 3)</option>
+          <option value="openai">OpenAI (GPT-4o-mini — Chave Própria)</option>
+        </select>
+      </div>
+
+      <div class="form-group">
+        <label for="characterProviderSelect">Provedor de IA para Geração de Personagens (Background):</label>
+        <select id="characterProviderSelect" onchange="selectCharacterProvider(this.value)" style="width:100%; padding:11px 12px; border-radius:10px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(168,85,247,0.45); font-size:14px; font-weight:500;">
+          <option value="same">Mesmo provedor das falas (Padrão)</option>
           <option value="lmstudio">LM Studio (Local — Roda na sua GPU)</option>
           <option value="ollama">Ollama (Local — Sem Internet)</option>
           <option value="gemini">Google Gemini (Nuvem Grátis — 15 RPM)</option>
@@ -1572,6 +1758,39 @@ function renderDashboardHtml() {
         <input type="password" id="openaiKey" placeholder="Cole sua chave sk-..." />
       </div>
 
+      <!-- Seletor de Motor TTS e GPU -->
+      <div class="form-group" style="margin-top: 14px; padding-top: 14px; border-top: 1px solid rgba(255,255,255,0.08);">
+        <label for="ttsProviderSelect">Motor de Voz (TTS):</label>
+        <select id="ttsProviderSelect" onchange="selectTtsProvider(this.value)" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(52,211,153,0.45); font-size:14px; font-weight:500;">
+          <option value="kokoro">Kokoro-82M (Local — Leve, 54 vozes)</option>
+          <option value="chatterbox-turbo">Chatterbox Turbo (Local — GPU, Tags de Emoção)</option>
+          <option value="gemini">Google Gemini TTS (Nuvem)</option>
+          <option value="sapi">Windows SAPI (Offline Básico)</option>
+        </select>
+
+        <div id="kokoroGpuGroup" style="margin-top:10px;">
+          <label for="kokoroGpu">Placa de Vídeo (GPU) para Kokoro-TTS:</label>
+          <div style="display:flex; gap:8px;">
+            <select id="kokoroGpu" style="flex:1; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
+              <option value="cpu">CPU (Processador — Padrão)</option>
+            </select>
+            <button type="button" class="btn btn-secondary" style="flex:0 0 auto; padding:10px 14px;" onclick="applyKokoroGpu()">Aplicar GPU TTS</button>
+          </div>
+        </div>
+
+        <div id="chatterboxGpuGroup" style="display:none; margin-top:10px;">
+          <label for="chatterboxGpu">Placa de Vídeo (GPU) para Chatterbox Turbo:</label>
+          <div style="display:flex; gap:8px;">
+            <select id="chatterboxGpu" style="flex:1; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
+              <option value="auto">Automático (CUDA se disponível, senão CPU)</option>
+            </select>
+            <button type="button" class="btn btn-secondary" style="flex:0 0 auto; padding:10px 14px;" onclick="applyChatterboxGpu()">Aplicar GPU TTS</button>
+          </div>
+        </div>
+
+        <div id="ttsTagsBox" style="margin-top:10px; padding:10px 12px; border-radius:8px; background:rgba(2,6,23,0.65); border:1px solid rgba(255,255,255,0.09); font-size:12px; color:#cbd5e1; line-height:1.45;"></div>
+      </div>
+
       <div class="btn-row">
         <button class="btn btn-primary" onclick="saveConfiguration()">Salvar Configuração</button>
         <button class="btn btn-secondary" onclick="testConnection()">Testar Geração de Texto</button>
@@ -1603,16 +1822,16 @@ function renderDashboardHtml() {
         </div>
         <div>
           <label for="genCity">Cidade de Spawn (<span id="mapResTotal">5843</span> casas):</label>
-          <select id="genCity" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
+          <select id="genCity" onchange="refreshNpcPromptPreview()" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
             <option value="random" selected>Aleatória (Todo Knox Country)</option>
           </select>
         </div>
       </div>
 
-      <div style="display:grid; grid-template-columns: 1fr 1fr; gap:12px; margin-bottom:12px;">
+      <div style="display:grid; grid-template-columns: 1fr 1fr 1fr; gap:12px; margin-bottom:12px;">
         <div>
           <label for="genAgeRange">Faixa de Idade (Aleatório):</label>
-          <select id="genAgeRange" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
+          <select id="genAgeRange" onchange="refreshNpcPromptPreview()" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
             <option value="random" selected>Aleatório</option>
             <option value="0-12">0 - 12 anos</option>
             <option value="12-18">12 - 18 anos</option>
@@ -1625,10 +1844,26 @@ function renderDashboardHtml() {
         </div>
         <div>
           <label for="genGender">Sexo (Aleatório):</label>
-          <select id="genGender" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
+          <select id="genGender" onchange="refreshNpcPromptPreview()" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
             <option value="random" selected>Aleatório</option>
             <option value="male">Masculino</option>
             <option value="female">Feminino</option>
+          </select>
+        </div>
+        <div>
+          <label for="genPersonality">Personalidade:</label>
+          <select id="genPersonality" onchange="refreshNpcPromptPreview()" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
+            <option value="random" selected>Aleatório</option>
+            <option value="Corajoso e protetor">Corajoso e protetor</option>
+            <option value="Cauteloso e desconfiado">Cauteloso e desconfiado</option>
+            <option value="Sarcástico e pragmático">Sarcástico e pragmático</option>
+            <option value="Empático e calmo">Empático e calmo</option>
+            <option value="Teimoso e impulsivo">Teimoso e impulsivo</option>
+            <option value="Analítico e organizado">Analítico e organizado</option>
+            <option value="Assustado e ansioso">Assustado e ansioso</option>
+            <option value="Carismático e otimista">Carismático e otimista</option>
+            <option value="Solitário e frio">Solitário e frio</option>
+            <option value="Irônico e bem-humorado">Irônico e bem-humorado</option>
           </select>
         </div>
       </div>
@@ -1682,6 +1917,11 @@ function renderDashboardHtml() {
       <div style="margin-bottom:12px;">
         <label for="testVoiceText">Frase de Teste:</label>
         <textarea id="testVoiceText" rows="2" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14); font-family:inherit; resize:vertical;">Ei! Cuidado ali na esquina, tem dois infectados perto daquele carro de polícia!</textarea>
+      </div>
+
+      <div style="margin-bottom:12px;">
+        <label for="npcPromptPreview">Prompt enviado para a LLM (prévia antes de gerar):</label>
+        <textarea id="npcPromptPreview" rows="5" readonly style="width:100%; padding:10px; border-radius:8px; background:rgba(2,6,23,0.75); color:#94a3b8; border:1px solid rgba(255,255,255,0.1); font-family:'JetBrains Mono', monospace; font-size:11.5px; line-height:1.45; resize:vertical;"></textarea>
       </div>
 
       <div class="btn-row" style="margin-top:14px;">
@@ -1748,6 +1988,83 @@ function renderDashboardHtml() {
 
   <script>
     let currentProvider = "gemini";
+    let currentCharacterProvider = "same";
+    let currentTtsProvider = "kokoro";
+    let ttsModelsCatalog = [];
+
+    async function loadTtsModels(selectedId) {
+      try {
+        const res = await fetch('/api/tts/models');
+        const data = await res.json();
+        if (!data.ok || !Array.isArray(data.models)) return;
+        ttsModelsCatalog = data.models;
+        const sel = document.getElementById('ttsProviderSelect');
+        if (sel) {
+          sel.innerHTML = ttsModelsCatalog.map(m =>
+            '<option value="' + m.id + '">' + escHtml(m.label) + '</option>'
+          ).join('');
+        }
+        selectTtsProvider(selectedId || data.active || 'kokoro');
+      } catch (e) {}
+    }
+
+    function selectTtsProvider(id) {
+      currentTtsProvider = id || 'kokoro';
+      const sel = document.getElementById('ttsProviderSelect');
+      if (sel) sel.value = currentTtsProvider;
+      const kGrp = document.getElementById('kokoroGpuGroup');
+      const cbGrp = document.getElementById('chatterboxGpuGroup');
+      if (kGrp) kGrp.style.display = currentTtsProvider === 'kokoro' ? 'block' : 'none';
+      if (cbGrp) cbGrp.style.display = currentTtsProvider === 'chatterbox-turbo' ? 'block' : 'none';
+      const tagsBox = document.getElementById('ttsTagsBox');
+      if (tagsBox) {
+        const info = ttsModelsCatalog.find(m => m.id === currentTtsProvider);
+        if (info) {
+          const tagsHtml = (info.tags && info.tags.length > 0)
+            ? info.tags.map(t => '<code style="color:#6ee7b7; background:rgba(16,185,129,0.12); padding:1px 5px; border-radius:4px;">' + escHtml(t.tag) + '</code> ' + escHtml(t.description)).join(' &bull; ')
+            : 'Nenhuma tag especial suportada neste motor.';
+          tagsBox.innerHTML = '<strong>Tags para a LLM (' + escHtml(info.id) + '):</strong> ' + tagsHtml;
+        } else {
+          tagsBox.textContent = '';
+        }
+      }
+    }
+
+    async function loadChatterboxDevices(selectedGpu, retryCount = 0) {
+      try {
+        const res = await fetch('/api/chatterbox/devices');
+        const data = await res.json();
+        const sel = document.getElementById('chatterboxGpu');
+        if (!sel || !data.ok) return;
+        sel.innerHTML = '';
+        for (const d of (data.devices || [])) {
+          const opt = document.createElement('option');
+          opt.value = d.id;
+          opt.textContent = d.label;
+          sel.appendChild(opt);
+        }
+        sel.value = selectedGpu || data.selectedGpu || data.activeDevice || 'auto';
+        if (!data.online && currentTtsProvider === 'chatterbox-turbo' && retryCount < 6) {
+          setTimeout(() => loadChatterboxDevices(selectedGpu, retryCount + 1), 3000);
+        }
+      } catch (e) {}
+    }
+
+    async function applyChatterboxGpu() {
+      const device = document.getElementById('chatterboxGpu')?.value || 'auto';
+      showAlert('Alterando GPU do Chatterbox Turbo para [' + device + ']...', false);
+      try {
+        const res = await fetch('/api/chatterbox/gpu', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ device })
+        });
+        const data = await res.json();
+        showAlert(data.ok ? data.message : ('Erro: ' + (data.error || 'falha')), !data.ok);
+      } catch (e) {
+        showAlert('Erro ao alterar GPU do Chatterbox: ' + e.message, true);
+      }
+    }
 
     function switchTab(tab) {
       const isMain = tab !== 'voices';
@@ -1760,22 +2077,37 @@ function renderDashboardHtml() {
       }
     }
 
+    function updateProviderGroupsVisibility() {
+      const activeSet = new Set([currentProvider]);
+      if (currentCharacterProvider && currentCharacterProvider !== 'same') {
+        activeSet.add(currentCharacterProvider);
+      }
+      document.getElementById('groupGemini').style.display = activeSet.has('gemini') ? 'block' : 'none';
+      document.getElementById('groupGroq').style.display = activeSet.has('groq') ? 'block' : 'none';
+      document.getElementById('groupOllama').style.display = activeSet.has('ollama') ? 'block' : 'none';
+      document.getElementById('groupLmstudio').style.display = activeSet.has('lmstudio') ? 'block' : 'none';
+      document.getElementById('groupOpenai').style.display = activeSet.has('openai') ? 'block' : 'none';
+    }
+
     function selectProvider(p) {
       currentProvider = p;
       const sel = document.getElementById('providerSelect');
       if (sel) sel.value = p;
+      updateProviderGroupsVisibility();
+    }
 
-      document.getElementById('groupGemini').style.display = p === 'gemini' ? 'block' : 'none';
-      document.getElementById('groupGroq').style.display = p === 'groq' ? 'block' : 'none';
-      document.getElementById('groupOllama').style.display = p === 'ollama' ? 'block' : 'none';
-      document.getElementById('groupLmstudio').style.display = p === 'lmstudio' ? 'block' : 'none';
-      document.getElementById('groupOpenai').style.display = p === 'openai' ? 'block' : 'none';
+    function selectCharacterProvider(p) {
+      currentCharacterProvider = p || 'same';
+      const sel = document.getElementById('characterProviderSelect');
+      if (sel) sel.value = currentCharacterProvider;
+      updateProviderGroupsVisibility();
     }
 
     async function loadConfig() {
       try {
         const res = await fetch('/api/config');
         const data = await res.json();
+        if (data.characterProvider) selectCharacterProvider(data.characterProvider);
         if (data.provider) selectProvider(data.provider);
         if (data.geminiKey) document.getElementById('geminiKey').value = data.geminiKey;
         if (data.groqKey) document.getElementById('groqKey').value = data.groqKey;
@@ -1784,6 +2116,9 @@ function renderDashboardHtml() {
         if (data.lmstudioUrl) document.getElementById('lmstudioUrl').value = data.lmstudioUrl;
         if (data.lmstudioModel) document.getElementById('lmstudioModel').value = data.lmstudioModel;
         await loadLmStudioDevices(data.lmstudioGpu, data.lmstudioGgufPath);
+        await loadTtsModels(data.ttsProvider || 'kokoro');
+        await loadKokoroDevices(data.kokoroGpu);
+        await loadChatterboxDevices(data.chatterboxGpu);
         if (data.openaiKey) document.getElementById('openaiKey').value = data.openaiKey;
         const volEl = document.getElementById('voiceVolume');
         if (volEl && typeof data.voiceVolume === 'number') {
@@ -1852,17 +2187,69 @@ function renderDashboardHtml() {
       }
     }
 
+    async function loadKokoroDevices(selectedGpu, retryCount = 0) {
+      try {
+        const res = await fetch('/api/kokoro/devices');
+        const data = await res.json();
+        const sel = document.getElementById('kokoroGpu');
+        if (!sel || !data.ok) return;
+        sel.innerHTML = '';
+        for (const d of (data.devices || [])) {
+          const opt = document.createElement('option');
+          opt.value = d.id;
+          opt.textContent = d.label;
+          sel.appendChild(opt);
+        }
+        sel.value = selectedGpu || data.selectedGpu || data.activeDevice || 'cpu';
+        if (!data.online && retryCount < 6) {
+          setTimeout(() => loadKokoroDevices(selectedGpu, retryCount + 1), 2500);
+        }
+      } catch (e) {}
+    }
+
+    async function applyKokoroGpu() {
+      const device = document.getElementById('kokoroGpu')?.value || 'cpu';
+      showAlert('Alterando GPU do Kokoro-TTS para [' + device + ']...', false);
+      try {
+        const res = await fetch('/api/kokoro/gpu', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ device })
+        });
+        const data = await res.json();
+        if (data.ok) {
+          showAlert(data.message, false);
+        } else {
+          showAlert('Erro ao alterar GPU do Kokoro: ' + (data.error || 'falha'), true);
+        }
+      } catch (e) {
+        showAlert('Erro ao alterar GPU do Kokoro: ' + e.message, true);
+      }
+    }
+
     async function saveConfiguration() {
       const volEl = document.getElementById('voiceVolume');
+      const kokoroGpu = document.getElementById('kokoroGpu')?.value || 'cpu';
+      const chatterboxGpu = document.getElementById('chatterboxGpu')?.value || 'auto';
+      const ttsProvider = document.getElementById('ttsProviderSelect')?.value || currentTtsProvider || 'kokoro';
+      const characterProvider = document.getElementById('characterProviderSelect')?.value || 'same';
+      const lmstudioGpu = document.getElementById('lmstudioGpu')?.value || 'app';
+      const lmstudioGgufPath = document.getElementById('lmstudioGguf')?.value || '';
       const payload = {
         provider: currentProvider,
+        characterProvider,
+        ttsProvider,
         geminiKey: document.getElementById('geminiKey').value.trim(),
         groqKey: document.getElementById('groqKey').value.trim(),
         ollamaUrl: document.getElementById('ollamaUrl').value.trim(),
         ollamaModel: document.getElementById('ollamaModel').value.trim(),
         lmstudioUrl: document.getElementById('lmstudioUrl').value.trim(),
         lmstudioModel: document.getElementById('lmstudioModel').value.trim() || 'auto',
-        openaiKey: document.getElementById('openaiKey').value.trim()
+        lmstudioGpu,
+        lmstudioGgufPath,
+        openaiKey: document.getElementById('openaiKey').value.trim(),
+        kokoroGpu,
+        chatterboxGpu
       };
       if (volEl) {
         payload.voiceVolume = Math.round(Number(volEl.value || 150)) / 100;
@@ -2039,18 +2426,42 @@ function renderDashboardHtml() {
     let selectedGenCharId = null;
     let currentDraftMeta = null;
 
+    async function refreshNpcPromptPreview() {
+      const box = document.getElementById('npcPromptPreview');
+      if (!box) return;
+      const city = document.getElementById('genCity')?.value || 'random';
+      const gender = document.getElementById('genGender')?.value || 'random';
+      const ageRange = document.getElementById('genAgeRange')?.value || 'random';
+      const personality = document.getElementById('genPersonality')?.value || 'random';
+      const fixedLocation = (pzMapMarker && currentDraftMeta?.spawnLocation && currentDraftMeta.spawnLocation.x === pzMapMarker.x && currentDraftMeta.spawnLocation.y === pzMapMarker.y)
+        ? currentDraftMeta.spawnLocation
+        : null;
+      try {
+        const res = await fetch('/api/characters/preview-prompt', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ city, gender, ageRange, personality, z: pzMapZ, fixedLocation })
+        });
+        const data = await res.json();
+        if (data.ok && data.fullPrompt) {
+          box.value = data.fullPrompt;
+        }
+      } catch (e) {}
+    }
+
     async function generateDraftNpc() {
       const btn = document.getElementById('btnRandomNpc');
       const city = document.getElementById('genCity')?.value || 'random';
       const gender = document.getElementById('genGender')?.value || 'random';
       const ageRange = document.getElementById('genAgeRange')?.value || 'random';
+      const personality = document.getElementById('genPersonality')?.value || 'random';
       if (btn) { btn.disabled = true; btn.textContent = 'Gerando...'; }
       showAlert('Gerando personagem aleatório + background + frase de teste com a IA...', false);
       try {
         const res = await fetch('/api/characters/generate-draft', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ city, gender, ageRange, z: pzMapZ })
+          body: JSON.stringify({ city, gender, ageRange, personality, z: pzMapZ })
         });
         const data = await res.json();
         if (!data.ok || !data.character) {
@@ -2059,6 +2470,10 @@ function renderDashboardHtml() {
         }
         const c = data.character;
         currentDraftMeta = c;
+        if (c.promptSent) {
+          const pBox = document.getElementById('npcPromptPreview');
+          if (pBox) pBox.value = c.promptSent;
+        }
         document.getElementById('npcNameInput').value = c.fullname || '';
         const descParts = [];
         if (c.profession) descParts.push(c.profession + ' (' + c.age + ' anos)');
@@ -2078,7 +2493,7 @@ function renderDashboardHtml() {
         }
         if (c.spawnLocation && Number.isFinite(c.spawnLocation.x)) {
           setMapMarker(c.spawnLocation.x, c.spawnLocation.y, false, c.spawnLocation.z ?? 0);
-          focusMapOn(c.spawnLocation.x, c.spawnLocation.y, 0.75);
+          focusMapOn(c.spawnLocation.x, c.spawnLocation.y, 2.4);
         }
         showAlert('Rascunho gerado: ' + c.fullname + '! Clique em Executar para ouvir ou Salvar para guardar na lista.', false);
       } catch (e) {
@@ -2493,7 +2908,11 @@ function renderDashboardHtml() {
             infoEl.textContent = 'Clique no mapa para marcar um ponto vermelho (X, Y, Z=0).';
           }
           bindPzMapEvents();
-          resetPzMapView();
+          if (pzMapMarker) {
+            focusMapOn(pzMapMarker.x, pzMapMarker.y, 2.4);
+          } else {
+            resetPzMapView();
+          }
         }
       } catch (e) {
         if (infoEl) infoEl.textContent = 'Erro ao carregar mapa: ' + e.message;
@@ -2591,8 +3010,10 @@ function renderDashboardHtml() {
               baseTown: d.baseTown,
               street: d.street,
               x, y, z,
-              buildingType: d.buildingLabel
+              buildingType: d.buildingLabel,
+              buildingLabel: d.buildingLabel
             };
+            refreshNpcPromptPreview();
           }
           resizeAndDrawPzMap();
         }
@@ -2919,6 +3340,7 @@ function renderDashboardHtml() {
     loadVoices();
     loadMapTowns();
     loadCharacters();
+    refreshNpcPromptPreview();
     setInterval(pollLogs, 1500);
   </script>
 </body>
@@ -2927,9 +3349,17 @@ function renderDashboardHtml() {
 
 let kokoroChild = null;
 
-function startKokoroServerIfInstalled() {
+async function startKokoroServerIfInstalled() {
   const ttsMode = String(config.ttsProvider || "kokoro").toLowerCase();
   if (ttsMode !== "kokoro" && ttsMode !== "auto") return;
+
+  try {
+    const ready = await ensureKokoroInstalled(addLog);
+    if (!ready) return;
+  } catch (setupErr) {
+    addLog("AVISO", `Auto-download do Kokoro-82M falhou: ${setupErr.message}`);
+    return;
+  }
 
   const pyExe = path.join(__dirname, "kokoro-tts", ".venv", "Scripts", "python.exe");
   const script = path.join(__dirname, "kokoro-tts", "kokoro_server.py");
@@ -2939,6 +3369,7 @@ function startKokoroServerIfInstalled() {
   try {
     kokoroChild = spawn(pyExe, [script], {
       cwd: path.join(__dirname, "kokoro-tts"),
+      env: { ...process.env, KOKORO_DEVICE: String(config.kokoroGpu || "cpu") },
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true
     });
@@ -2963,6 +3394,43 @@ function startKokoroServerIfInstalled() {
   }
 }
 
+let chatterboxChild = null;
+
+async function startChatterboxServerIfSelected() {
+  const ttsMode = String(config.ttsProvider || "kokoro").toLowerCase();
+  if (ttsMode !== "chatterbox-turbo" || chatterboxChild) return;
+  try {
+    const ready = await ensureChatterboxInstalled(addLog);
+    if (!ready) return;
+  } catch (setupErr) {
+    addLog("AVISO", `Auto-instalação do Chatterbox Turbo falhou: ${setupErr.message}`);
+    return;
+  }
+  const pyExe = path.join(__dirname, "chatterbox-tts", ".venv", "Scripts", "python.exe");
+  const script = path.join(__dirname, "chatterbox-tts", "chatterbox_server.py");
+  if (!fs.existsSync(pyExe) || !fs.existsSync(script)) return;
+  try {
+    chatterboxChild = spawn(pyExe, [script], {
+      cwd: path.join(__dirname, "chatterbox-tts"),
+      env: { ...process.env, CHATTERBOX_DEVICE: String(config.chatterboxGpu || "auto") },
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true
+    });
+    chatterboxChild.stdout.on("data", (d) => {
+      const line = String(d || "").trim();
+      if (line) addLog("VOZ", line);
+    });
+    chatterboxChild.stderr.on("data", (d) => {
+      const line = String(d || "").trim();
+      if (line && !line.includes("UserWarning")) addLog("VOZ", `[Chatterbox] ${line.slice(0, 140)}`);
+    });
+    chatterboxChild.on("exit", () => { chatterboxChild = null; });
+    process.on("exit", () => { if (chatterboxChild && !chatterboxChild.killed) try { chatterboxChild.kill(); } catch (e) {} });
+  } catch (e) {
+    addLog("AVISO", `Não foi possível iniciar Chatterbox Turbo: ${e.message}`);
+  }
+}
+
 // Inicia servidor HTTP e pre-aquece worker nativo de audio do Windows
 const PORT = config.port || 3000;
 server.on("error", (err) => {
@@ -2979,7 +3447,9 @@ server.listen(PORT, async () => {
   addLog("CONFIG", `Painel de controle: http://localhost:${PORT}`);
   addLog("CONFIG", `Canais IPC monitorados (${watched.length}): ${watched.join(" | ")}`);
   startKokoroServerIfInstalled();
-  if (config.provider === "lmstudio" && config.lmstudioGpu && config.lmstudioGpu !== "app" && config.lmstudioGgufPath) {
+  startChatterboxServerIfSelected();
+  const usesLmStudio = config.provider === "lmstudio" || config.characterProvider === "lmstudio";
+  if (usesLmStudio && config.lmstudioGpu && config.lmstudioGpu !== "app" && config.lmstudioGgufPath) {
     lmGpu.startOnGpu(config.lmstudioGpu, config.lmstudioGgufPath, 1235, addLog).catch((e) => {
       addLog("AVISO", `GPU dedicada (${config.lmstudioGpu}) não iniciou automaticamente: ${e.message}`);
     });

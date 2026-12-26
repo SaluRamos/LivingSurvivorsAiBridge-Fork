@@ -9,6 +9,8 @@ node_modules/
 kokoro-tts/.venv/
 kokoro-tts/models/
 kokoro-tts/__pycache__/
+chatterbox-tts/.venv/
+chatterbox-tts/__pycache__/
 *.onnx
 *.bin
 *.gguf

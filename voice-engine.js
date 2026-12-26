@@ -808,6 +808,29 @@ async function callKokoroTts(kokoroUrl, spokenText, questContext, survivor, aiMe
   return { pcm, voice };
 }
 
+async function callChatterboxTurboTts(chatterboxUrl, spokenText, aiMeta = {}) {
+  const baseUrl = String(chatterboxUrl || "http://127.0.0.1:8881").replace(/\/+$/, "");
+  const res = await fetch(`${baseUrl}/tts`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      text: spokenText,
+      audio_prompt_path: aiMeta?.audioPromptPath || ""
+    }),
+    signal: AbortSignal.timeout(25000)
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`Erro Chatterbox Turbo (${res.status}): ${errText.slice(0, 120)}`);
+  }
+  const ab = await res.arrayBuffer();
+  const pcm = Buffer.from(ab);
+  if (pcm.length < 64) {
+    throw new Error("Chatterbox Turbo retornou audio vazio");
+  }
+  return { pcm };
+}
+
 // Pipeline completo: Sintetiza a voz exclusiva do sobrevivente (Clementine, Kenny, Glenn, Maggie, Rick) + Filtro Walkie-Talkie + Toca no Windows
 async function speakElenaReply(config, replyText, questContext, onLog, aiMeta = {}, survivor = null) {
   const spokenText = cleanTextForSpeech(replyText, questContext);
@@ -819,9 +842,27 @@ async function speakElenaReply(config, replyText, questContext, onLog, aiMeta = 
   let ttsSource = profile.label || "GEMINI_TTS";
   let pitchOverride = profile.pitchFactor;
 
-  if (ttsMode === "kokoro" || (ttsMode === "auto" && !config.geminiKey)) {
+  if (ttsMode === "chatterbox-turbo") {
     try {
-      const kRes = await callKokoroTts(config.kokoroUrl, spokenText, questContext, survivor, aiMeta);
+      const cbRes = await callChatterboxTurboTts(config.chatterboxUrl, replyText, aiMeta);
+      rawPcm = cbRes.pcm;
+      ttsSource = `${profile.label} (ChatterboxTurbo)`;
+      const customPitch = Number(aiMeta?.pitchFactor);
+      pitchOverride = Number.isFinite(customPitch) && customPitch >= 0.5 && customPitch <= 1.6 ? customPitch : 1.0;
+    } catch (cbErr) {
+      if (onLog) {
+        onLog("VOZ", `Aviso Chatterbox Turbo: ${cbErr.message.slice(0, 80)}`);
+      }
+    }
+  }
+
+  if (!rawPcm && (ttsMode === "kokoro" || (ttsMode === "auto" && !config.geminiKey))) {
+    try {
+      const kokoroText = String(replyText || "")
+        .replace(/\[(?!(?:stop|pausa|pause)(?:\s+[\d.]+s?)?\])[^\]]{1,38}\]/gi, " ")
+        .replace(/\s+/g, " ")
+        .trim() || spokenText;
+      const kRes = await callKokoroTts(config.kokoroUrl, kokoroText, questContext, survivor, aiMeta);
       rawPcm = kRes.pcm;
       ttsSource = `${profile.label} (Kokoro:${kRes.voice})`;
       const customPitch = Number(aiMeta?.pitchFactor);
