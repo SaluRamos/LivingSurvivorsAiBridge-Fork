@@ -18,6 +18,7 @@ const TTS_MODELS = {
     supportsGpu: true,
     autoSetup: true,
     configGpuKey: "kokoroGpu",
+    languages: ["pt-br", "en-us", "en-gb", "es", "fr", "it", "ja", "zh", "hi"],
     tags: [
       { tag: "[stop]", description: "Pausa curta de silencio (0.6s)" },
       { tag: "[pausa]", description: "Pausa media de silencio (0.6s)" },
@@ -40,6 +41,7 @@ const TTS_MODELS = {
     supportsGpu: true,
     autoSetup: true,
     configGpuKey: "chatterboxGpu",
+    languages: ["en-us", "en-gb"],
     tags: [
       { tag: "[laugh]", description: "Risada completa" },
       { tag: "[chuckle]", description: "Risada leve / risinho" },
@@ -58,6 +60,23 @@ const TTS_MODELS = {
       "- [cough] -> tosse\n" +
       "- [pause] -> pausa curta"
   },
+  "qwen3-tts": {
+    id: "qwen3-tts",
+    label: "Qwen3-TTS 0.6B (Local — GPU, Multilíngue PT-BR)",
+    description: "Qwen3-TTS-12Hz-0.6B-Base rodando em GPU CUDA com suporte nativo a Portugues e clonagem zero-shot usando os 54 presets .wav.",
+    defaultUrl: "http://127.0.0.1:8882",
+    supportsGpu: true,
+    autoSetup: true,
+    configGpuKey: "qwen3Gpu",
+    languages: ["pt-br", "en-us", "es", "fr", "de", "it", "ja", "ko", "ru", "zh"],
+    tags: [
+      { tag: "...", description: "Hesitacao / respiracao natural" },
+      { tag: "!", description: "Enfase / urgencia" }
+    ],
+    llmTagInstructions:
+      "Motor de voz ativo: Qwen3-TTS 0.6B (Portugues nativo).\n" +
+      "Use pontuacao natural (..., !, ?) para expressao; NAO use tags entre colchetes como [laugh] ou [sigh]."
+  },
   gemini: {
     id: "gemini",
     label: "Google Gemini TTS (Nuvem)",
@@ -66,6 +85,8 @@ const TTS_MODELS = {
     supportsGpu: false,
     autoSetup: false,
     configGpuKey: null,
+    languages: ["pt-br", "en-us", "en-gb", "es", "fr", "de", "it", "ja", "ko", "ru", "zh"],
+    voices: ["Aoede", "Charon", "Enceladus", "Fenrir", "Leda", "Puck"],
     tags: [
       { tag: "...", description: "Hesitacao natural" },
       { tag: "!", description: "Enfase / urgencia" }
@@ -82,6 +103,8 @@ const TTS_MODELS = {
     supportsGpu: false,
     autoSetup: false,
     configGpuKey: null,
+    languages: ["pt-br", "en-us"],
+    voices: ["system-default"],
     tags: [],
     llmTagInstructions:
       "Motor de voz ativo: Windows SAPI basico. NAO use tags entre colchetes."

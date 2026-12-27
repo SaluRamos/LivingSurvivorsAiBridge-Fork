@@ -10,7 +10,7 @@
  *     em seguranca barricando portas/janelas e enchendo os armarios de comida e agua!
  */
 
-const { captureLiveGameScreenBase64 } = require("./screen-vision");
+// Captura de tela (screen-vision) removida — usa apenas telemetria 3D em texto enviada pelo Lua.
 
 function isActOneStage(stage) {
   return !stage || stage === "STAGE_0_BROADCAST" || stage === "STAGE_1_HOUSE_JOURNEY";
@@ -21,7 +21,7 @@ function buildLiveVisionSection(questContext, survivor) {
   if (!v || typeof v !== "object") return "";
 
   const mode = questContext?.communicationMode || "FACE_TO_FACE";
-  const sName = survivor?.fullname || "Clarice";
+  const sName = survivor?.fullname || "Sobrevivente";
   const needs = survivor?.needs || { health: 92, thirst: 30, hunger: 35 };
 
   if (mode === "RADIO" && questContext?.playerNearClementine !== true) {
@@ -327,13 +327,26 @@ function buildLanguageDirective(langCode, isClarice = false) {
     : `IDIOMA OBRIGATÓRIO: Responda 100% em PORTUGUÊS DO BRASIL (PT-BR) e retorne "language": "PT" no JSON.`;
 }
 
+
+const {
+  TRUST_LEVELS,
+  getTrustLevelInfo,
+  FRIENDSHIP_LEVELS,
+  getFriendshipLevelInfo,
+  ROMANCE_LEVELS,
+  getRomanceLevelInfo,
+  clampStatusDelta
+} = require("./relationships");
+
 function buildSystemPrompt(survivor, questContext, playerLanguage = "PT") {
   const s = survivor || {};
   const effectiveLang = resolveSelectedLanguage(questContext, playerLanguage);
   playerLanguage = effectiveLang;
   const personality = s.personality || {};
   const needs = s.needs || { hunger: 45, thirst: 40, fatigue: 50, health: 92 };
-  const trust = typeof s.trust === "number" ? s.trust : 55;
+  const rawTrust = typeof s.trust === "number" ? s.trust : 55;
+  const trustInfo = getTrustLevelInfo(rawTrust);
+  const trust = trustInfo.percent;
   const state = s.state || { currentOrder: "Aguardando" };
   const stage = questContext?.stage || "STAGE_1_HOUSE_JOURNEY";
   const actOne = isActOneStage(stage);
@@ -439,9 +452,16 @@ COMO SER CONVENCIDO PELO JOGADOR:
     const liveVisionBlock = buildLiveVisionSection(questContext, s);
     const psychBlock = buildPsychologySection(questContext, s);
 
+    const romanceInfo = getRomanceLevelInfo(s.romance, s.age || 30);
+    const romanceLine = (!romanceInfo.disabled && romanceInfo.score > 0)
+      ? `\nROMANCE COM O JOGADOR (${romanceInfo.score.toFixed(2)} / 1.00 — Enum: ${romanceInfo.enumName}):\n- ${romanceInfo.instruction}`
+      : "";
     return `${charBio}
 Meio de Comunicação: ${mode === "RADIO" ? "WALKIE-TALKIE / RÁDIO" : "CONVERSA PRESENCIAL"}
 ${pName ? `Nome do jogador: "${pName}"` : "Nome do jogador: ainda não informado."}
+GRAU DE CONFIANÇA NO JOGADOR (${trustInfo.score.toFixed(2)} / 1.00 — Enum: ${trustInfo.enumName}):
+- ${trustInfo.instruction}
+- Regra de chamados: ${trustInfo.answersCalls ? "Sua confiança é suficiente para ATENDER chamados e colaborar." : "Sua confiança é baixa: NÃO atenda chamados diretos nem favores; mantenha distância ou recuse."}${romanceLine}
 ${liveVisionBlock}
 ${psychBlock}
 ${recruitDirective}
@@ -484,7 +504,8 @@ História e Lore desta Etapa: ${loreLine}
 Jeito de falar: Menina de 12 anos doce, sensível, meiga, educada e assustada. Se perguntarem sua idade, diga sempre que tem **12 anos**. Quando contar como ficou sozinha, explique que ficou com a **babá** quando seus pais voltaram de viagem de Louisville, que a babá morreu e você ficou sozinha dentro da casa.
 
 STATUS VITAL DA CLARICE:
-- Confiança no Jogador: ${trust}/100
+- Confiança no Jogador: ${trust}/100 (${trustInfo.score.toFixed(2)}/1.00 — Nível ${trustInfo.level}/20: ${trustInfo.enumName})
+- Comportamento pela confiança: ${trustInfo.instruction}
 - Saúde: ${needs.health ?? 92}% | Fome: ${needs.hunger}% | Sede: ${needs.thirst}% | Cansaço: ${needs.fatigue}%
 - Ordem atual: ${state.currentOrder || "Aguardando"}
 
@@ -714,19 +735,6 @@ async function callGemini(config, survivor, message, history, questContext) {
   }
 
   const userParts = [{ text: message }];
-  if (questContext?.communicationMode !== "RADIO" || questContext?.playerNearClementine === true) {
-    try {
-      const screenB64 = await captureLiveGameScreenBase64(650);
-      if (screenB64 && screenB64.length > 500) {
-        userParts.push({
-          inlineData: {
-            mimeType: "image/jpeg",
-            data: screenB64
-          }
-        });
-      }
-    } catch (e) {}
-  }
 
   contents.push({
     role: "user",
@@ -734,6 +742,7 @@ async function callGemini(config, survivor, message, history, questContext) {
   });
 
   let lastError = null;
+  const isLmStudio = String(config?.provider || "").toLowerCase() === "lmstudio";
   if (isLmStudio) {
     try {
       const rawBase = String(config.lmstudioUrl || "http://127.0.0.1:1234").trim();
@@ -1065,461 +1074,18 @@ async function callOpenAI(config, survivor, message, history, questContext) {
 }
 
 function getOfflineSurvivorFallback(survivor, message, questContext) {
-  const lower = (message || "").toLowerCase();
-  const mode = questContext?.communicationMode || "RADIO";
-  const stage = questContext?.stage || "STAGE_1_HOUSE_JOURNEY";
-  const safeHouse = questContext?.safeHouse || {};
-  const sId = survivor?.id || "survivor_clementine_01";
-  const isClementine = !sId || sId === "survivor_clementine_01" || sId === "survivor_elena_01";
-  const curTrust = typeof survivor?.trust === "number" ? survivor.trust : 55;
-
-  if (!isClementine) {
-    if (sId === "survivor_governor_01") {
-      const govLines = [
-        "Cale a boca, idiota. Quando eu quiser falar com você, vou estar na sua porta com um rifle.",
-        "Não quero falar agora. Aproveite os poucos dias que te restam em Knox County.",
-        "Você fala demais pra alguém que nem percebeu que meus homens já estão rastreando o seu sinal.",
-        "Guarde o seu fôlego, herói de Irvington. Você e a garota vão precisar dele."
-      ];
-      const pick = govLines[Math.floor(Math.random() * govLines.length)];
-      return {
-        reply: pick,
-        trustDelta: 0,
-        offTopic: false,
-        mood: "ANGRY",
-        parentsDeathAcknowledged: false,
-        action: "REFUSE"
-      };
-    }
-
-    const explicitIntent = detectPlayerActionIntent(message);
-    const mentionsFamilyOrClem = /(clementine|clem|menina|crian[cç]a|fam[ií]lia|proteg|ajuda|grupo|juntar|aliad|confia|amig|pais|louisville|kenny|glenn|maggie|rick)/i.test(lower);
-    const gain = mentionsFamilyOrClem ? 18 : 12;
-    const willBeRecruited = (curTrust + gain) >= 60;
-
-    if (explicitIntent && curTrust < 60 && !mentionsFamilyOrClem) {
-      if (sId === "survivor_kenny_01") {
-        return {
-          reply: "Calma lá, parceiro! Eu não te conheço e você já chega querendo me dar ordens? Perdi minha esposa Katjaa e meu filho pros mortos... me diz primeiro quem é você e pelo que você luta antes de pedir pra eu ir com você!",
-          trustDelta: 2,
-          offTopic: false,
-          mood: "TENSE",
-          parentsDeathAcknowledged: false,
-          action: "REFUSE"
-        };
-      } else if (sId === "survivor_glenn_01") {
-        return {
-          reply: "Espera aí! Eu preciso proteger a Hannah aqui em Riverside e não vou simplesmente seguir ordens de um estranho! Me prova primeiro que você é de confiança e não vai colocar a Hannah em perigo!",
-          trustDelta: 2,
-          offTopic: false,
-          mood: "TENSE",
-          parentsDeathAcknowledged: false,
-          action: "REFUSE"
-        };
-      } else if (sId === "survivor_maggie_01") {
-        return {
-          reply: "Não tão rápido! Depois que invadiram a fazenda do meu pai, o Daniel e eu não seguimos estranhos. Me convença de que você é alguém honrado antes de dar ordens!",
-          trustDelta: 2,
-          offTopic: false,
-          mood: "TENSE",
-          parentsDeathAcknowledged: false,
-          action: "REFUSE"
-        };
-      } else if (sId === "survivor_rick_01") {
-        return {
-          reply: "Abaixe o tom. Eu fui xerife e sei reconhecer quando alguém tenta mandar sem ter conquistado respeito. Me responda primeiro: quem é você e quem você protege neste mundo?",
-          trustDelta: 2,
-          offTopic: false,
-          mood: "TENSE",
-          parentsDeathAcknowledged: false,
-          action: "REFUSE"
-        };
-      }
-    }
-
-    if (sId === "survivor_kenny_01") {
-      if (willBeRecruited || curTrust >= 60) {
-        return {
-          reply: "Então você atravessou o inferno para cuidar da pequena Clarice...? Cara, isso me lembra tanto o meu filho... Você tem palavra, parceiro! Tô fechado com você e com a Clarice! E escuta: ouvi no rádio 98.6 MHz um casal chamado Daniel e Hannah pedindo socorro na Clínica de Riverside!",
-          trustDelta: gain,
-          offTopic: false,
-          mood: "HOPEFUL",
-          parentsDeathAcknowledged: false,
-          action: explicitIntent || "FOLLOW"
-        };
-      }
-      return {
-        reply: "Aqui é o Frank na Delegacia de Rosewood! Tenho armas e munição, mas não confio fácil em ninguém desde que perdi minha família. Me conta: o que um sobrevivente como você está fazendo por essas bandas?",
-        trustDelta: gain,
-        offTopic: false,
-        mood: "TENSE",
-        parentsDeathAcknowledged: false,
-        action: "NONE"
-      };
-    }
-
-    if (sId === "survivor_glenn_01") {
-      if (willBeRecruited || curTrust >= 60) {
-        return {
-          reply: "Se você está protegendo a Clarice e o Frank confiou em você, então você é dos bons! Eu e a Hannah vamos com você — eu cuido dos carros e das buscas de suprimentos! Ah, captamos na frequência 107.4 MHz um ex-xerife chamado Marcus Vance na Delegacia de West Point!",
-          trustDelta: gain,
-          offTopic: false,
-          mood: "HOPEFUL",
-          parentsDeathAcknowledged: false,
-          action: explicitIntent || "FOLLOW"
-        };
-      }
-      return {
-        reply: "Oi! Aqui é o Daniel, estou com a Hannah na Clínica de Riverside. Eu sou mecânico e batedor, mas a gente já passou por maus bocados com saqueadores... Você veio em paz mesmo?",
-        trustDelta: gain,
-        offTopic: false,
-        mood: "TENSE",
-        parentsDeathAcknowledged: false,
-        action: "NONE"
-      };
-    }
-
-    if (sId === "survivor_maggie_01") {
-      if (willBeRecruited || curTrust >= 60) {
-        return {
-          reply: "Dá pra ver nos seus olhos que você protege a Clarice como se fosse sua filha. O Daniel e eu estamos com você! Sou médica, se estiver ferido é só me pedir curativo. E saiba que ouvimos o xerife Marcus Vance na 107.4 MHz lá na Delegacia de West Point!",
-          trustDelta: gain,
-          offTopic: false,
-          mood: "HOPEFUL",
-          parentsDeathAcknowledged: false,
-          action: explicitIntent || "FOLLOW"
-        };
-      }
-      return {
-        reply: "Eu sou a Hannah e este é o Daniel. Estou cuidando dos suprimentos médicos aqui em Riverside, mas não abrimos a guarda pra qualquer um. Por que deveríamos confiar em você?",
-        trustDelta: gain,
-        offTopic: false,
-        mood: "TENSE",
-        parentsDeathAcknowledged: false,
-        action: "NONE"
-      };
-    }
-
-    if (sId === "survivor_rick_01") {
-      if (willBeRecruited || curTrust >= 60) {
-        return {
-          reply: "Você salvou a Clarice, honrou a memória dos pais dela e uniu Frank, Daniel e Hannah. Pessoas como você são a única esperança que restou. Meu revólver e minha vida estão com o seu grupo agora, irmão. Vamos em frente!",
-          trustDelta: gain,
-          offTopic: false,
-          mood: "HOPEFUL",
-          parentsDeathAcknowledged: false,
-          action: explicitIntent || "FOLLOW"
-        };
-      }
-      return {
-        reply: "Aqui é Marcus Vance na Delegacia de West Point. Antes de baixar minha arma, preciso saber: quantos infectados você já matou, quantas pessoas vivas você matou, e por quê?",
-        trustDelta: gain,
-        offTopic: false,
-        mood: "TENSE",
-        parentsDeathAcknowledged: false,
-        action: "NONE"
-      };
-    }
-  }
-
-  const offTopicRegex = /\b(piada|futebol|flamengo|corinthians|tiktok|youtube|twitch|discord|bitcoin|cripto|receita de bolo|videogame|minecraft|fortnite|elei[cç][aã]o|pol[ií]tica|meme|namora comigo)\b/i;
-  if (offTopicRegex.test(lower)) {
-    return {
-      reply: mode === "RADIO"
-        ? "Por que você está falando essas bobagens?! Eu tenho 12 anos, estou assustada gastando as pilhas do walkie-talkie no meio dos monstros! Se for pra brincar comigo, eu vou desligar o rádio!"
-        : "Isso não tem graça nenhuma! Tem monstros lá fora e você fica falando besteira numa hora dessas!",
-      trustDelta: -10,
-      offTopic: true,
-      mood: "ANGRY",
-      parentsDeathAcknowledged: false,
-      action: mode === "RADIO" ? "NONE" : "REFUSE"
-    };
-  }
-
-  const explicitIntent = detectPlayerActionIntent(message);
-  const isEn = detectPlayerLanguage(message) === "EN";
-
-  if (mode === "RADIO") {
-    if (stage === "STAGE_4_PARENTS_FOUND_DEAD") {
-      const toldDead = /(morr|morto|morta|n[aã]o resist|falec|bilhete|corpos|se foram|tarde demais|snif|sinto muito)/i.test(lower);
-      if (toldDead) {
-        return {
-          reply: "N-não... não fala isso, por favor me diz que é mentira!! *soluçando* O meu pai era do Exército, ele me prometeu que ia voltar dessa viagem pra me abraçar! A mamãe disse que nunca ia me deixar sozinha... Primeiro a minha babá morreu, e agora o papai e a mamãe também morreram no aeroporto?! *chorando desesperada* Eu não tenho mais ninguém no mundo... Por favor, não morre aí também, volta logo pra mim!",
-          trustDelta: 3,
-          offTopic: false,
-          mood: "HEARTBROKEN",
-          parentsDeathAcknowledged: true,
-          action: "WAIT"
-        };
-      }
-      return {
-        reply: "Alô?! Você já entrou no Saguão do Aeroporto de Louisville?! Achou meu pai Guilherme e minha mãe Cristiane?! Me diz o que você está vendo aí, por favor!",
-        trustDelta: 1,
-        offTopic: false,
-        mood: "SCARED",
-        parentsDeathAcknowledged: false,
-        action: "NONE"
-      };
-    }
-
-    if (stage === "STAGE_5_TOLD_CLEM_BY_RADIO") {
-      return {
-        reply: "*chorando baixinho*... Eu ainda não consigo acreditar que o papai e a mamãe se foram lá no aeroporto... Tô abraçando o boné azul que meu pai me deu e esperando você voltar. Por favor, não me deixa sozinha!",
-        trustDelta: 2,
-        offTopic: false,
-        mood: "HEARTBROKEN",
-        parentsDeathAcknowledged: true,
-        action: "WAIT"
-      };
-    }
-
-    if (stage === "STAGE_3_LOUISVILLE_SIEGE") {
-      return {
-        reply: "Estou segura aqui na casa com as portas barricadas segurando o walkie-talkie na 102.2! Toma muito cuidado entrando no Saguão do Aeroporto de Louisville e me avisa assim que achar meus pais!",
-        trustDelta: 1,
-        offTopic: false,
-        mood: "SCARED",
-        parentsDeathAcknowledged: false,
-        action: "NONE"
-      };
-    }
-
-    if (stage === "STAGE_6_GUARDIAN_BOND" || stage === "STAGE_2_CLEM_RESCUED") {
-      if (explicitIntent) {
-        return {
-          reply: "Entendido! Estou te ouvindo na 102.2 MHz e vou fazer exatamente como você pediu!",
-          trustDelta: 2,
-          offTopic: false,
-          mood: "SCARED",
-          parentsDeathAcknowledged: false,
-          action: explicitIntent
-        };
-      }
-      return {
-        reply: "Estou te ouvindo pelo walkie-talkie na 102.2 MHz! Toma muito cuidado com os monstros na estrada e volta logo pra perto de mim, tá bom?",
-        trustDelta: 2,
-        offTopic: false,
-        mood: "SCARED",
-        parentsDeathAcknowledged: false,
-        action: "NONE"
-      };
-    }
-
-    // Se Clarice ja estiver perto do jogador, NUNCA dizer que esta trancada sozinha em Irvington!
-    if (questContext?.playerNearClementine === true) {
-      const nearLines = [
-        "Tô bem aqui do seu lado! O sinal do rádio deu uma chiada, mas pode falar comigo!",
-        "Estou te ouvindo sim! Fica de olho nos monstros por aqui, tô bem pertinho de você!",
-        "Oi! Deu um pouquinho de estática aqui, mas tô firme com você. O que vamos fazer agora?"
-      ];
-      return {
-        reply: nearLines[Math.floor(Math.random() * nearLines.length)],
-        trustDelta: 1,
-        offTopic: false,
-        mood: "HOPEFUL",
-        parentsDeathAcknowledged: false,
-        action: explicitIntent || "NONE"
-      };
-    }
-
-    // ATO I (APENAS STAGE_0 / STAGE_1 ANTES DO JOGADOR ENCONTRAR A CLARICE!):
-    if (lower.includes("como") || lower.includes("sozinha") || lower.includes("baba") || lower.includes("babá") || lower.includes("pais") || lower.includes("pai") || lower.includes("mãe") || lower.includes("mae")) {
-      return {
-        reply: "Meus pais (Guilherme e Cristiane) estavam voltando de viagem de Louisville e eu fiquei em casa com a minha babá... mas a babá morreu quando os monstros atacaram e eu fiquei sozinha trancada aqui dentro da casa em Irvington! Vem me buscar por favor!",
-        trustDelta: 2,
-        offTopic: false,
-        mood: "SCARED",
-        parentsDeathAcknowledged: false,
-        action: "NONE"
-      };
-    }
-    const act1RadioFallbacks = [
-      "Tô te ouvindo na 102.2 MHz! O sinal tá chiando um pouco, mas continuo aqui trancada na minha casa em Irvington esperando você chegar!",
-      "Alô? Ainda tô aqui na casa em Irvington, perto da minha casa na árvore! Tem monstros lá fora... você está conseguindo chegar perto?",
-      "Câmbio! A bateria do walkie-talkie ainda aguenta, tô me escondendo aqui dentro em Irvington. Toma muito cuidado no caminho!"
-    ];
-    return {
-      reply: act1RadioFallbacks[Math.floor(Math.random() * act1RadioFallbacks.length)],
-      trustDelta: 1,
-      offTopic: false,
-      mood: "SCARED",
-      parentsDeathAcknowledged: false,
-      action: "NONE"
-    };
-  }
-
-  // Modo Presencial (Etapa 2 na Casa em Irvington / Etapa 6)
-  if (explicitIntent) {
-    if (explicitIntent === "ENTER_VEHICLE") {
-      return {
-        reply: isEn ? "I'm getting in the car! Can I look out the window? Ready when you are!" : "Já estou entrando no carro! Posso olhar pela janela? Tô pronta!",
-        language: isEn ? "EN" : "PT",
-        trustDelta: 2,
-        offTopic: false,
-        mood: "SCARED",
-        parentsDeathAcknowledged: false,
-        action: "ENTER_VEHICLE"
-      };
-    }
-    if (explicitIntent === "EXIT_VEHICLE") {
-      return {
-        reply: isEn ? "I'm out of the car! Right beside you!" : "Saí do carro! Tô bem aqui do seu lado!",
-        language: isEn ? "EN" : "PT",
-        trustDelta: 2,
-        offTopic: false,
-        mood: "SCARED",
-        parentsDeathAcknowledged: false,
-        action: "EXIT_VEHICLE"
-      };
-    }
-    if (explicitIntent === "FOLLOW") {
-      return {
-        reply: isEn ? "Okay! I'll stay right behind you, don't leave me behind!" : "Tá bom! Já estou indo bem pertinho atrás de você, não me deixa pra trás!",
-        language: isEn ? "EN" : "PT",
-        trustDelta: 2,
-        offTopic: false,
-        mood: "SCARED",
-        parentsDeathAcknowledged: false,
-        action: "FOLLOW"
-      };
-    }
-    if (explicitIntent === "WAIT") {
-      return {
-        reply: isEn ? "I'll wait quietly right here until you come back. Please hurry back!" : "Vou ficar paradinha esperando aqui até você voltar. Volta logo, por favor!",
-        language: isEn ? "EN" : "PT",
-        trustDelta: 1,
-        offTopic: false,
-        mood: "SCARED",
-        parentsDeathAcknowledged: false,
-        action: "WAIT"
-      };
-    }
-    if (explicitIntent === "ATTACK") {
-      return {
-        reply: isEn ? "Hold on! I'll help you fight with my hammer! Watch out for them!" : "Segura firme! Eu vou te ajudar com o meu martelo! Cuidado com eles!",
-        language: isEn ? "EN" : "PT",
-        trustDelta: 2,
-        offTopic: false,
-        mood: "SCARED",
-        parentsDeathAcknowledged: false,
-        action: "ATTACK"
-      };
-    }
-    if (explicitIntent === "HIDE") {
-      return {
-        reply: isEn ? "I'll stay hidden with the walkie-talkie on 102.2 MHz! Call me on the radio if you need me!" : "Vou me esconder aqui bem quietinha com o walkie-talkie na 102.2 MHz! Me chama pelo rádio se precisar!",
-        language: isEn ? "EN" : "PT",
-        trustDelta: 2,
-        offTopic: false,
-        mood: "SCARED",
-        parentsDeathAcknowledged: false,
-        action: "HIDE"
-      };
-    }
-    if (explicitIntent === "CROUCH") {
-      return {
-        reply: isEn ? "*whispering, crouching* Shh... I'll stay low so they won't spot us..." : "*sussurrando, abaixada* Shh... vou andar bem abaixadinha pra eles não verem a gente...",
-        language: isEn ? "EN" : "PT",
-        trustDelta: 2,
-        offTopic: false,
-        mood: "SCARED",
-        parentsDeathAcknowledged: false,
-        action: "CROUCH"
-      };
-    }
-    if (explicitIntent === "SILENCE") {
-      return {
-        reply: isEn ? "*whispering* ...okay, total silence. I won't make a sound." : "*sussurrando* ...tá bom, silêncio absoluto. Não vou dar nem um pio.",
-        language: isEn ? "EN" : "PT",
-        trustDelta: 2,
-        offTopic: false,
-        mood: "SCARED",
-        parentsDeathAcknowledged: false,
-        action: "SILENCE"
-      };
-    }
-    if (explicitIntent === "SCAVENGE") {
-      return {
-        reply: isEn ? "I'll quickly check the nearby cabinets to see if I can find some supplies for us!" : "Vou dar uma olhada rápida nos armários aqui perto pra ver se acho suprimentos pra gente!",
-        language: isEn ? "EN" : "PT",
-        trustDelta: 2,
-        offTopic: false,
-        mood: "SCARED",
-        parentsDeathAcknowledged: false,
-        action: "SCAVENGE"
-      };
-    }
-    if (explicitIntent === "HEAL") {
-      return {
-        reply: isEn ? "Let me put a bandage on you real quick! My mom taught me... I don't want to lose you to the walkers!" : "Deixa eu pôr uma atadura em você rapidinho! Minha mãe me ensinou... Eu não quero perder você pros monstros!",
-        language: isEn ? "EN" : "PT",
-        trustDelta: 2,
-        offTopic: false,
-        mood: "SCARED",
-        parentsDeathAcknowledged: false,
-        action: "HEAL"
-      };
-    }
-  }
-
-  if (lower.includes("baba") || lower.includes("babá") || lower.includes("sozinha")) {
-    return {
-      reply: "Quando meus pais estavam voltando de viagem pelo Aeroporto de Louisville, eu fiquei aqui em casa com a minha babá... mas a babá morreu quando os monstros invadiram e eu me tranquei sozinha dentro de casa!",
-      trustDelta: 2,
-      offTopic: false,
-      mood: "SCARED",
-      parentsDeathAcknowledged: false,
-      action: "NONE"
-    };
-  }
-  if (lower.includes("livro") || lower.includes("vhs") || lower.includes("fita") || lower.includes("armario") || lower.includes("armário") || lower.includes("exército") || lower.includes("exercito") || lower.includes("combatente")) {
-    return {
-      reply: "Você vai precisar saber atirar e lutar em Louisville, pois lá está infestado de zumbis... Meu pai é ex-combatente do Exército, creio que tem livros no armário e fitas VHS que podem te ajudar a se defender melhor!",
-      trustDelta: 2,
-      offTopic: false,
-      mood: "SCARED",
-      parentsDeathAcknowledged: false,
-      action: "NONE"
-    };
-  }
-  if (lower.includes("barric") || lower.includes("janela") || lower.includes("porta") || lower.includes("segura")) {
-    return {
-      reply: `Por favor, barrica bem as portas e janelas da casa (${safeHouse.barricadedCount || 0}/3 prontas) e deixa os armários cheios de alimento e água (${safeHouse.cabinetFood || 0}/5 comidas, ${safeHouse.cabinetWater || 0}/2 águas) pra eu ficar em segurança aqui com o walkie-talkie na 102.2 MHz!`,
-      trustDelta: 2,
-      offTopic: false,
-      mood: "SCARED",
-      parentsDeathAcknowledged: false,
-      action: "HIDE"
-    };
-  }
-  if (lower.includes("água") || lower.includes("agua") || lower.includes("comida")) {
-    return {
-      reply: "Muito obrigada! Não esquece também de deixar os armários aqui da casa cheios de comida e água e barricar as portas e janelas antes de ir procurar meus pais no Saguão do Aeroporto de Louisville!",
-      trustDelta: 3,
-      offTopic: false,
-      mood: "SCARED",
-      parentsDeathAcknowledged: false,
-      action: "RECEIVE_SUPPLIES"
-    };
-  }
-  if (lower.includes("curativo") || lower.includes("ferid") || lower.includes("machuc")) {
-    return {
-      reply: "Deixa eu pôr uma atadura em você rapidinho! Minha mãe me ensinou... Eu não quero perder você pros monstros!",
-      trustDelta: 2,
-      offTopic: false,
-      mood: "SCARED",
-      parentsDeathAcknowledged: false,
-      action: "HEAL"
-    };
-  }
-
+  const trustInfo = getTrustLevelInfo(survivor?.trust);
+  const name = survivor?.fullname || "Sobrevivente";
+  const reply = trustInfo.answersCalls
+    ? `Estou ouvindo você, mas o sinal está ruim agora. Repete o que precisava?`
+    : `O sinal está péssimo e eu não confio o suficiente em você para continuar falando agora.`;
   return {
-    reply: "Eu fiquei com a minha babá quando meus pais voltaram de viagem de Louisville, mas a babá morreu e eu fiquei sozinha dentro de casa... Na última vez que falei com meu pai Ed e minha mãe Cristiane pelo rádio, eles estavam no Saguão do Aeroporto de Louisville! Meu pai é ex-combatente do Exército, tem livros e fitas VHS no armário pra te ajudar a lutar melhor!",
-    trustDelta: 1,
+    reply,
+    trustDelta: 0,
     offTopic: false,
-    mood: "SCARED",
+    mood: trustInfo.answersCalls ? "NEUTRAL" : "TENSE",
     parentsDeathAcknowledged: false,
-    action: "NONE"
+    action: trustInfo.answersCalls ? "NONE" : "REFUSE"
   };
 }
 
@@ -1548,17 +1114,8 @@ async function generateDialogue(config, survivor, message, history, questContext
         throw new Error(`Provedor desconhecido: ${provider}`);
     }
   } catch (err) {
-    if (provider === "gemini" && config.groqKey) {
-      try {
-        console.log("[Fallback] Limite de cota Gemini atingido. Alternando automaticamente para Groq...");
-        result = await callGroq(config, survivor, message, history, questContext);
-      } catch (e2) {}
-    }
-
-    if (!result) {
-      console.warn(`[IA Fallback] ${err.message} -> Gerando resposta contextual da campanha.`);
-      result = getOfflineSurvivorFallback(survivor, message, questContext);
-    }
+    // Modo estrito: NAO faz fallback silencioso para outro provedor LLM (ex.: Gemini -> Groq) nem para resposta offline.
+    throw new Error(`Falha no provedor LLM [${provider}]: ${err.message}`);
   }
 
   const isClem = !survivor?.id || survivor.id === "survivor_clementine_01" || survivor.id === "survivor_elena_01";
@@ -1662,20 +1219,6 @@ Formato JSON obrigatório:
       }
     ];
 
-    if (questContext?.communicationMode !== "RADIO" || questContext?.playerNearClementine === true) {
-      try {
-        const screenB64 = await captureLiveGameScreenBase64(450);
-        if (screenB64 && screenB64.length > 500) {
-          voiceUserParts.push({
-            inlineData: {
-              mimeType: "image/jpeg",
-              data: screenB64
-            }
-          });
-        }
-      } catch (e) {}
-    }
-
     contents.push({
       role: "user",
       parts: voiceUserParts
@@ -1683,6 +1226,7 @@ Formato JSON obrigatório:
 
     let lastErr = null;
     const keys = parseGeminiKeys(config.geminiKey);
+    const isLmStudio = String(config?.provider || "").toLowerCase() === "lmstudio";
     if (isLmStudio) {
     try {
       const rawBase = String(config.lmstudioUrl || "http://127.0.0.1:1234").trim();
@@ -2065,414 +1609,28 @@ REGRAS ESTRITAS:
   return { ok: false, reason: "gemini_unavailable" };
 }
 
-async function callActiveLlmRaw(config, systemPrompt, userPrompt, temperature = 0.92, maxTokens = 750, expectJson = false) {
-  const provider = String(config?.provider || "lmstudio").toLowerCase();
 
-  if (provider === "lmstudio") {
-    const rawBase = String(config.lmstudioUrl || "http://127.0.0.1:1234").trim();
-    const baseUrl = rawBase.replace(/\/+$/, "").replace(/\/v1$/i, "");
-    const model = await resolveLMStudioModel(baseUrl, config.lmstudioModel);
-    const res = await fetch(`${baseUrl}/v1/chat/completions`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        model,
-        messages: [
-          { role: "system", content: systemPrompt },
-          { role: "user", content: userPrompt }
-        ],
-        temperature,
-        max_tokens: maxTokens,
-        stream: false
-      }),
-      signal: AbortSignal.timeout(30000)
-    });
-    if (!res.ok) throw new Error(`LM Studio (${res.status}): ${(await res.text()).slice(0, 140)}`);
-    const json = await res.json();
-    return stripThinkBlocks(json.choices?.[0]?.message?.content || "");
-  }
-
-  if (provider === "ollama") {
-    const baseUrl = String(config.ollamaUrl || "http://127.0.0.1:11434").replace(/\/+$/, "");
-    const model = config.ollamaModel || "llama3";
-    const res = await fetch(`${baseUrl}/api/chat`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        model,
-        messages: [
-          { role: "system", content: systemPrompt },
-          { role: "user", content: userPrompt }
-        ],
-        stream: false,
-        format: "json",
-        options: { temperature }
-      }),
-      signal: AbortSignal.timeout(30000)
-    });
-    if (!res.ok) throw new Error(`Ollama (${res.status}): ${(await res.text()).slice(0, 140)}`);
-    const json = await res.json();
-    return stripThinkBlocks(json.message?.content || "");
-  }
-
-  if (provider === "groq") {
-    if (!config.groqKey) throw new Error("Chave Groq não configurada.");
-    const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
-      method: "POST",
-      headers: { "Authorization": `Bearer ${config.groqKey}`, "Content-Type": "application/json" },
-      body: JSON.stringify({
-        model: "llama-3.3-70b-versatile",
-        messages: [
-          { role: "system", content: systemPrompt },
-          { role: "user", content: userPrompt }
-        ],
-        temperature,
-        max_tokens: maxTokens,
-        response_format: { type: "json_object" }
-      }),
-      signal: AbortSignal.timeout(20000)
-    });
-    if (!res.ok) throw new Error(`Groq (${res.status}): ${(await res.text()).slice(0, 140)}`);
-    const json = await res.json();
-    return stripThinkBlocks(json.choices?.[0]?.message?.content || "");
-  }
-
-  if (provider === "openai") {
-    if (!config.openaiKey) throw new Error("Chave OpenAI não configurada.");
-    const res = await fetch("https://api.openai.com/v1/chat/completions", {
-      method: "POST",
-      headers: { "Authorization": `Bearer ${config.openaiKey}`, "Content-Type": "application/json" },
-      body: JSON.stringify({
-        model: "gpt-4o-mini",
-        messages: [
-          { role: "system", content: systemPrompt },
-          { role: "user", content: userPrompt }
-        ],
-        temperature,
-        max_tokens: maxTokens,
-        response_format: { type: "json_object" }
-      }),
-      signal: AbortSignal.timeout(20000)
-    });
-    if (!res.ok) throw new Error(`OpenAI (${res.status}): ${(await res.text()).slice(0, 140)}`);
-    const json = await res.json();
-    return stripThinkBlocks(json.choices?.[0]?.message?.content || "");
-  }
-
-  if (provider === "gemini") {
-    if (!config.geminiKey) throw new Error("Chave Gemini não configurada.");
-    const models = (typeof GEMINI_TEXT_MODELS !== "undefined" && Array.isArray(GEMINI_TEXT_MODELS) && GEMINI_TEXT_MODELS.length > 0)
-      ? GEMINI_TEXT_MODELS
-      : ["gemini-3.5-flash-lite", "gemini-flash-lite-latest", "gemini-3.5-flash", "gemini-flash-latest"];
-    let lastErr = null;
-    for (const model of models) {
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${config.geminiKey}`;
-      const genCfg = { temperature, maxOutputTokens: maxTokens };
-      if (expectJson) genCfg.responseMimeType = "application/json";
-      try {
-        const res = await fetch(url, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            systemInstruction: { parts: [{ text: systemPrompt }] },
-            contents: [{ role: "user", parts: [{ text: userPrompt }] }],
-            generationConfig: genCfg
-          }),
-          signal: AbortSignal.timeout(20000)
-        });
-        if (!res.ok) {
-          const errTxt = (await res.text()).slice(0, 180);
-          lastErr = new Error(`Gemini ${model} (${res.status}): ${errTxt}`);
-          if (res.status === 404 || res.status === 429 || res.status === 503) continue;
-          throw lastErr;
-        }
-        const json = await res.json();
-        const text = stripThinkBlocks(extractGeminiResponseText(json) || "");
-        if (text) return text;
-      } catch (e) {
-        lastErr = e;
-      }
-    }
-    throw lastErr || new Error("Nenhum modelo Gemini respondeu.");
-  }
-
-  throw new Error(`Provedor desconhecido: ${provider}`);
-}
-
-const { pickRandomResidence, describeCoord } = require("./map-data");
-
-const VALID_PT_KOKORO_VOICES = new Set(["pf_dora", "pm_alex", "pm_santa"]);
-
-const AGE_RANGE_BOUNDS = {
-  "0-12": [5, 12],
-  "12-18": [12, 18],
-  "18-25": [18, 25],
-  "25-35": [25, 35],
-  "35-50": [35, 50],
-  "50-65": [50, 65],
-  "65-90": [65, 90]
-};
-
-const PERSONALITY_TRAITS = [
-  "Corajoso e protetor",
-  "Cauteloso e desconfiado",
-  "Sarcástico e pragmático",
-  "Empático e calmo",
-  "Teimoso e impulsivo",
-  "Analítico e organizado",
-  "Assustado e ansioso",
-  "Carismático e otimista",
-  "Solitário e frio",
-  "Irônico e bem-humorado"
-];
-
-function randInt(min, max) {
-  return min + Math.floor(Math.random() * (max - min + 1));
-}
-
-function pickRandomVoiceFor(gender, age) {
-  let kokoroVoice = "pm_alex";
-  let pitchFactor = 1.0;
-  if (age <= 12) {
-    kokoroVoice = "pf_dora";
-    pitchFactor = 1.16 + Math.random() * 0.10;
-  } else if (gender === "female") {
-    kokoroVoice = "pf_dora";
-    pitchFactor = 0.94 + Math.random() * 0.12;
-  } else if (age >= 45) {
-    kokoroVoice = "pm_santa";
-    pitchFactor = 0.88 + Math.random() * 0.10;
-  } else {
-    kokoroVoice = Math.random() < 0.25 ? "pm_santa" : "pm_alex";
-    pitchFactor = 0.94 + Math.random() * 0.12;
-  }
-  return {
-    kokoroVoice,
-    pitchFactor: Math.round(pitchFactor * 100) / 100
-  };
-}
-
-function buildRandomCharacterPrompt(options = {}) {
-  const theme = String(options.theme || "").trim();
-  const requestedGender = String(options.gender || "random").toLowerCase();
-  const requestedAgeRange = String(options.ageRange || "random").trim();
-  const requestedPersonality = String(options.personality || "random").trim();
-  const requestedCity = String(options.city || "random").trim();
-  const existingChars = Array.isArray(options.existingCharacters) ? options.existingCharacters : [];
-
-  const gender = requestedGender === "male"
-    ? "male"
-    : (requestedGender === "female"
-      ? "female"
-      : (Math.random() < 0.5 ? "male" : "female"));
-
-  const bounds = AGE_RANGE_BOUNDS[requestedAgeRange] || null;
-  const age = bounds ? randInt(bounds[0], bounds[1]) : randInt(10, 78);
-
-  const trait = (requestedPersonality && requestedPersonality.toLowerCase() !== "random" && requestedPersonality.toLowerCase() !== "aleatório")
-    ? requestedPersonality
-    : PERSONALITY_TRAITS[Math.floor(Math.random() * PERSONALITY_TRAITS.length)];
-
-  const psychologyStats = {
-    stubbornness: randInt(15, 95),
-    empathy: randInt(15, 95),
-    courage: randInt(15, 95),
-    independence: randInt(15, 95)
-  };
-
-  const { kokoroVoice, pitchFactor } = pickRandomVoiceFor(gender, age);
-
-  const residence = options.fixedLocation || pickRandomResidence(requestedCity, options.z);
-  const descInfo = describeCoord(residence.x, residence.y, residence.z || 0);
-  const locationLabel = residence.buildingLabel || descInfo.buildingLabel || residence.type || "Residência";
-  const locationLine = `${descInfo.town || residence.town} · ${descInfo.street || residence.street} [${locationLabel}] (coordenada X=${residence.x}, Y=${residence.y}, Z=${residence.z || 0})`;
-  const sameTownPeers = existingChars
-    .filter(c => c && c.spawnLocation && (c.spawnLocation.baseTown === residence.baseTown || c.spawnLocation.town === residence.town))
-    .slice(0, 4);
-  const otherPeers = sameTownPeers.length > 0
-    ? sameTownPeers
-    : existingChars.slice(0, 3);
-
-  const peersContext = otherPeers.length > 0
-    ? `\nSobreviventes já existentes na região (você PODE criar uma relação/história conectada com 0, 1 ou 2 deles se fizer sentido):\n` +
-      otherPeers.map(p => `- ID "${p.id}": ${p.fullname} (${p.age}a, ${p.profession}, local: ${p.spawnLocation?.town || "Knox Country"}, ${p.spawnLocation?.street || ""})`).join("\n")
-    : "";
-
-  const genderLabel = gender === "female" ? "Feminino" : "Masculino";
-  const themeLine = theme && theme.toLowerCase() !== "aleatório" && theme.toLowerCase() !== "aleatorio"
-    ? `\nTema / Arquétipo desejado: "${theme}".`
-    : "";
-
-  const systemPrompt = `Você é um escritor criativo especialista em Project Zomboid (Knox Country, Kentucky, apocalipse zumbi de 1993).
-Retorne APENAS um objeto JSON válido em PORTUGUÊS DO BRASIL (sem texto antes ou depois, sem markdown).
-Os atributos fixos do personagem já foram definidos — NÃO altere idade, sexo nem personalidade.
-Estrutura obrigatória do JSON:
-{
-  "fullname": "Nome e Sobrenome realistas compatíveis com sexo e idade",
-  "profession": "Profissão ou ocupação compatível com a idade (${age} anos)",
-  "backstory": "História rica e específica de 3 a 5 frases sobre quem era antes do surto em ${residence.baseTown}, o que perdeu e como se abrigou próximo a ${residence.street}.",
-  "values": "Valores morais, medos profundos e limites do que aceita ou recusa fazer.",
-  "appearance": "Descrição curta da aparência e roupas gastas",
-  "quirk": "Uma mania, tique verbal ou hábito marcante",
-  "relationships": [
-    { "targetId": "ID de outro NPC existente (opcional)", "targetName": "Nome", "relation": "Como se conhecem ou o que aconteceu entre eles" }
-  ],
-  "greeting": "Uma frase falada em primeira pessoa de 1 a 2 sentenças ao encontrar o jogador pela primeira vez."
-}`;
-
-  const userPrompt = `Dados do sobrevivente:
-- Sexo: ${genderLabel}
-- Idade: ${age} anos
-- Personalidade: ${trait}
-- Localização: ${locationLine}${themeLine}${peersContext}
-Responda exclusivamente com o JSON do personagem.`;
-
-  return {
-    systemPrompt,
-    userPrompt,
-    residence,
-    otherPeers,
-    gender,
-    age,
-    trait,
-    psychologyStats,
-    kokoroVoice,
-    pitchFactor
-  };
-}
-
-async function generateRandomCharacter(config, options = {}) {
-  const {
-    systemPrompt,
-    userPrompt: defaultUserPrompt,
-    residence,
-    otherPeers,
-    gender,
-    age,
-    trait,
-    psychologyStats,
-    kokoroVoice,
-    pitchFactor
-  } = buildRandomCharacterPrompt(options);
-  const userPrompt = String(options.customUserPrompt || "").trim() || defaultUserPrompt;
-
-  let parsed = null;
-  let lastParseErr = null;
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const raw = await callActiveLlmRaw(config, systemPrompt, userPrompt, attempt === 0 ? 0.88 : 0.65, 950, true);
-    const match = raw.match(/\{[\s\S]*\}/);
-    if (!match) {
-      lastParseErr = new Error("A IA não retornou um JSON válido para o personagem.");
-      continue;
-    }
-    const cleaned = match[0]
-      .replace(/,\s*([}\]])/g, "$1")
-      .replace(/[\u0000-\u0019]+/g, " ");
-    try {
-      parsed = JSON.parse(cleaned);
-      break;
-    } catch (e) {
-      lastParseErr = e;
-    }
-  }
-  if (!parsed) {
-    throw lastParseErr || new Error("Falha ao interpretar JSON do personagem.");
-  }
-
-  const validPeerIds = new Set(otherPeers.map(p => p.id));
-  const relationships = Array.isArray(parsed.relationships)
-    ? parsed.relationships
-        .filter(r => r && r.relation && (!r.targetId || validPeerIds.has(String(r.targetId)) || String(r.targetName || "").trim()))
-        .slice(0, 3)
-        .map(r => ({
-          targetId: r.targetId ? String(r.targetId) : "",
-          targetName: String(r.targetName || "").trim(),
-          relation: String(r.relation || "").trim()
-        }))
-    : [];
-
-  const id = `gen_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
-  return {
-    id,
-    fullname: String(parsed.fullname || "Sobrevivente Desconhecido").trim(),
-    age,
-    gender,
-    profession: String(parsed.profession || "Sobrevivente").trim(),
-    personality: {
-      trait,
-      backstory: String(parsed.backstory || parsed.personality?.backstory || `Sobreviveu aos primeiros dias em ${residence.baseTown}.`).trim()
-    },
-    psychology: {
-      values: String(parsed.values || parsed.psychology?.values || "Valoriza lealdade e sobrevivência.").trim(),
-      ...psychologyStats
-    },
-    appearance: String(parsed.appearance || "Roupas gastas de Knox County.").trim(),
-    quirk: String(parsed.quirk || "Observa todas as saídas antes de falar.").trim(),
-    spawnLocation: {
-      town: residence.town,
-      baseTown: residence.baseTown,
-      street: residence.street,
-      x: residence.x,
-      y: residence.y,
-      z: residence.z || 0,
-      buildingType: residence.type || "Residential"
-    },
-    relationships,
-    kokoroVoice,
-    pitchFactor: Math.round(pitchFactor * 100) / 100,
-    greeting: String(parsed.greeting || "Ei, abaixa essa arma... você ainda respira, né?").trim(),
-    needs: { hunger: 30, thirst: 28, fatigue: 35, health: 95 },
-    trust: 50,
-    state: { currentOrder: "Aguardando" },
-    createdAt: new Date().toISOString(),
-    providerUsed: String(config?.provider || "lmstudio").toUpperCase(),
-    promptSent: `[SYSTEM]\n${systemPrompt}\n\n[USER]\n${userPrompt}`
-  };
-}
-
-async function generateRandomPhraseForNpc(config, options = {}) {
-  const name = String(options.name || "Sobrevivente").trim();
-  const description = String(options.description || "").trim();
-  const lang = String(options.lang || "pt-br").toLowerCase();
-  const mode = String(options.mode || "FACE_TO_FACE").toUpperCase();
-
-  const langHint = lang.startsWith("en")
-    ? "in natural English"
-    : (lang.startsWith("es") ? "en español natural" : "em português do Brasil natural");
-
-  const modeHint = mode === "RADIO"
-    ? "falando pelo rádio walkie-talkie (curto e urgente)"
-    : "falando presencialmente com outro sobrevivente";
-
-  const { getTtsPromptHint } = require("./tts-models");
-  const ttsTagHint = getTtsPromptHint(config?.ttsProvider);
-  const systemPrompt = `Você escreve falas curtas e realistas para NPCs de Project Zomboid (apocalipse zumbi, Kentucky 1993).
-Responda APENAS com a fala em primeira pessoa ${langHint}, sem aspas extras, sem nome antes, sem markdown, 1 a 2 frases curtas.
-${ttsTagHint}`;
-
-  const userPrompt = `Personagem: ${name}
-Descrição/background: ${description || "Sobrevivente comum em Knox Country."}
-Contexto: ${modeHint}.
-Crie uma frase nova e diferente que esse personagem diria agora.`;
-
-  const raw = await callActiveLlmRaw(config, systemPrompt, userPrompt, 0.95, 420);
-  const cleaned = String(raw || "")
-    .replace(/^["'\s]+|["'\s]+$/g, "")
-    .replace(/\r?\n+/g, " ")
-    .trim();
-  if (!cleaned) {
-    throw new Error("A IA retornou uma frase vazia.");
-  }
-  return cleaned;
-}
+const {
+  buildRandomCharacterPrompt,
+  generateRandomCharacter,
+  generateRandomPhraseForNpc,
+  generateCharacterChatReply
+} = require("./character-generator");
 
 module.exports = {
+  TRUST_LEVELS,
+  getTrustLevelInfo,
+  FRIENDSHIP_LEVELS,
+  getFriendshipLevelInfo,
+  ROMANCE_LEVELS,
+  getRomanceLevelInfo,
   generateDialogue,
   generateVoiceDialogue,
   generateSocialDialogue,
   buildRandomCharacterPrompt,
   generateRandomCharacter,
   generateRandomPhraseForNpc,
+  generateCharacterChatReply,
   buildSystemPrompt,
   parseAIResponse,
   getOfflineSurvivorFallback

@@ -14,6 +14,7 @@ if %errorlevel% neq 0 (
 echo [*] Abrindo painel de configuracao em http://localhost:3000 ...
 start "" "http://localhost:3000"
 echo [*] Iniciando servidor... Mantenha esta janela aberta enquanto joga!
+echo [*] Modo hot-reload ativado (node --watch): alteracoes em sources/ reiniciam o servidor automaticamente!
 echo.
-node server.js
+node --watch sources/server.js
 pause

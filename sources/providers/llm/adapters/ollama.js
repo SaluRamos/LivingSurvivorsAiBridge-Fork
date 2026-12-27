@@ -1,0 +1,36 @@
+const { stripThinkBlocks } = require("../utils");
+
+module.exports = {
+  id: "ollama",
+  label: "Ollama (Local)",
+  requiresKey: false,
+  configKeyField: null,
+  supportsJsonMode: true,
+  supportsVision: false,
+  supportsGpu: true,
+
+  async complete({ config, systemPrompt, userPrompt, temperature = 0.85, expectJson = false }) {
+    const baseUrl = String(config.ollamaUrl || "http://127.0.0.1:11434").replace(/\/+$/, "");
+    const model = config.ollamaModel || "llama3";
+    const body = {
+      model,
+      messages: [
+        { role: "system", content: systemPrompt },
+        { role: "user", content: userPrompt }
+      ],
+      stream: false,
+      options: { temperature }
+    };
+    if (expectJson) body.format = "json";
+
+    const res = await fetch(`${baseUrl}/api/chat`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(30000)
+    });
+    if (!res.ok) throw new Error(`Ollama (${res.status}): ${(await res.text()).slice(0, 140)}`);
+    const json = await res.json();
+    return stripThinkBlocks(json.message?.content || "");
+  }
+};

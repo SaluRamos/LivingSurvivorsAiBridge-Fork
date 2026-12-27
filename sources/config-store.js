@@ -1,0 +1,233 @@
+/**
+ * Living Survivors AI - config-store.js
+ * Gerencia config.json, generated-survivors.json e o buffer de logs do painel.
+ */
+
+const fs = require("fs");
+const path = require("path");
+
+const ROOT_DIR = path.join(__dirname, "..");
+const RESOURCES_DIR = path.join(ROOT_DIR, "resources");
+const CONFIG_FILE = path.join(RESOURCES_DIR, "config.json");
+const GENERATED_CHARS_FILE = path.join(RESOURCES_DIR, "generated-survivors.json");
+const CHAR_MEMORIES_FILE = path.join(RESOURCES_DIR, "character-memories.json");
+const CHAR_MEMORIES_DIR = path.join(RESOURCES_DIR, "memories");
+const LOG_FILE = path.join(RESOURCES_DIR, "bridge.log");
+
+let config = {
+  provider: "gemini",
+  characterProvider: "same",
+  geminiKey: "",
+  groqKey: "",
+  openaiKey: "",
+  ollamaUrl: "http://127.0.0.1:11434",
+  ollamaModel: "llama3:latest",
+  lmstudioUrl: "http://127.0.0.1:1234",
+  lmstudioModel: "auto",
+  lmstudioGpu: "app",
+  lmstudioGgufPath: "",
+  kokoroGpu: "cpu",
+  chatterboxGpu: "auto",
+  qwen3Gpu: "auto",
+  ttsProvider: "kokoro",
+  kokoroUrl: "http://127.0.0.1:8880",
+  chatterboxUrl: "http://127.0.0.1:8881",
+  qwen3Url: "http://127.0.0.1:8882",
+  voiceVolume: 1.5,
+  port: 3000
+};
+
+function loadGeneratedCharacters() {
+  try {
+    if (fs.existsSync(GENERATED_CHARS_FILE)) {
+      const data = JSON.parse(fs.readFileSync(GENERATED_CHARS_FILE, "utf8"));
+      if (Array.isArray(data)) return data;
+    }
+  } catch (e) {}
+  return [];
+}
+
+function saveGeneratedCharacters(list) {
+  try {
+    fs.writeFileSync(GENERATED_CHARS_FILE, JSON.stringify(list, null, 2), "utf8");
+  } catch (e) {}
+}
+
+function ensureMemoriesDir() {
+  if (!fs.existsSync(CHAR_MEMORIES_DIR)) {
+    fs.mkdirSync(CHAR_MEMORIES_DIR, { recursive: true });
+  }
+}
+
+function sanitizeMemoryId(characterId) {
+  return String(characterId || "").trim().replace(/[^A-Za-z0-9_-]/g, "_");
+}
+
+function getCharacterMemoryFile(characterId) {
+  const safeId = sanitizeMemoryId(characterId);
+  if (!safeId) return null;
+  return path.join(CHAR_MEMORIES_DIR, `${safeId}.json`);
+}
+
+function migrateLegacyCharacterMemories() {
+  try {
+    ensureMemoriesDir();
+    if (!fs.existsSync(CHAR_MEMORIES_FILE)) return;
+    const raw = JSON.parse(fs.readFileSync(CHAR_MEMORIES_FILE, "utf8"));
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+      for (const [id, entry] of Object.entries(raw)) {
+        const file = getCharacterMemoryFile(id);
+        if (!file || fs.existsSync(file) || !entry || typeof entry !== "object") continue;
+        fs.writeFileSync(file, JSON.stringify({
+          id,
+          history: Array.isArray(entry.history) ? entry.history : [],
+          facts: Array.isArray(entry.facts) ? entry.facts : [],
+          updatedAt: entry.updatedAt || null
+        }, null, 2), "utf8");
+      }
+    }
+    fs.unlinkSync(CHAR_MEMORIES_FILE);
+  } catch (e) {}
+}
+
+migrateLegacyCharacterMemories();
+
+function loadCharacterMemories() {
+  const out = {};
+  try {
+    ensureMemoriesDir();
+    for (const name of fs.readdirSync(CHAR_MEMORIES_DIR)) {
+      if (!name.toLowerCase().endsWith(".json")) continue;
+      const file = path.join(CHAR_MEMORIES_DIR, name);
+      try {
+        const entry = JSON.parse(fs.readFileSync(file, "utf8"));
+        if (!entry || typeof entry !== "object") continue;
+        const id = entry.id || path.basename(name, ".json");
+        out[id] = {
+          history: Array.isArray(entry.history) ? entry.history : [],
+          facts: Array.isArray(entry.facts) ? entry.facts : [],
+          updatedAt: entry.updatedAt || null
+        };
+      } catch (e) {}
+    }
+  } catch (e) {}
+  return out;
+}
+
+function saveCharacterMemories(memories) {
+  try {
+    ensureMemoriesDir();
+    if (!memories || typeof memories !== "object") return;
+    for (const [id, entry] of Object.entries(memories)) {
+      const file = getCharacterMemoryFile(id);
+      if (!file || !entry || typeof entry !== "object") continue;
+      fs.writeFileSync(file, JSON.stringify({
+        id,
+        history: Array.isArray(entry.history) ? entry.history : [],
+        facts: Array.isArray(entry.facts) ? entry.facts : [],
+        updatedAt: entry.updatedAt || null
+      }, null, 2), "utf8");
+    }
+  } catch (e) {}
+}
+
+function getCharacterMemory(characterId) {
+  const file = getCharacterMemoryFile(characterId);
+  if (!file) return { history: [], facts: [], updatedAt: null };
+  try {
+    if (fs.existsSync(file)) {
+      const entry = JSON.parse(fs.readFileSync(file, "utf8"));
+      if (entry && typeof entry === "object") {
+        return {
+          history: Array.isArray(entry.history) ? entry.history : [],
+          facts: Array.isArray(entry.facts) ? entry.facts : [],
+          updatedAt: entry.updatedAt || null
+        };
+      }
+    }
+  } catch (e) {}
+  return { history: [], facts: [], updatedAt: null };
+}
+
+function updateCharacterMemory(characterId, updater) {
+  const file = getCharacterMemoryFile(characterId);
+  if (!file) return { history: [], facts: [], updatedAt: null };
+  ensureMemoriesDir();
+  const existing = getCharacterMemory(characterId);
+  const cur = {
+    history: Array.isArray(existing.history) ? existing.history : [],
+    facts: Array.isArray(existing.facts) ? existing.facts : []
+  };
+  const next = updater(cur) || cur;
+  const payload = {
+    id: characterId,
+    history: Array.isArray(next.history) ? next.history : [],
+    facts: Array.isArray(next.facts) ? next.facts : [],
+    updatedAt: new Date().toISOString()
+  };
+  try {
+    fs.writeFileSync(file, JSON.stringify(payload, null, 2), "utf8");
+  } catch (e) {}
+  return {
+    history: payload.history,
+    facts: payload.facts,
+    updatedAt: payload.updatedAt
+  };
+}
+
+function loadConfig() {
+  if (fs.existsSync(CONFIG_FILE)) {
+    try {
+      const data = JSON.parse(fs.readFileSync(CONFIG_FILE, "utf-8"));
+      config = { ...config, ...data };
+    } catch (e) {
+      console.error("[Erro] Falha ao ler config.json:", e.message);
+    }
+  }
+  return config;
+}
+
+function saveConfig(newConfig) {
+  config = { ...config, ...newConfig };
+  fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2), "utf-8");
+  return config;
+}
+
+function getConfig() {
+  return config;
+}
+
+const recentLogs = [];
+let nextLogId = 1;
+try {
+  if (!fs.existsSync(RESOURCES_DIR)) fs.mkdirSync(RESOURCES_DIR, { recursive: true });
+  fs.appendFileSync(LOG_FILE, `\n=== Sessão iniciada em ${new Date().toLocaleString("pt-BR")} ===\n`, "utf-8");
+} catch (e) {}
+
+function addLog(type, message) {
+  const timestamp = new Date().toLocaleTimeString("pt-BR");
+  const entry = { id: nextLogId++, timestamp, type, message: String(message ?? "") };
+  const line = `[${timestamp}] [${type}] ${entry.message}`;
+  recentLogs.unshift(entry);
+  try {
+    fs.appendFileSync(LOG_FILE, line + "\n", "utf-8");
+  } catch (e) {}
+  console.log(line);
+}
+
+loadConfig();
+
+module.exports = {
+  getConfig,
+  loadConfig,
+  saveConfig,
+  loadGeneratedCharacters,
+  saveGeneratedCharacters,
+  loadCharacterMemories,
+  saveCharacterMemories,
+  getCharacterMemory,
+  updateCharacterMemory,
+  recentLogs,
+  addLog,
+  LOG_FILE
+};

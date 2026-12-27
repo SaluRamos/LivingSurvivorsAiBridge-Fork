@@ -1,0 +1,239 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+
+const {
+  LLM_PROVIDERS,
+  getLlmProvider,
+  getAllLlmProviders,
+  callLlmComplete
+} = require("../sources/providers/llm/registry");
+const { generateDialogue } = require("../sources/ai-providers");
+
+const EXPECTED_LLM_IDS = ["gemini", "groq", "ollama", "lmstudio", "openai"];
+
+function withMockFetch(mockImpl, fn) {
+  const originalFetch = global.fetch;
+  global.fetch = mockImpl;
+  return Promise.resolve()
+    .then(fn)
+    .finally(() => {
+      global.fetch = originalFetch;
+    });
+}
+
+test("LLM registry exposes all expected providers", () => {
+  const all = getAllLlmProviders();
+  const ids = all.map((p) => p.id).sort();
+  assert.deepEqual(ids, [...EXPECTED_LLM_IDS].sort());
+  for (const id of EXPECTED_LLM_IDS) {
+    assert.ok(LLM_PROVIDERS[id], `missing adapter for ${id}`);
+    assert.equal(getLlmProvider(id).id, id);
+  }
+});
+
+test("Every LLM adapter satisfies the metadata and method contract", () => {
+  for (const id of EXPECTED_LLM_IDS) {
+    const adapter = getLlmProvider(id);
+    assert.equal(typeof adapter.id, "string");
+    assert.equal(typeof adapter.label, "string");
+    assert.ok(adapter.label.length > 0);
+    assert.equal(typeof adapter.requiresKey, "boolean");
+    assert.equal(typeof adapter.supportsJsonMode, "boolean");
+    assert.equal(typeof adapter.supportsVision, "boolean");
+    assert.equal(typeof adapter.supportsGpu, "boolean");
+    assert.equal(typeof adapter.complete, "function");
+  }
+});
+
+test("callLlmComplete throws explicit error for unknown provider", async () => {
+  await assert.rejects(
+    () => callLlmComplete({ provider: "nao-existe" }, { systemPrompt: "s", userPrompt: "u" }),
+    /Provedor LLM desconhecido: nao-existe/i
+  );
+});
+
+test("Cloud LLM adapters fail explicitly when API key is missing", async () => {
+  for (const id of ["gemini", "groq", "openai"]) {
+    await assert.rejects(
+      () => callLlmComplete({ provider: id }, { systemPrompt: "s", userPrompt: "u" }),
+      /Chave .* não configurada/i
+    );
+  }
+});
+
+test("Gemini adapter parses response and strips <think> blocks", async () => {
+  await withMockFetch(
+    async (url) => {
+      assert.match(String(url), /generativelanguage\.googleapis\.com/);
+      return {
+        ok: true,
+        async json() {
+          return {
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    { text: "<think>raciocinio</think>Olá sobrevivente!" }
+                  ]
+                }
+              }
+            ]
+          };
+        }
+      };
+    },
+    async () => {
+      const out = await callLlmComplete(
+        { provider: "gemini", geminiKey: "test-key" },
+        { systemPrompt: "sys", userPrompt: "usr", expectJson: false }
+      );
+      assert.equal(out, "Olá sobrevivente!");
+    }
+  );
+});
+
+test("Groq adapter sends bearer auth and returns content", async () => {
+  await withMockFetch(
+    async (url, opts) => {
+      assert.equal(String(url), "https://api.groq.com/openai/v1/chat/completions");
+      assert.equal(opts.headers.Authorization, "Bearer groq-test");
+      return {
+        ok: true,
+        async json() {
+          return { choices: [{ message: { content: '{"reply":"ok"}' } }] };
+        }
+      };
+    },
+    async () => {
+      const out = await callLlmComplete(
+        { provider: "groq", groqKey: "groq-test" },
+        { systemPrompt: "sys", userPrompt: "usr", expectJson: true }
+      );
+      assert.equal(out, '{"reply":"ok"}');
+    }
+  );
+});
+
+test("OpenAI adapter sends bearer auth and returns content", async () => {
+  await withMockFetch(
+    async (url, opts) => {
+      assert.equal(String(url), "https://api.openai.com/v1/chat/completions");
+      assert.equal(opts.headers.Authorization, "Bearer oai-test");
+      return {
+        ok: true,
+        async json() {
+          return { choices: [{ message: { content: "Resposta OpenAI" } }] };
+        }
+      };
+    },
+    async () => {
+      const out = await callLlmComplete(
+        { provider: "openai", openaiKey: "oai-test" },
+        { systemPrompt: "sys", userPrompt: "usr", expectJson: false }
+      );
+      assert.equal(out, "Resposta OpenAI");
+    }
+  );
+});
+
+test("Ollama adapter calls /api/chat and parses message content", async () => {
+  await withMockFetch(
+    async (url) => {
+      assert.equal(String(url), "http://127.0.0.1:11434/api/chat");
+      return {
+        ok: true,
+        async json() {
+          return { message: { content: "<think>x</think>Resposta Ollama" } };
+        }
+      };
+    },
+    async () => {
+      const out = await callLlmComplete(
+        { provider: "ollama", ollamaUrl: "http://127.0.0.1:11434", ollamaModel: "llama3" },
+        { systemPrompt: "sys", userPrompt: "usr", expectJson: true }
+      );
+      assert.equal(out, "Resposta Ollama");
+    }
+  );
+});
+
+test("LM Studio adapter resolves model and calls /v1/chat/completions", async () => {
+  const seenUrls = [];
+  await withMockFetch(
+    async (url) => {
+      seenUrls.push(String(url));
+      if (String(url).endsWith("/v1/models")) {
+        return {
+          ok: true,
+          async json() {
+            return { data: [{ id: "qwen-local" }] };
+          }
+        };
+      }
+      assert.equal(String(url), "http://127.0.0.1:1234/v1/chat/completions");
+      return {
+        ok: true,
+        async json() {
+          return { choices: [{ message: { content: "Resposta LM Studio" } }] };
+        }
+      };
+    },
+    async () => {
+      const out = await callLlmComplete(
+        { provider: "lmstudio", lmstudioUrl: "http://127.0.0.1:1234", lmstudioModel: "auto" },
+        { systemPrompt: "sys", userPrompt: "usr" }
+      );
+      assert.equal(out, "Resposta LM Studio");
+      assert.ok(seenUrls.some((u) => u.endsWith("/v1/models")));
+    }
+  );
+});
+
+test("Non-2xx response from LLM adapter propagates error explicitly", async () => {
+  await withMockFetch(
+    async () => ({
+      ok: false,
+      status: 500,
+      async text() {
+        return "internal error";
+      }
+    }),
+    async () => {
+      await assert.rejects(
+        () => callLlmComplete({ provider: "groq", groqKey: "k" }, { systemPrompt: "s", userPrompt: "u" }),
+        /Groq \(500\)/
+      );
+    }
+  );
+});
+
+test("generateDialogue does NOT silently fall back from Gemini to Groq or offline mock", async () => {
+  const calledUrls = [];
+  await withMockFetch(
+    async (url) => {
+      calledUrls.push(String(url));
+      return {
+        ok: false,
+        status: 429,
+        async text() {
+          return "quota exceeded";
+        }
+      };
+    },
+    async () => {
+      await assert.rejects(
+        () =>
+          generateDialogue(
+            { provider: "gemini", geminiKey: "AIzaTestKeyForUnitTest0000000000000", groqKey: "should-not-be-called" },
+            { id: "custom_1", fullname: "Teste", age: 30, trust: 0.5 },
+            "Oi",
+            [],
+            { communicationMode: "FACE_TO_FACE" }
+          ),
+        /Falha no provedor LLM \[gemini\]/i
+      );
+      assert.ok(calledUrls.length > 0);
+      assert.ok(calledUrls.every((u) => !u.includes("api.groq.com")), "must never fall back to Groq");
+    }
+  );
+});

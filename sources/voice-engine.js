@@ -96,7 +96,13 @@ const SURVIVOR_VOICE_PROFILES = {
   }
 };
 
-function getSurvivorVoiceProfile(survivor = null, questContext = null) {
+function isMaleVoiceId(voiceId) {
+  const v = String(voiceId || "").toLowerCase();
+  // Convencao Kokoro/Chatterbox: 2a letra 'm' = masculino (am_, bm_, pm_, em_, hm_, im_, jm_, zm_)
+  return /^[a-z]m_/.test(v);
+}
+
+function getSurvivorVoiceProfile(survivor = null, questContext = null, aiMeta = null) {
   const id = String(survivor?.id || questContext?.survivorId || "").trim();
   if (SURVIVOR_VOICE_PROFILES[id]) {
     return SURVIVOR_VOICE_PROFILES[id];
@@ -107,18 +113,23 @@ function getSurvivorVoiceProfile(survivor = null, questContext = null) {
   if (lowerName.includes("marcus") || lowerName.includes("vance") || lowerName.includes("rick")) return SURVIVOR_VOICE_PROFILES.survivor_rick_01;
   if (lowerName.includes("daniel") || lowerName.includes("glenn")) return SURVIVOR_VOICE_PROFILES.survivor_glenn_01;
   if (lowerName.includes("hannah") || lowerName.includes("maggie")) return SURVIVOR_VOICE_PROFILES.survivor_maggie_01;
-  if (survivor?.kokoroVoice) {
+  const customVoice = String(aiMeta?.kokoroVoice || aiMeta?.voice || survivor?.kokoroVoice || "").trim();
+  if (customVoice) {
     const gender = String(survivor?.gender || "").toLowerCase();
+    const isMale = gender ? !gender.startsWith("f") : isMaleVoiceId(customVoice);
     const age = Number(survivor?.age || 30);
-    const pitch = Number(survivor?.pitchFactor) || (age <= 13 ? 1.18 : 1.0);
+    const pitch = Number(aiMeta?.pitchFactor ?? survivor?.pitchFactor) || (age <= 13 ? 1.18 : 1.0);
+    const safeLabel = survivor?.fullname
+      ? String(survivor.fullname).toUpperCase().replace(/\s+/g, "_")
+      : customVoice.toUpperCase();
     return {
-      voiceName: "Leda",
-      kokoroVoice: String(survivor.kokoroVoice),
+      voiceName: isMale ? (age >= 42 ? "Charon" : "Puck") : "Aoede",
+      kokoroVoice: customVoice,
       kokoroPitch: pitch,
       pitchFactor: pitch,
       isChild: age > 0 && age <= 13,
-      highPassHz: gender.startsWith("f") ? 170 : 110,
-      label: String(survivor.fullname || "NPC").toUpperCase().replace(/\s+/g, "_"),
+      highPassHz: isMale ? 110 : 170,
+      label: safeLabel,
       sapiRate: 0
     };
   }
@@ -129,7 +140,16 @@ function getSurvivorVoiceProfile(survivor = null, questContext = null) {
     if (age >= 42) return SURVIVOR_VOICE_PROFILES.survivor_kenny_01;
     return SURVIVOR_VOICE_PROFILES.survivor_glenn_01;
   }
-  return SURVIVOR_VOICE_PROFILES.survivor_clementine_01;
+  return {
+    voiceName: "Aoede",
+    kokoroVoice: "pf_dora",
+    kokoroPitch: 1.0,
+    pitchFactor: 1.0,
+    isChild: false,
+    highPassHz: 150,
+    label: "NPC_CUSTOM",
+    sapiRate: 0
+  };
 }
 
 // Pool de modelos Gemini TTS (priorizando gemini-3.8-flash-lite-tts e gemini-3.1-flash-tts-preview de alta disponibilidade):
@@ -142,8 +162,6 @@ const GEMINI_TTS_MODELS = [
 ];
 
 const modelCooldownUntil = new Map();
-const ttsPcmCache = new Map();
-const MAX_TTS_CACHE_ITEMS = 30;
 
 // Fila FIFO de reproducao de voz: garante que nenhum NPC seja cortado no meio de uma fala
 // (ex.: Clementine lendo a carta dos pais) quando outra mensagem chegar logo em seguida!
@@ -314,16 +332,8 @@ async function callGeminiEmotionalTts(geminiKey, spokenText, questContext, aiMet
     throw new Error("Sem geminiKey para Gemini TTS.");
   }
 
-  const profile = getSurvivorVoiceProfile(survivor, questContext);
+  const profile = getSurvivorVoiceProfile(survivor, questContext, aiMeta);
   const voiceName = profile.voiceName || CLEMENTINE_VOICE_NAME;
-  const moodTag = aiMeta?.offTopic || aiMeta?.mood === "ANGRY"
-    ? "ANGRY"
-    : (aiMeta?.parentsDeathAcknowledged || aiMeta?.mood === "HEARTBROKEN" ? "HEARTBROKEN" : (questContext?.stage || "DEFAULT"));
-  const cacheKey = `${voiceName}_${questContext?.communicationMode || "RADIO"}_${moodTag}::${spokenText}`;
-
-  if (ttsPcmCache.has(cacheKey)) {
-    return { pcm: ttsPcmCache.get(cacheKey), modelUsed: `CACHE_${voiceName.toUpperCase()}`, profile };
-  }
 
   let lastErr = null;
   const retryDelays = [0, 2000, 3500, 5000];
@@ -395,12 +405,6 @@ async function callGeminiEmotionalTts(geminiKey, spokenText, questContext, aiMet
 
         const rawBytes = Buffer.from(inline.data, "base64");
         const pcm24k = extractRawPcm24k(rawBytes);
-
-        if (ttsPcmCache.size >= MAX_TTS_CACHE_ITEMS) {
-          const oldestKey = ttsPcmCache.keys().next().value;
-          ttsPcmCache.delete(oldestKey);
-        }
-        ttsPcmCache.set(cacheKey, pcm24k);
 
         return { pcm: pcm24k, modelUsed: model, profile };
       } catch (e) {
@@ -777,7 +781,7 @@ function resolveKokoroLang(questContext) {
 
 async function callKokoroTts(kokoroUrl, spokenText, questContext, survivor, aiMeta = {}) {
   const baseUrl = String(kokoroUrl || "http://127.0.0.1:8880").replace(/\/+$/, "");
-  const profile = getSurvivorVoiceProfile(survivor, questContext);
+  const profile = getSurvivorVoiceProfile(survivor, questContext, aiMeta);
   const voice = aiMeta?.kokoroVoice || profile.kokoroVoice || "pf_dora";
   const lang = aiMeta?.kokoroLang || resolveKokoroLang(questContext);
   const parsedSpeed = Number(aiMeta?.kokoroSpeed);
@@ -808,13 +812,15 @@ async function callKokoroTts(kokoroUrl, spokenText, questContext, survivor, aiMe
   return { pcm, voice };
 }
 
-async function callChatterboxTurboTts(chatterboxUrl, spokenText, aiMeta = {}) {
+async function callChatterboxTurboTts(chatterboxUrl, spokenText, aiMeta = {}, survivor = null) {
   const baseUrl = String(chatterboxUrl || "http://127.0.0.1:8881").replace(/\/+$/, "");
+  const voice = String(aiMeta?.kokoroVoice || aiMeta?.voice || survivor?.kokoroVoice || "pf_dora").trim();
   const res = await fetch(`${baseUrl}/tts`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       text: spokenText,
+      voice,
       audio_prompt_path: aiMeta?.audioPromptPath || ""
     }),
     signal: AbortSignal.timeout(25000)
@@ -828,31 +834,75 @@ async function callChatterboxTurboTts(chatterboxUrl, spokenText, aiMeta = {}) {
   if (pcm.length < 64) {
     throw new Error("Chatterbox Turbo retornou audio vazio");
   }
-  return { pcm };
+  return { pcm, voice };
 }
 
-// Pipeline completo: Sintetiza a voz exclusiva do sobrevivente (Clementine, Kenny, Glenn, Maggie, Rick) + Filtro Walkie-Talkie + Toca no Windows
+async function callQwen3Tts(qwen3Url, spokenText, questContext, aiMeta = {}, survivor = null) {
+  const baseUrl = String(qwen3Url || "http://127.0.0.1:8882").replace(/\/+$/, "");
+  const voice = String(aiMeta?.kokoroVoice || aiMeta?.voice || survivor?.kokoroVoice || "pf_dora").trim();
+  const lang = String(aiMeta?.kokoroLang || resolveKokoroLang(questContext) || "pt-br").trim();
+  const res = await fetch(`${baseUrl}/tts`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      text: spokenText,
+      voice,
+      lang
+    }),
+    signal: AbortSignal.timeout(45000)
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`Erro Qwen3-TTS (${res.status}): ${errText.slice(0, 180)}`);
+  }
+  const ab = await res.arrayBuffer();
+  const pcm = Buffer.from(ab);
+  if (pcm.length < 64) {
+    throw new Error("Qwen3-TTS retornou audio vazio");
+  }
+  return { pcm, voice };
+}
+
+// Pipeline completo: Sintetiza a voz exclusiva do sobrevivente + Filtro Walkie-Talkie + Toca no Windows
 async function speakElenaReply(config, replyText, questContext, onLog, aiMeta = {}, survivor = null) {
   const spokenText = cleanTextForSpeech(replyText, questContext);
   if (!spokenText) return { ok: false, reason: "empty_text" };
 
-  const profile = getSurvivorVoiceProfile(survivor, questContext);
+  const profile = getSurvivorVoiceProfile(survivor, questContext, aiMeta);
   const ttsMode = String(config?.ttsProvider || "kokoro").toLowerCase();
   let rawPcm = null;
   let ttsSource = profile.label || "GEMINI_TTS";
   let pitchOverride = profile.pitchFactor;
 
+  if (ttsMode === "qwen3-tts") {
+    try {
+      const q3Res = await callQwen3Tts(config.qwen3Url, spokenText, questContext, aiMeta, survivor);
+      rawPcm = q3Res.pcm;
+      ttsSource = `${profile.label} (Qwen3TTS:${q3Res.voice})`;
+      const customPitch = Number(aiMeta?.pitchFactor);
+      pitchOverride = Number.isFinite(customPitch) && customPitch >= 0.5 && customPitch <= 1.6 ? customPitch : 1.0;
+    } catch (q3Err) {
+      const errMsg = `Qwen3-TTS 0.6B indisponível/falhou: ${q3Err.message}`;
+      if (onLog) onLog("ERRO", errMsg);
+      // Modo estrito: quando Qwen3-TTS esta selecionado, NAO cai silenciosamente para Kokoro/Gemini!
+      return { ok: false, reason: "qwen3_error", error: errMsg };
+    }
+  }
+
   if (ttsMode === "chatterbox-turbo") {
     try {
-      const cbRes = await callChatterboxTurboTts(config.chatterboxUrl, replyText, aiMeta);
+      const cbRes = await callChatterboxTurboTts(config.chatterboxUrl, replyText, aiMeta, survivor);
       rawPcm = cbRes.pcm;
-      ttsSource = `${profile.label} (ChatterboxTurbo)`;
+      ttsSource = `${profile.label} (ChatterboxTurbo:${cbRes.voice})`;
       const customPitch = Number(aiMeta?.pitchFactor);
       pitchOverride = Number.isFinite(customPitch) && customPitch >= 0.5 && customPitch <= 1.6 ? customPitch : 1.0;
     } catch (cbErr) {
+      const errMsg = `Chatterbox Turbo indisponível/falhou: ${cbErr.message}`;
       if (onLog) {
-        onLog("VOZ", `Aviso Chatterbox Turbo: ${cbErr.message.slice(0, 80)}`);
+        onLog("ERRO", errMsg);
       }
+      // Modo estrito: quando Chatterbox Turbo esta selecionado, NAO cai silenciosamente para Kokoro/Gemini!
+      return { ok: false, reason: "chatterbox_error", error: errMsg };
     }
   }
 
@@ -871,7 +921,7 @@ async function speakElenaReply(config, replyText, questContext, onLog, aiMeta = 
         : (profile.kokoroPitch || profile.pitchFactor);
     } catch (kErr) {
       if (onLog) {
-        onLog("VOZ", `Aviso Kokoro-82M: ${kErr.message.slice(0, 80)}`);
+        onLog("VOZ", `Aviso Kokoro-82M: ${kErr.message.slice(0, 120)}`);
       }
     }
   }

@@ -1,22 +1,32 @@
 # NUNCA envie chaves pessoais, ambientes virtuais ou modelos pesados para o GitHub!
 config.json
+resources/config.json
 node_modules/
 *.log
 *.wav
 *.pcm
 
-# Ambiente Python e modelos Kokoro-82M (baixados localmente)
+# Ambiente Python e modelos locais (baixados localmente)
 kokoro-tts/.venv/
 kokoro-tts/models/
 kokoro-tts/__pycache__/
 chatterbox-tts/.venv/
 chatterbox-tts/__pycache__/
+qwen3-tts/.venv/
+qwen3-tts/__pycache__/
 *.onnx
 *.bin
 *.gguf
 
 # Dados locais gerados em runtime
 generated-survivors.json
+character-memories.json
 pz-map-index.json
 pz-map-vector.json
 pz-map-zlevels.json
+resources/generated-survivors.json
+resources/character-memories.json
+resources/memories/
+resources/pz-map-index.json
+resources/pz-map-vector.json
+resources/pz-map-zlevels.json

@@ -1,0 +1,418 @@
+/**
+ * Living Survivors AI - sources/character-generator.js
+ * Geracao de personagens aleatorios, frases de teste e chat de NPCs via registry LLM.
+ */
+
+const { callLlmComplete } = require("./providers/llm/registry");
+const { getTrustLevelInfo, getFriendshipLevelInfo, getRomanceLevelInfo, clampStatusDelta } = require("./relationships");
+
+function callActiveLlmRaw(config, systemPrompt, userPrompt, temperature = 0.92, maxTokens = 750, expectJson = false) {
+  return callLlmComplete(config, { systemPrompt, userPrompt, temperature, maxTokens, expectJson });
+}
+const { pickRandomResidence, describeCoord } = require("./map-data");
+
+const VALID_PT_KOKORO_VOICES = new Set(["pf_dora", "pm_alex", "pm_santa"]);
+
+const AGE_RANGE_BOUNDS = {
+  "0-12": [5, 12],
+  "12-18": [12, 18],
+  "18-25": [18, 25],
+  "25-35": [25, 35],
+  "35-50": [35, 50],
+  "50-65": [50, 65],
+  "65-90": [65, 90]
+};
+
+const PERSONALITY_TRAITS = [
+  "Corajoso e protetor",
+  "Cauteloso e desconfiado",
+  "Sarcástico e pragmático",
+  "Empático e calmo",
+  "Teimoso e impulsivo",
+  "Analítico e organizado",
+  "Assustado e ansioso",
+  "Carismático e otimista",
+  "Solitário e frio",
+  "Irônico e bem-humorado"
+];
+
+function randInt(min, max) {
+  return min + Math.floor(Math.random() * (max - min + 1));
+}
+
+function pickRandomVoiceFor(gender, age) {
+  let kokoroVoice = "pm_alex";
+  let pitchFactor = 1.0;
+  if (age <= 12) {
+    kokoroVoice = "pf_dora";
+    pitchFactor = 1.16 + Math.random() * 0.10;
+  } else if (gender === "female") {
+    kokoroVoice = "pf_dora";
+    pitchFactor = 0.94 + Math.random() * 0.12;
+  } else if (age >= 45) {
+    kokoroVoice = "pm_santa";
+    pitchFactor = 0.88 + Math.random() * 0.10;
+  } else {
+    kokoroVoice = Math.random() < 0.25 ? "pm_santa" : "pm_alex";
+    pitchFactor = 0.94 + Math.random() * 0.12;
+  }
+  return {
+    kokoroVoice,
+    pitchFactor: Math.round(pitchFactor * 100) / 100
+  };
+}
+
+function buildRandomCharacterPrompt(options = {}) {
+  const theme = String(options.theme || "").trim();
+  const requestedGender = String(options.gender || "random").toLowerCase();
+  const requestedAgeRange = String(options.ageRange || "random").trim();
+  const requestedPersonality = String(options.personality || "random").trim();
+  const requestedCity = String(options.city || "random").trim();
+  const existingChars = Array.isArray(options.existingCharacters) ? options.existingCharacters : [];
+
+  const gender = requestedGender === "male"
+    ? "male"
+    : (requestedGender === "female"
+      ? "female"
+      : (Math.random() < 0.5 ? "male" : "female"));
+
+  const bounds = AGE_RANGE_BOUNDS[requestedAgeRange] || null;
+  const age = bounds ? randInt(bounds[0], bounds[1]) : randInt(10, 78);
+
+  const trait = (requestedPersonality && requestedPersonality.toLowerCase() !== "random" && requestedPersonality.toLowerCase() !== "aleatório")
+    ? requestedPersonality
+    : PERSONALITY_TRAITS[Math.floor(Math.random() * PERSONALITY_TRAITS.length)];
+
+  const psychologyStats = {
+    stubbornness: randInt(15, 95),
+    empathy: randInt(15, 95),
+    courage: randInt(15, 95),
+    independence: randInt(15, 95)
+  };
+
+  const { kokoroVoice, pitchFactor } = pickRandomVoiceFor(gender, age);
+
+  const residence = options.fixedLocation || pickRandomResidence(requestedCity, options.z);
+  const descInfo = describeCoord(residence.x, residence.y, residence.z || 0);
+  const rawLocationLabel = residence.buildingLabel || descInfo.buildingLabel || residence.type || "Residência";
+  const baseBuildingLabel = String(rawLocationLabel).replace(/\s*·\s*Sala:\s*[^\]|]+/gi, "").trim() || "Residência";
+  const houseNum = descInfo.houseNumber ?? residence.houseNumber ?? null;
+  const labelWithNum = (houseNum !== null && !/\d+$/.test(baseBuildingLabel))
+    ? `${baseBuildingLabel} ${houseNum}`
+    : baseBuildingLabel;
+  const prep = /^(resid|garagem)/i.test(labelWithNum) ? "na" : (/^área|^area/i.test(labelWithNum) ? "em" : "no");
+  const locationLabel = `está ${prep} ${labelWithNum}`;
+  const rawStreet = String(descInfo.street || residence.street || "Local").trim();
+  const streetLabel = /^(rua|av\.?|avenida|estrada|rodovia|alameda|travessa|praça|praca)\b/i.test(rawStreet)
+    ? rawStreet
+    : `Rua ${rawStreet}`;
+  const locationLine = `${descInfo.town || residence.town} · ${streetLabel} [${locationLabel}] (coordenada X=${residence.x}, Y=${residence.y}, Z=${residence.z || 0})`;
+  const includeRelationships = options.includeRelationships === true;
+  const sameTownPeers = includeRelationships
+    ? existingChars
+        .filter(c => c && c.spawnLocation && (c.spawnLocation.baseTown === residence.baseTown || c.spawnLocation.town === residence.town))
+        .slice(0, 4)
+    : [];
+  const otherPeers = includeRelationships
+    ? (sameTownPeers.length > 0 ? sameTownPeers : existingChars.slice(0, 3))
+    : [];
+
+  const peersContext = otherPeers.length > 0
+    ? `\nSobreviventes já existentes na região (você PODE criar uma relação/história conectada com 0, 1 ou 2 deles se fizer sentido):\n` +
+      otherPeers.map(p => `- ID "${p.id}": ${p.fullname} (${p.age}a, ${p.profession}, local: ${p.spawnLocation?.town || "Knox Country"}, ${p.spawnLocation?.street || ""})`).join("\n")
+    : "";
+
+  const genderLabel = gender === "female" ? "Feminino" : "Masculino";
+  const themeLine = theme && theme.toLowerCase() !== "aleatório" && theme.toLowerCase() !== "aleatorio"
+    ? `\nTema / Arquétipo desejado: "${theme}".`
+    : "";
+
+  const relSchemaLine = includeRelationships
+    ? `,\n  "relationships": [\n    { "targetId": "ID de outro NPC existente (opcional)", "targetName": "Nome", "relation": "Como se conhecem ou o que aconteceu entre eles" }\n  ]`
+    : "";
+
+  const systemPrompt = `Você é um escritor criativo especialista em Project Zomboid (Knox Country, Kentucky, apocalipse zumbi de 1993).
+Retorne APENAS um objeto JSON válido em PORTUGUÊS DO BRASIL (sem texto antes ou depois, sem markdown).
+Os atributos fixos do personagem já foram definidos — NÃO altere idade, sexo nem personalidade.
+Estrutura obrigatória do JSON:
+{
+  "fullname": "Nome e Sobrenome realistas compatíveis com sexo e idade",
+  "profession": "Profissão ou ocupação compatível com a idade (${age} anos)",
+  "backstory": "História rica e específica de 3 a 5 frases sobre quem era antes do surto em ${residence.baseTown}, o que perdeu e como se abrigou próximo a ${residence.street}.",
+  "values": "Valores morais, medos profundos e limites do que aceita ou recusa fazer."${relSchemaLine}
+}`;
+
+  const userPrompt = `Dados do sobrevivente:
+- Sexo: ${genderLabel}
+- Idade: ${age} anos
+- Personalidade: ${trait}
+- Localização: ${locationLine}${themeLine}${peersContext}
+Responda exclusivamente com o JSON do personagem.`;
+
+  return {
+    systemPrompt,
+    userPrompt,
+    residence,
+    otherPeers,
+    gender,
+    age,
+    trait,
+    psychologyStats,
+    kokoroVoice,
+    pitchFactor
+  };
+}
+
+async function generateRandomCharacter(config, options = {}) {
+  const {
+    systemPrompt,
+    userPrompt: defaultUserPrompt,
+    residence,
+    otherPeers,
+    gender,
+    age,
+    trait,
+    psychologyStats,
+    kokoroVoice,
+    pitchFactor
+  } = buildRandomCharacterPrompt(options);
+  const userPrompt = String(options.customUserPrompt || "").trim() || defaultUserPrompt;
+
+  let parsed = null;
+  let lastParseErr = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const raw = await callActiveLlmRaw(config, systemPrompt, userPrompt, attempt === 0 ? 0.88 : 0.65, 950, true);
+    const match = raw.match(/\{[\s\S]*\}/);
+    if (!match) {
+      lastParseErr = new Error("A IA não retornou um JSON válido para o personagem.");
+      continue;
+    }
+    const cleaned = match[0]
+      .replace(/,\s*([}\]])/g, "$1")
+      .replace(/[\u0000-\u0019]+/g, " ");
+    try {
+      parsed = JSON.parse(cleaned);
+      break;
+    } catch (e) {
+      lastParseErr = e;
+    }
+  }
+  if (!parsed) {
+    throw lastParseErr || new Error("Falha ao interpretar JSON do personagem.");
+  }
+
+  const validPeerIds = new Set(otherPeers.map(p => p.id));
+  const relationships = Array.isArray(parsed.relationships)
+    ? parsed.relationships
+        .filter(r => r && r.relation && (!r.targetId || validPeerIds.has(String(r.targetId)) || String(r.targetName || "").trim()))
+        .slice(0, 3)
+        .map(r => ({
+          targetId: r.targetId ? String(r.targetId) : "",
+          targetName: String(r.targetName || "").trim(),
+          relation: String(r.relation || "").trim()
+        }))
+    : [];
+
+  const id = `gen_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+  return {
+    id,
+    fullname: String(parsed.fullname || "Sobrevivente Desconhecido").trim(),
+    age,
+    gender,
+    profession: String(parsed.profession || "Sobrevivente").trim(),
+    personality: {
+      trait,
+      backstory: String(parsed.backstory || parsed.personality?.backstory || `Sobreviveu aos primeiros dias em ${residence.baseTown}.`).trim()
+    },
+    psychology: {
+      values: String(parsed.values || parsed.psychology?.values || "Valoriza lealdade e sobrevivência.").trim(),
+      ...psychologyStats
+    },
+    appearance: "",
+    quirk: "",
+    llmJson: parsed,
+    spawnLocation: {
+      town: residence.town,
+      baseTown: residence.baseTown,
+      street: residence.street,
+      x: residence.x,
+      y: residence.y,
+      z: residence.z || 0,
+      buildingType: residence.type || "Residential"
+    },
+    relationships,
+    kokoroVoice,
+    pitchFactor: Math.round(pitchFactor * 100) / 100,
+    greeting: String(parsed.greeting || "").trim(),
+    needs: { hunger: 30, thirst: 28, fatigue: 35, health: 95 },
+    trust: 50,
+    state: { currentOrder: "Aguardando" },
+    createdAt: new Date().toISOString(),
+    providerUsed: String(config?.provider || "lmstudio").toUpperCase(),
+    promptSent: `[SYSTEM]\n${systemPrompt}\n\n[USER]\n${userPrompt}`
+  };
+}
+
+function stripStageDirections(text) {
+  return String(text || "")
+    .replace(/\([^)]{1,180}\)/g, " ")
+    .replace(/\*[^*]{1,120}\*/g, " ")
+    .replace(/\r?\n+/g, " ")
+    .replace(/\s{2,}/g, " ")
+    .replace(/^["'\u201C\u201D\s]+|["'\u201C\u201D\s]+$/g, "")
+    .trim();
+}
+
+async function generateRandomPhraseForNpc(config, options = {}) {
+  const name = String(options.name || "Sobrevivente").trim();
+  const description = String(options.description || "").trim();
+  const lang = String(options.lang || "pt-br").toLowerCase();
+  const mode = String(options.mode || "FACE_TO_FACE").toUpperCase();
+  const trustInfo = getTrustLevelInfo(options.trust);
+
+  const langHint = lang.startsWith("en")
+    ? "in natural English"
+    : (lang.startsWith("es") ? "en español natural" : "em português do Brasil natural");
+
+  const modeHint = mode === "RADIO"
+    ? "falando pelo rádio walkie-talkie (curto e urgente)"
+    : "falando presencialmente com outro sobrevivente";
+
+  const { getTtsPromptHint } = require("./tts-models");
+  const ttsTagHint = getTtsPromptHint(config?.ttsProvider);
+
+  const systemPrompt = `Você escreve falas curtas e realistas para NPCs de Project Zomboid (apocalipse zumbi, Kentucky 1993).
+Responda APENAS com a fala direta em primeira pessoa ${langHint}, sem aspas extras, sem nome antes, sem markdown, 1 a 2 frases curtas.
+PROIBIDO incluir descrições de ações, sentimentos, gestos ou tom de voz entre parênteses (...) ou asteriscos *...*.
+Grau de confiança no jogador (${trustInfo.score.toFixed(2)} / 1.00 — Enum: ${trustInfo.enumName}):
+- ${trustInfo.instruction}
+- Chamados: ${trustInfo.answersCalls ? "atende chamados e aceita interagir." : "não atende chamados nem pedidos; mantém distância."}
+${ttsTagHint}`;
+
+  const userPrompt = `Personagem: ${name}
+Descrição/background: ${description || "Sobrevivente comum em Knox Country."}
+Confiança atual no jogador: ${trustInfo.score.toFixed(2)}/1.00 (${trustInfo.enumName}, Nível ${trustInfo.level}/20).
+Contexto: ${modeHint}.
+Crie uma frase nova e diferente que esse personagem diria agora respeitando exatamente esse nível de confiança.`;
+
+  const raw = await callActiveLlmRaw(config, systemPrompt, userPrompt, 0.95, 420);
+  const cleaned = stripStageDirections(raw);
+  if (!cleaned) {
+    throw new Error("A IA retornou uma frase vazia.");
+  }
+  return cleaned;
+}
+
+async function generateCharacterChatReply(config, character, message, history = [], longTermFacts = []) {
+  const name = character?.fullname || "Sobrevivente";
+  const age = character?.age || 30;
+  const genderLabel = String(character?.gender || "").toLowerCase().startsWith("f") ? "Feminino" : "Masculino";
+  const profession = character?.profession || "Sobrevivente";
+  const trait = character?.personality?.trait || "";
+  const backstory = character?.personality?.backstory || "";
+  const values = character?.psychology?.values || "";
+  const appearance = character?.appearance || "";
+  const quirk = character?.quirk || "";
+  const trustInfo = getTrustLevelInfo(character?.trust);
+  const friendshipInfo = getFriendshipLevelInfo(character?.friendship);
+  const romanceInfo = getRomanceLevelInfo(character?.romance, age);
+  const romanceBlock = !romanceInfo.disabled
+    ? `\n3) ROMANCE (${romanceInfo.score.toFixed(2)} / 1.00 — Nível ${romanceInfo.level}/10: ${romanceInfo.enumName}):\n- ${romanceInfo.instruction}\n- Governa flerte, intimidade afetiva e tensão romântica.`
+    : "";
+  const factsArr = Array.isArray(longTermFacts) ? longTermFacts.filter(Boolean).slice(-12) : [];
+  const memoryBlock = factsArr.length > 0
+    ? `\n\nMemória de longo prazo (fatos que você lembra de sessões anteriores):\n` + factsArr.map(f => `- ${f}`).join("\n")
+    : "";
+  const loc = character?.spawnLocation
+    ? `${character.spawnLocation.town} (${character.spawnLocation.street})`
+    : "Knox Country";
+  const rels = Array.isArray(character?.relationships) && character.relationships.length > 0
+    ? character.relationships.map(r => `${r.targetName}: ${r.relation}`).join("; ")
+    : "";
+
+  const { getTtsPromptHint } = require("./tts-models");
+  const ttsTagHint = getTtsPromptHint(config?.ttsProvider);
+
+  const systemPrompt = `Você interpreta ${name}, um sobrevivente REAL no apocalipse zumbi de Project Zomboid (Knox Country, Kentucky, 1993).
+Ficha do personagem (MANTENHA-SE 100% FIEL A ELA — nunca invente ser outra pessoa ou criança):
+- Nome: ${name} | Sexo: ${genderLabel} | Idade: ${age} anos
+- Profissão antes do surto: ${profession}
+- Personalidade: ${trait}
+- Localização atual: ${loc}
+- Backstory: ${backstory}
+- Valores e limites: ${values}
+- Aparência: ${appearance}
+- Mania / jeito de falar: ${quirk}${rels ? `\n- Relações conhecidas: ${rels}` : ""}
+
+STATUS ATUAIS DO RELACIONAMENTO (cada um afeta a fala de forma INDEPENDENTE):
+1) CONFIANÇA (${trustInfo.score.toFixed(2)} / 1.00 — Nível ${trustInfo.level}/20: ${trustInfo.enumName}):
+- ${trustInfo.instruction}
+- Governa segurança, cooperação e chamados: ${trustInfo.answersCalls ? "ATENDE chamados e pedidos razoáveis." : "RECUSA chamados, favores ou pedidos diretos."}
+2) AMIZADE (${friendshipInfo.score.toFixed(2)} / 1.00 — Nível ${friendshipInfo.level}/20: ${friendshipInfo.enumName}):
+- ${friendshipInfo.instruction}
+- Governa tom emocional, paciência e simpatia. (Você PODE ter confiança alta + amizade baixa: atende o chamado, mas fala ríspido/irritado se o jogador xinga! Ou confiança baixa + amizade alta: é simpático, mas não obedece ordens.)${romanceBlock}${memoryBlock}
+
+Regras da conversa:
+- Responda diretamente ao que o jogador acabou de dizer, em PORTUGUÊS DO BRASIL natural, em primeira pessoa, refletindo simultaneamente CONFIANÇA, AMIZADE${!romanceInfo.disabled ? " e ROMANCE" : ""}.
+- NÃO repita frases anteriores nem dê o mesmo discurso novamente. Mantenha uma conversa fluida e real.
+- Seja conciso (1 a 3 frases curtas).
+- No campo "reply", coloque APENAS a fala direta dita em voz alta. PROIBIDO incluir descrições de ações, sentimentos, gestos ou tom de voz entre parênteses (...) ou asteriscos *...*.
+${ttsTagHint}
+
+AVALIAÇÃO DINÂMICA DOS STATUS (delta de -0.10 a +0.10 por turno; use 0.00 quando neutro):
+- "trustDelta": +0.02 a +0.08 por honestidade, ajuda, proteção ou cumprir promessas; -0.02 a -0.10 por mentira, ameaça ou traição.
+- "friendshipDelta": +0.02 a +0.08 por educação, humor, empatia ou conversa agradável; -0.02 a -0.10 por xingamentos, grosseria ou desprezo.${!romanceInfo.disabled ? '\n- "romanceDelta": +0.02 a +0.08 por flerte recíproco/carinho romântico; -0.02 a -0.08 por rejeição fria ou grosseria pesada.' : '\n- "romanceDelta": sempre 0.'}
+
+RESPONDA EXCLUSIVAMENTE EM JSON VÁLIDO:
+{
+  "reply": "Apenas a fala direta",
+  "trustDelta": 0.00,
+  "friendshipDelta": 0.00,
+  "romanceDelta": 0.00
+}`;
+
+  const histText = Array.isArray(history) && history.length > 0
+    ? "Histórico recente da conversa:\n" + history.slice(-10).map(h =>
+        `${h.role === "user" ? "Jogador" : name}: ${h.text}`
+      ).join("\n") + "\n\n"
+    : "";
+
+  const userPrompt = `${histText}Jogador disse agora: ${message}\nResponda em JSON como ${name}:`;
+
+  const raw = await callActiveLlmRaw(config, systemPrompt, userPrompt, 0.82, 460, true);
+  let parsedReply = "";
+  let trustDelta = 0;
+  let friendshipDelta = 0;
+  let romanceDelta = 0;
+  try {
+    const cleanJson = String(raw || "").replace(/```json\s*/gi, "").replace(/```\s*$/g, "").trim();
+    const match = cleanJson.match(/\{[\s\S]*\}/);
+    const obj = JSON.parse(match ? match[0] : cleanJson);
+    parsedReply = obj.reply || obj.fala || obj.message || "";
+    trustDelta = clampStatusDelta(obj.trustDelta);
+    friendshipDelta = clampStatusDelta(obj.friendshipDelta);
+    romanceDelta = romanceInfo.disabled ? 0 : clampStatusDelta(obj.romanceDelta);
+  } catch (e) {
+    parsedReply = String(raw || "").replace(new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*:\\s*`, "i"), "");
+  }
+  const reply = stripStageDirections(
+    String(parsedReply || "").replace(new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*:\\s*`, "i"), "")
+  );
+  if (!reply) throw new Error("A IA retornou uma resposta vazia.");
+  return {
+    reply,
+    action: trustInfo.answersCalls ? "NONE" : "REFUSE",
+    trustLevel: trustInfo,
+    friendshipLevel: friendshipInfo,
+    romanceLevel: romanceInfo,
+    deltas: { trustDelta, friendshipDelta, romanceDelta },
+    promptSent: `[SYSTEM]\n${systemPrompt}\n\n[USER]\n${userPrompt}`
+  };
+}
+module.exports = {
+  buildRandomCharacterPrompt,
+  generateRandomCharacter,
+  generateRandomPhraseForNpc,
+  generateCharacterChatReply,
+  stripStageDirections
+};

@@ -8,9 +8,11 @@ const fs = require("fs");
 const path = require("path");
 
 const DEFAULT_PZ_MAP_DIR = "G:\\Steam\\steamapps\\common\\ProjectZomboid\\media\\maps\\Muldraugh, KY";
-const INDEX_FILE = path.join(__dirname, "pz-map-index.json");
-const VECTOR_FILE = path.join(__dirname, "pz-map-vector.json");
-const ZLEVELS_FILE = path.join(__dirname, "pz-map-zlevels.json");
+const ROOT_DIR = path.join(__dirname, "..");
+const RESOURCES_DIR = path.join(ROOT_DIR, "resources");
+const INDEX_FILE = path.join(RESOURCES_DIR, "pz-map-index.json");
+const VECTOR_FILE = path.join(RESOURCES_DIR, "pz-map-vector.json");
+const ZLEVELS_FILE = path.join(RESOURCES_DIR, "pz-map-zlevels.json");
 
 const FALLBACK_TOWNS = [
   { id: "WestPoint", name: "West Point", x: 11654, y: 6864, radius: 1300 },
@@ -526,15 +528,26 @@ function describeCoord(x, y, z = 0) {
     }
   }
   let insideBuilding = null;
+  let houseNumber = null;
+  let isGarage = false;
   for (const b of (vec.buildings || [])) {
     if (x >= b[0] && x <= b[0] + b[2] && y >= b[1] && y <= b[1] + b[3]) {
-      insideBuilding = b[4] === 0 ? "Residência" : (b[4] === 1 ? "Comércio / Serviço" : "Industrial / Prédio");
+      isGarage = b[6] === "garagem";
+      if (isGarage) {
+        insideBuilding = "Garagem da Residência";
+      } else {
+        insideBuilding = b[4] === 0 ? "Residência" : (b[4] === 1 ? "Comércio / Serviço" : "Industrial / Prédio");
+      }
+      if (b[5] !== undefined && b[5] !== null) houseNumber = b[5];
       break;
     }
   }
+  const buildingWithNum = insideBuilding
+    ? (houseNumber !== null ? `${insideBuilding} ${houseNumber}` : insideBuilding)
+    : null;
   const buildingLabel = insideRoom
-    ? `${insideBuilding || (zi < 0 ? "Subterrâneo / Bunker" : "Prédio")} · Sala: ${insideRoom}`
-    : (insideBuilding || (zi === 0 ? "Área Externa / Terreno" : `Sem estrutura no Z=${zi}`));
+    ? `${buildingWithNum || (zi < 0 ? "Subterrâneo / Bunker" : "Prédio")} · Sala: ${insideRoom}`
+    : (buildingWithNum || (zi === 0 ? "Área Externa / Terreno" : `Sem estrutura no Z=${zi}`));
   return {
     x: Math.round(x),
     y: Math.round(y),
@@ -543,6 +556,9 @@ function describeCoord(x, y, z = 0) {
     baseTown: town.baseTown || town.name,
     street: street || "Estrada Local",
     roomName: insideRoom || "",
+    houseNumber,
+    isGarage,
+    buildingType: insideBuilding || "",
     buildingLabel
   };
 }

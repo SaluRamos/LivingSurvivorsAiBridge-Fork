@@ -1,0 +1,469 @@
+/**
+ * routes/characters.js
+ * Rotas de criação, edição, confiança, chat, prévia de prompt e exclusão de NPCs.
+ */
+
+const { getTrustLevelInfo, getFriendshipLevelInfo, getRomanceLevelInfo, buildRandomCharacterPrompt, generateRandomCharacter, generateRandomPhraseForNpc, generateCharacterChatReply } = require("../ai-providers");
+const { speakElenaReply } = require("../voice-engine");
+const lmGpu = require("../lmstudio-gpu");
+const { getConfig, saveConfig, loadGeneratedCharacters, saveGeneratedCharacters: _saveGeneratedCharacters, getCharacterMemory, updateCharacterMemory, addLog } = require("../config-store");
+const { syncNpcRosterToIpc } = require("../ipc-bridge");
+
+function saveGeneratedCharacters(list) {
+  _saveGeneratedCharacters(list);
+  try { syncNpcRosterToIpc(list); } catch (e) {}
+}
+
+function extractQuickFacts(userMsg, existingFacts = []) {
+  const txt = String(userMsg || "").trim();
+  if (!txt) return [];
+  const lower = txt.toLowerCase();
+  const found = [];
+
+  const nameMatch = txt.match(/(?:meu nome [eé]|me chamo|pode me chamar de|eu sou (?:o|a)?)\s+([A-ZÀ-Ú][a-zà-ú]{1,20}(?:\s+[A-ZÀ-Ú][a-zà-ú]{1,20})?)/i);
+  if (nameMatch && nameMatch[1]) {
+    const cleanName = nameMatch[1].trim();
+    if (!/^(um|uma|de|do|da|aqui|agora|seu|sua)$/i.test(cleanName)) {
+      found.push(`O jogador disse que se chama ${cleanName}.`);
+    }
+  }
+  if (/\b(prometo|juro|te ajudo|vou te ajudar|pode contar comigo|vou voltar)\b/i.test(lower)) {
+    found.push(`O jogador fez uma promessa: "${txt.slice(0, 90)}"`);
+  }
+  if (/\b(toma|te dou|trouxe|dividir|divido)\b.{0,25}\b(comida|agua|água|remedio|remédio|curativo|arma|munição|municao|gasolina)\b/i.test(lower)) {
+    found.push(`O jogador ofereceu/dividiu suprimentos: "${txt.slice(0, 90)}"`);
+  }
+  if (/\b(vou te matar|atirar em voc[eê]|te roubar|cala a boca|idiota|babaca)\b/i.test(lower)) {
+    found.push(`O jogador foi hostil/ameaçador: "${txt.slice(0, 90)}"`);
+  }
+  if (/\b(amo voc[eê]|gosto de voc[eê]|me apaixonei|namora|beijar)\b/i.test(lower)) {
+    found.push(`O jogador demonstrou afeto romântico: "${txt.slice(0, 90)}"`);
+  }
+
+  const existingSet = new Set(existingFacts.map(f => String(f).toLowerCase()));
+  return found.filter(f => !existingSet.has(f.toLowerCase()));
+}
+
+module.exports = async function handleCharacterRoutes(req, res, url) {
+  const config = getConfig();
+  // API: Gerador de Personagens Infinitos (LLM)
+  if (url.pathname === "/api/characters" && req.method === "GET") {
+    res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+    res.end(JSON.stringify({ ok: true, characters: loadGeneratedCharacters() }));
+    return true;
+  }
+
+  if (url.pathname === "/api/characters/preview-prompt" && req.method === "POST") {
+    let body = "";
+    req.on("data", chunk => body += chunk);
+    req.on("end", () => {
+      try {
+        const payload = body.trim() ? JSON.parse(body) : {};
+        const existingList = loadGeneratedCharacters();
+        const built = buildRandomCharacterPrompt({ ...payload, existingCharacters: existingList });
+        const fullPrompt = `[SYSTEM]\n${built.systemPrompt}\n\n[USER]\n${built.userPrompt}`;
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: true, fullPrompt, residence: built.residence }));
+      } catch (err) {
+        res.writeHead(500, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      }
+    });
+    return true;
+  }
+
+  if (url.pathname === "/api/characters/generate-draft" && req.method === "POST") {
+    let body = "";
+    req.on("data", chunk => body += chunk);
+    req.on("end", async () => {
+      try {
+        const payload = body.trim() ? JSON.parse(body) : {};
+        const existingList = loadGeneratedCharacters();
+        const charProvider = (config.characterProvider && config.characterProvider !== "same") ? config.characterProvider : config.provider;
+        if (charProvider === "lmstudio" && config.lmstudioGpu && config.lmstudioGpu !== "app" && config.lmstudioGgufPath) {
+          try {
+            const started = await lmGpu.startOnGpu(config.lmstudioGpu, config.lmstudioGgufPath, 1235, addLog);
+            if (started?.url && config.lmstudioUrl !== started.url) saveConfig({ lmstudioUrl: started.url });
+          } catch (e) {}
+        }
+        const charConfig = { ...config, provider: charProvider };
+        addLog("IA", `Gerando rascunho aleatório via [${charProvider.toUpperCase()}] (Cidade: ${payload.city || "Aleatória"})...`);
+        const character = await generateRandomCharacter(charConfig, { ...payload, existingCharacters: existingList });
+        addLog("IA", `Rascunho criado: ${character.fullname} (${character.age}a, ${character.profession}) em ${character.spawnLocation?.town || "Knox Country"}`);
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: true, character }));
+      } catch (err) {
+        addLog("ERRO", `Falha ao gerar rascunho: ${err.message}`);
+        res.writeHead(500, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      }
+    });
+    return true;
+  }
+
+  if (url.pathname === "/api/characters/random-phrase" && req.method === "POST") {
+    let body = "";
+    req.on("data", chunk => body += chunk);
+    req.on("end", async () => {
+      try {
+        const payload = body.trim() ? JSON.parse(body) : {};
+        const phrase = await generateRandomPhraseForNpc(config, payload);
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: true, phrase }));
+      } catch (err) {
+        addLog("ERRO", `Falha ao gerar frase aleatória: ${err.message}`);
+        res.writeHead(500, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      }
+    });
+    return true;
+  }
+
+  if (url.pathname === "/api/characters/save" && req.method === "POST") {
+    let body = "";
+    req.on("data", chunk => body += chunk);
+    req.on("end", () => {
+      try {
+        const payload = body.trim() ? JSON.parse(body) : {};
+        const list = loadGeneratedCharacters();
+        const name = String(payload.fullname || "").trim() || "Sobrevivente Sem Nome";
+        const desc = String(payload.description || payload.personality?.backstory || "").trim();
+        const id = payload.id && String(payload.id).trim() ? String(payload.id).trim() : `gen_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+        const entry = {
+          id,
+          fullname: name,
+          age: Math.max(12, Math.min(90, Math.round(Number(payload.age) || 30))),
+          gender: String(payload.gender || "").toLowerCase().startsWith("f") ? "female" : "male",
+          profession: String(payload.profession || "Sobrevivente").trim(),
+          personality: {
+            trait: String(payload.personality?.trait || "Personalizado").trim(),
+            backstory: desc || "Sobrevivente criado no editor."
+          },
+          psychology: payload.psychology || {
+            values: "Sobrevivência em Knox County.",
+            stubbornness: 55,
+            empathy: 60,
+            courage: 55,
+            independence: 60
+          },
+          appearance: String(payload.appearance || "").trim(),
+          quirk: String(payload.quirk || "").trim(),
+          spawnLocation: payload.spawnLocation || null,
+          relationships: Array.isArray(payload.relationships) ? payload.relationships : [],
+          kokoroVoice: String(payload.kokoroVoice || "pf_dora").trim(),
+          pitchFactor: Number(payload.pitchFactor) || 1.0,
+          speed: Number(payload.speed) || 1.0,
+          lang: String(payload.lang || "pt-br").trim(),
+          mode: payload.mode === "RADIO" ? "RADIO" : "FACE_TO_FACE",
+          greeting: String(payload.greeting || "").trim(),
+          needs: payload.needs || { hunger: 30, thirst: 28, fatigue: 35, health: 95 },
+          trust: typeof payload.trust === "number" ? payload.trust : 0.5,
+          friendship: typeof payload.friendship === "number" ? payload.friendship : 0.5,
+          romance: typeof payload.romance === "number" ? payload.romance : 0,
+          state: payload.state || { currentOrder: "Aguardando" },
+          createdAt: payload.createdAt || new Date().toISOString()
+        };
+        const existingIdx = list.findIndex(c => c.id === id);
+        if (existingIdx >= 0) list[existingIdx] = entry;
+        else list.unshift(entry);
+        saveGeneratedCharacters(list.slice(0, 100));
+        addLog("IA", `NPC salvo na lista: ${entry.fullname} (${entry.kokoroVoice}, pitch ${entry.pitchFactor}x)`);
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: true, character: entry, characters: list.slice(0, 100) }));
+      } catch (err) {
+        res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      }
+    });
+    return true;
+  }
+
+  if (url.pathname === "/api/characters/generate" && req.method === "POST") {
+    let body = "";
+    req.on("data", chunk => body += chunk);
+    req.on("end", async () => {
+      try {
+        const payload = body.trim() ? JSON.parse(body) : {};
+        const existingList = loadGeneratedCharacters();
+        const charProvider = (config.characterProvider && config.characterProvider !== "same") ? config.characterProvider : config.provider;
+        if (charProvider === "lmstudio" && config.lmstudioGpu && config.lmstudioGpu !== "app" && config.lmstudioGgufPath) {
+          try {
+            const started = await lmGpu.startOnGpu(config.lmstudioGpu, config.lmstudioGgufPath, 1235, addLog);
+            if (started?.url && config.lmstudioUrl !== started.url) saveConfig({ lmstudioUrl: started.url });
+          } catch (e) {}
+        }
+        const charConfig = { ...config, provider: charProvider };
+        addLog("IA", `Gerando novo sobrevivente aleatório via [${charProvider.toUpperCase()}] (Cidade: ${payload.city || "Aleatória"})...`);
+        const character = await generateRandomCharacter(charConfig, { ...payload, existingCharacters: existingList });
+        existingList.unshift(character);
+        saveGeneratedCharacters(existingList.slice(0, 100));
+        addLog("IA", `Personagem gerado: ${character.fullname} (${character.age}a, ${character.profession}) em ${character.spawnLocation?.town || "Knox County"} (${character.spawnLocation?.x}, ${character.spawnLocation?.y})`);
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: true, character, characters: existingList.slice(0, 100) }));
+      } catch (err) {
+        addLog("ERRO", `Falha ao gerar personagem: ${err.message}`);
+        res.writeHead(500, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      }
+    });
+    return true;
+  }
+
+  if (url.pathname === "/api/characters/trust" && req.method === "POST") {
+    let body = "";
+    req.on("data", chunk => body += chunk);
+    req.on("end", () => {
+      try {
+        const payload = body.trim() ? JSON.parse(body) : {};
+        const list = loadGeneratedCharacters();
+        const character = list.find(c => c.id === payload.characterId);
+        if (!character) {
+          res.writeHead(404, { "Content-Type": "application/json; charset=utf-8" });
+          res.end(JSON.stringify({ ok: false, error: "Personagem não encontrado." }));
+          return true;
+        }
+        const levelInfo = getTrustLevelInfo(payload.trust);
+        character.trust = levelInfo.score;
+        saveGeneratedCharacters(list);
+        addLog("IA", `Confiança de ${character.fullname} ajustada para ${levelInfo.score.toFixed(2)} (Nível ${levelInfo.level}/20 — ${levelInfo.enumName})`);
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: true, trust: levelInfo.score, levelInfo }));
+      } catch (err) {
+        res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      }
+    });
+    return true;
+  }
+
+  if (url.pathname === "/api/characters/friendship" && req.method === "POST") {
+    let body = "";
+    req.on("data", chunk => body += chunk);
+    req.on("end", () => {
+      try {
+        const payload = body.trim() ? JSON.parse(body) : {};
+        const list = loadGeneratedCharacters();
+        const character = list.find(c => c.id === payload.characterId);
+        if (!character) {
+          res.writeHead(404, { "Content-Type": "application/json; charset=utf-8" });
+          res.end(JSON.stringify({ ok: false, error: "Personagem não encontrado." }));
+          return true;
+        }
+        const levelInfo = getFriendshipLevelInfo(payload.friendship);
+        character.friendship = levelInfo.score;
+        saveGeneratedCharacters(list);
+        addLog("IA", `Amizade de ${character.fullname} ajustada para ${levelInfo.score.toFixed(2)} (Nível ${levelInfo.level}/20 — ${levelInfo.enumName})`);
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: true, friendship: levelInfo.score, levelInfo }));
+      } catch (err) {
+        res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      }
+    });
+    return true;
+  }
+
+  if (url.pathname === "/api/characters/romance" && req.method === "POST") {
+    let body = "";
+    req.on("data", chunk => body += chunk);
+    req.on("end", () => {
+      try {
+        const payload = body.trim() ? JSON.parse(body) : {};
+        const list = loadGeneratedCharacters();
+        const character = list.find(c => c.id === payload.characterId);
+        if (!character) {
+          res.writeHead(404, { "Content-Type": "application/json; charset=utf-8" });
+          res.end(JSON.stringify({ ok: false, error: "Personagem não encontrado." }));
+          return true;
+        }
+        const levelInfo = getRomanceLevelInfo(payload.romance, character.age);
+        character.romance = levelInfo.score;
+        saveGeneratedCharacters(list);
+        addLog("IA", `Romance de ${character.fullname} ajustado para ${levelInfo.score.toFixed(2)} (Nível ${levelInfo.level}/10 — ${levelInfo.enumName})`);
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: true, romance: levelInfo.score, levelInfo }));
+      } catch (err) {
+        res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      }
+    });
+    return true;
+  }
+
+  if (url.pathname === "/api/characters/memory" && req.method === "GET") {
+    const characterId = String(url.searchParams.get("characterId") || "").trim();
+    if (!characterId) {
+      res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify({ ok: false, error: "characterId obrigatório." }));
+      return true;
+    }
+    const mem = getCharacterMemory(characterId);
+    res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+    res.end(JSON.stringify({ ok: true, characterId, history: mem.history, facts: mem.facts, updatedAt: mem.updatedAt }));
+    return true;
+  }
+
+  if (url.pathname === "/api/characters/memory/clear" && req.method === "POST") {
+    let body = "";
+    req.on("data", chunk => body += chunk);
+    req.on("end", () => {
+      try {
+        const payload = body.trim() ? JSON.parse(body) : {};
+        const characterId = String(payload.characterId || "").trim();
+        updateCharacterMemory(characterId, () => ({ history: [], facts: [] }));
+        addLog("IA", `Memória e histórico de conversa limpos para [${characterId}].`);
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: true, history: [], facts: [] }));
+      } catch (err) {
+        res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      }
+    });
+    return true;
+  }
+
+  if (url.pathname === "/api/characters/memory/fact" && req.method === "POST") {
+    let body = "";
+    req.on("data", chunk => body += chunk);
+    req.on("end", () => {
+      try {
+        const payload = body.trim() ? JSON.parse(body) : {};
+        const characterId = String(payload.characterId || "").trim();
+        const action = String(payload.action || "add").toLowerCase();
+        const text = String(payload.text || "").trim();
+        const next = updateCharacterMemory(characterId, (cur) => {
+          if (action === "remove") {
+            const idx = Number(payload.index);
+            if (Number.isInteger(idx) && idx >= 0 && idx < cur.facts.length) {
+              cur.facts.splice(idx, 1);
+            }
+          } else if (text) {
+            cur.facts.push(text.slice(0, 180));
+          }
+          return cur;
+        });
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: true, facts: next.facts }));
+      } catch (err) {
+        res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      }
+    });
+    return true;
+  }
+
+  if (url.pathname === "/api/characters/chat" && req.method === "POST") {
+    let body = "";
+    req.on("data", chunk => body += chunk);
+    req.on("end", async () => {
+      try {
+        const payload = JSON.parse(body || "{}");
+        const list = loadGeneratedCharacters();
+        const character = list.find(c => c.id === payload.characterId);
+        if (!character) {
+          res.writeHead(404, { "Content-Type": "application/json; charset=utf-8" });
+          res.end(JSON.stringify({ ok: false, error: "Personagem não encontrado." }));
+          return true;
+        }
+        const msg = String(payload.message || "").trim() || "Oi, quem é você? Como sobreviveu até aqui?";
+        const storedMem = getCharacterMemory(character.id);
+        const history = storedMem.history.length > 0
+          ? storedMem.history.slice(-12)
+          : (Array.isArray(payload.history) ? payload.history.slice(-12) : []);
+        const facts = storedMem.facts || [];
+        const trustInfo = getTrustLevelInfo(payload.trust !== undefined ? payload.trust : character.trust);
+        const friendshipInfo = getFriendshipLevelInfo(payload.friendship !== undefined ? payload.friendship : character.friendship);
+        const romanceInfo = getRomanceLevelInfo(payload.romance !== undefined ? payload.romance : character.romance, character.age);
+        const charWithStats = { ...character, trust: trustInfo.score, friendship: friendshipInfo.score, romance: romanceInfo.score };
+        const ctx = {
+          communicationMode: "FACE_TO_FACE",
+          selectedLanguage: "PT",
+          stage: "FREE_ROAM",
+          psychology: {
+            ...(character.psychology || {}),
+            stress: 28,
+            morale: 68,
+            fear: 22,
+            energy: 80,
+            stance: "OPINIONATED_ALLY",
+            stanceReason: "Tem personalidade própria e reage conforme seu backstory."
+          }
+        };
+        addLog("PZ", `[SIMULAÇÃO] Para "${character.fullname}" [Conf ${trustInfo.score.toFixed(2)} ${trustInfo.enumName} | Amiz ${friendshipInfo.score.toFixed(2)} ${friendshipInfo.enumName}]: "${msg}"`);
+        const tLlmStart = Date.now();
+        const aiRes = await generateCharacterChatReply(config, charWithStats, msg, history, facts);
+        const llmMs = Date.now() - tLlmStart;
+        const deltas = aiRes.deltas || { trustDelta: 0, friendshipDelta: 0, romanceDelta: 0 };
+        const newTrustInfo = getTrustLevelInfo(trustInfo.score + (deltas.trustDelta || 0));
+        const newFriendshipInfo = getFriendshipLevelInfo(friendshipInfo.score + (deltas.friendshipDelta || 0));
+        const newRomanceInfo = getRomanceLevelInfo(romanceInfo.score + (deltas.romanceDelta || 0), character.age);
+        if (deltas.trustDelta || deltas.friendshipDelta || deltas.romanceDelta) {
+          character.trust = newTrustInfo.score;
+          character.friendship = newFriendshipInfo.score;
+          character.romance = newRomanceInfo.score;
+          saveGeneratedCharacters(list);
+          addLog("IA", `[STATUS ${character.fullname}] Conf ${deltas.trustDelta >= 0 ? "+" : ""}${deltas.trustDelta.toFixed(2)} -> ${newTrustInfo.score.toFixed(2)} | Amiz ${deltas.friendshipDelta >= 0 ? "+" : ""}${deltas.friendshipDelta.toFixed(2)} -> ${newFriendshipInfo.score.toFixed(2)} | Rom ${deltas.romanceDelta >= 0 ? "+" : ""}${deltas.romanceDelta.toFixed(2)} -> ${newRomanceInfo.score.toFixed(2)}`);
+        }
+        addLog("IA", `[${character.fullname}] (${(llmMs / 1000).toFixed(2)}s): "${aiRes.reply}"`);
+        let voiceRes = null;
+        let ttsMs = 0;
+        if (payload.speak !== false) {
+          const tTtsStart = Date.now();
+          voiceRes = await speakElenaReply(config, aiRes.reply, ctx, addLog, {
+            kokoroVoice: character.kokoroVoice,
+            kokoroLang: "pt-br",
+            pitchFactor: character.pitchFactor
+          }, character);
+          ttsMs = Date.now() - tTtsStart;
+          addLog("VOZ", `Síntese TTS (${character.fullname}): ${(ttsMs / 1000).toFixed(2)}s`);
+        }
+        const newFacts = extractQuickFacts(msg, facts);
+        const savedMem = updateCharacterMemory(character.id, (cur) => {
+          cur.history.push({ role: "user", text: msg, ts: new Date().toISOString() });
+          cur.history.push({ role: "model", text: aiRes.reply, ts: new Date().toISOString(), deltas });
+          for (const nf of newFacts) cur.facts.push(nf);
+          return cur;
+        });
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({
+          ok: true,
+          reply: aiRes.reply,
+          action: aiRes.action,
+          trustLevel: newTrustInfo,
+          friendshipLevel: newFriendshipInfo,
+          romanceLevel: newRomanceInfo,
+          deltas,
+          stats: { trust: newTrustInfo.score, friendship: newFriendshipInfo.score, romance: newRomanceInfo.score },
+          promptSent: aiRes.promptSent || "",
+          memory: { history: savedMem.history, facts: savedMem.facts },
+          voice: voiceRes,
+          timings: { llmMs, ttsMs }
+        }));
+      } catch (err) {
+        addLog("ERRO", `Erro no chat do personagem: ${err.message}`);
+        res.writeHead(500, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      }
+    });
+    return true;
+  }
+
+  if (url.pathname === "/api/characters/delete" && req.method === "POST") {
+    let body = "";
+    req.on("data", chunk => body += chunk);
+    req.on("end", () => {
+      try {
+        const payload = JSON.parse(body || "{}");
+        const list = loadGeneratedCharacters().filter(c => c.id !== payload.characterId);
+        saveGeneratedCharacters(list);
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: true, characters: list }));
+      } catch (err) {
+        res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      }
+    });
+    return true;
+  }
+  return false;
+};

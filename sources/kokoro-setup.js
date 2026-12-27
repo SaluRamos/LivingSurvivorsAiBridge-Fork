@@ -8,7 +8,8 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const KOKORO_DIR = path.join(__dirname, "kokoro-tts");
+const ROOT_DIR = path.join(__dirname, "..");
+const KOKORO_DIR = path.join(ROOT_DIR, "kokoro-tts");
 const MODELS_DIR = path.join(KOKORO_DIR, "models");
 const VENV_DIR = path.join(KOKORO_DIR, ".venv");
 const PY_EXE = path.join(VENV_DIR, "Scripts", "python.exe");

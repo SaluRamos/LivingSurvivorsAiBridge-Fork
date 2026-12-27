@@ -1,0 +1,45 @@
+const { GEMINI_TEXT_MODELS, stripThinkBlocks, extractGeminiResponseText } = require("../utils");
+
+module.exports = {
+  id: "gemini",
+  label: "Google Gemini (Nuvem)",
+  requiresKey: true,
+  configKeyField: "geminiKey",
+  supportsJsonMode: true,
+  supportsVision: true,
+  supportsGpu: false,
+
+  async complete({ config, systemPrompt, userPrompt, temperature = 0.85, maxTokens = 750, expectJson = false }) {
+    if (!config.geminiKey) throw new Error("Chave Gemini não configurada.");
+    let lastErr = null;
+    for (const model of GEMINI_TEXT_MODELS) {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${config.geminiKey}`;
+      const genCfg = { temperature, maxOutputTokens: maxTokens };
+      if (expectJson) genCfg.responseMimeType = "application/json";
+      try {
+        const res = await fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            systemInstruction: { parts: [{ text: systemPrompt }] },
+            contents: [{ role: "user", parts: [{ text: userPrompt }] }],
+            generationConfig: genCfg
+          }),
+          signal: AbortSignal.timeout(20000)
+        });
+        if (!res.ok) {
+          const errTxt = (await res.text()).slice(0, 180);
+          lastErr = new Error(`Gemini ${model} (${res.status}): ${errTxt}`);
+          if (res.status === 404 || res.status === 429 || res.status === 503) continue;
+          throw lastErr;
+        }
+        const json = await res.json();
+        const text = stripThinkBlocks(extractGeminiResponseText(json) || "");
+        if (text) return text;
+      } catch (e) {
+        lastErr = e;
+      }
+    }
+    throw lastErr || new Error("Nenhum modelo Gemini respondeu.");
+  }
+};

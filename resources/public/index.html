@@ -1,0 +1,376 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Living Survivors AI - Central de Controle</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <button type="button" id="restartServerBtn" class="btn btn-secondary" style="flex:0 0 auto; padding:8px 14px; font-size:12px; border-color:rgba(248,113,113,0.45); color:#fecaca;" onclick="restartServer()" title="Reiniciar servidor Node.js">&#8635; Reiniciar Servidor</button>
+      <div class="logo-badge">LS</div>
+      <div>
+        <h1>Living Survivors AI &mdash; Servidor Intermediário</h1>
+        <p>Project Zomboid Build 42 &bull; Bridge Local em Node.js</p>
+      </div>
+    </div>
+    <div class="status-pill disconnected" id="serverStatusPill">
+      <div class="status-dot"></div>
+      <span id="serverStatusText">Verificando PZ...</span>
+    </div>
+  </header>
+
+  <nav style="display:flex; gap:10px; padding:14px 32px 0; max-width:1400px; width:100%; margin:0 auto;">
+    <button type="button" id="tabBtnMain" class="btn btn-primary" style="flex:0 0 auto; padding:10px 20px;" onclick="switchTab('main')">Principal (IA &amp; Monitor)</button>
+    <button type="button" id="tabBtnVoices" class="btn btn-secondary" style="flex:0 0 auto; padding:10px 20px;" onclick="switchTab('voices')">Vozes &amp; Gerador de NPCs</button>
+  </nav>
+
+  <main id="tabMain">
+    <!-- Card de Configuracao -->
+    <div class="card">
+      <div class="card-title">Configuração do Provedor de IA</div>
+      <p class="card-desc">Escolha onde a inteligência dos sobreviventes será processada. Todas as chaves ficam armazenadas localmente no seu computador, fora dos arquivos do jogo.</p>
+
+      <div class="form-group">
+        <label for="providerSelect">Provedor de IA para Falas / Diálogos:</label>
+        <select id="providerSelect" onchange="selectProvider(this.value)" style="width:100%; padding:11px 12px; border-radius:10px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(56,189,248,0.45); font-size:14px; font-weight:500;">
+          <option value="lmstudio">LM Studio (Local — Roda na sua GPU)</option>
+          <option value="ollama">Ollama (Local — Sem Internet)</option>
+          <option value="gemini">Google Gemini (Nuvem Grátis — 15 RPM)</option>
+          <option value="groq">Groq Cloud (Nuvem Grátis — Llama 3)</option>
+          <option value="openai">OpenAI (GPT-4o-mini — Chave Própria)</option>
+        </select>
+      </div>
+
+      <div class="form-group">
+        <label for="characterProviderSelect">Provedor de IA para Geração de Personagens (Background):</label>
+        <select id="characterProviderSelect" onchange="selectCharacterProvider(this.value)" style="width:100%; padding:11px 12px; border-radius:10px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(168,85,247,0.45); font-size:14px; font-weight:500;">
+          <option value="same">Mesmo provedor das falas (Padrão)</option>
+          <option value="lmstudio">LM Studio (Local — Roda na sua GPU)</option>
+          <option value="ollama">Ollama (Local — Sem Internet)</option>
+          <option value="gemini">Google Gemini (Nuvem Grátis — 15 RPM)</option>
+          <option value="groq">Groq Cloud (Nuvem Grátis — Llama 3)</option>
+          <option value="openai">OpenAI (GPT-4o-mini — Chave Própria)</option>
+        </select>
+      </div>
+
+      <!-- Campo Gemini -->
+      <div class="form-group" id="groupGemini">
+        <label for="geminiKey">Chave de API do Google Gemini (Grátis):</label>
+        <input type="password" id="geminiKey" placeholder="Cole sua chave AIzaSy..." />
+        <a class="link-helper" href="https://aistudio.google.com/app/apikey" target="_blank">&rarr; Gerar chave gratuita no Google AI Studio (Sem cartão)</a>
+      </div>
+
+      <!-- Campo Groq -->
+      <div class="form-group" id="groupGroq" style="display:none;">
+        <label for="groqKey">Chave de API Groq (Grátis):</label>
+        <input type="password" id="groqKey" placeholder="Cole sua chave gsk_..." />
+        <a class="link-helper" href="https://console.groq.com/keys" target="_blank">&rarr; Obter chave gratuita na Groq Cloud</a>
+      </div>
+
+      <!-- Campo Ollama -->
+      <div class="form-group" id="groupOllama" style="display:none;">
+        <label for="ollamaUrl">URL do Servidor Ollama:</label>
+        <input type="text" id="ollamaUrl" value="http://127.0.0.1:11434" />
+        <label for="ollamaModel" style="margin-top:10px;">Nome do Modelo no Ollama:</label>
+        <input type="text" id="ollamaModel" value="llama3:latest" placeholder="ex: llama3, qwen2.5:7b" />
+      </div>
+
+      <!-- Campo LM Studio -->
+      <div class="form-group" id="groupLmstudio" style="display:none;">
+        <label for="lmstudioUrl">URL do Servidor LM Studio:</label>
+        <input type="text" id="lmstudioUrl" value="http://127.0.0.1:1234" />
+        <label for="lmstudioModel" style="margin-top:10px;">ID do Modelo no LM Studio ("auto" usa o modelo carregado):</label>
+        <input type="text" id="lmstudioModel" value="auto" placeholder="auto ou ex: qwen3.8-4b-distill" />
+        <label for="lmstudioGpu" style="margin-top:10px;">Placa de Vídeo (GPU) para LM Studio:</label>
+        <select id="lmstudioGpu" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
+          <option value="app">LM Studio App Padrão (porta 1234)</option>
+        </select>
+        <label for="lmstudioGguf" style="margin-top:10px;">Modelo GGUF (quando selecionar GPU específica):</label>
+        <div style="display:flex; gap:8px;">
+          <select id="lmstudioGguf" style="flex:1; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
+            <option value="">Carregando modelos...</option>
+          </select>
+          <button type="button" class="btn btn-secondary" onclick="applyLmStudioGpu()">Aplicar Modelo</button>
+        </div>
+      </div>
+
+      <!-- Campo OpenAI -->
+      <div class="form-group" id="groupOpenai" style="display:none;">
+        <label for="openaiKey">Chave de API OpenAI:</label>
+        <input type="password" id="openaiKey" placeholder="Cole sua chave sk-..." />
+      </div>
+
+      <!-- Seletor de Motor TTS e GPU -->
+      <div class="form-group" style="margin-top: 14px; padding-top: 14px; border-top: 1px solid rgba(255,255,255,0.08);">
+        <label for="ttsProviderSelect">Motor de Voz (TTS):</label>
+        <select id="ttsProviderSelect" onchange="selectTtsProvider(this.value)" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(52,211,153,0.45); font-size:14px; font-weight:500;">
+          <option value="kokoro">Kokoro-82M (Local — Leve, 54 vozes)</option>
+          <option value="chatterbox-turbo">Chatterbox Turbo (Local — GPU, Tags de Emoção)</option>
+          <option value="qwen3-tts">Qwen3-TTS 0.6B (Local — GPU, Multilíngue PT-BR)</option>
+          <option value="qwen3-tts">Qwen3-TTS 0.6B (Local — GPU, Multilíngue PT-BR)</option>
+          <option value="gemini">Google Gemini TTS (Nuvem)</option>
+          <option value="sapi">Windows SAPI (Offline Básico)</option>
+        </select>
+
+        <div id="kokoroGpuGroup" style="margin-top:10px;">
+          <label for="kokoroGpu">Placa de Vídeo (GPU) para Kokoro-TTS:</label>
+          <div style="display:flex; gap:8px;">
+            <select id="kokoroGpu" style="flex:1; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
+              <option value="cpu">CPU (Processador — Padrão)</option>
+            </select>
+            <button type="button" class="btn btn-secondary" style="flex:0 0 auto; padding:10px 14px;" onclick="applyKokoroGpu()">Aplicar GPU TTS</button>
+          </div>
+        </div>
+
+        <div id="chatterboxGpuGroup" style="display:none; margin-top:10px;">
+          <label for="chatterboxGpu">Placa de Vídeo (GPU) para Chatterbox Turbo:</label>
+          <div style="display:flex; gap:8px;">
+            <select id="chatterboxGpu" style="flex:1; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
+              <option value="auto">Automático (CUDA se disponível, senão CPU)</option>
+            </select>
+            <button type="button" class="btn btn-secondary" style="flex:0 0 auto; padding:10px 14px;" onclick="applyChatterboxGpu()">Aplicar GPU TTS</button>
+          </div>
+        </div>
+
+        <div id="qwen3GpuGroup" style="display:none; margin-top:10px;">
+          <label for="qwen3Gpu">Placa de Vídeo (GPU) para Qwen3-TTS 0.6B:</label>
+          <div style="display:flex; gap:8px;">
+            <select id="qwen3Gpu" style="flex:1; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
+              <option value="auto">Automático (CUDA se disponível, senão CPU)</option>
+            </select>
+            <button type="button" class="btn btn-secondary" style="flex:0 0 auto; padding:10px 14px;" onclick="applyQwen3Gpu()">Aplicar GPU TTS</button>
+          </div>
+        </div>
+
+        <div id="qwen3GpuGroup" style="display:none; margin-top:10px;">
+          <label for="qwen3Gpu">Placa de Vídeo (GPU) para Qwen3-TTS 0.6B:</label>
+          <div style="display:flex; gap:8px;">
+            <select id="qwen3Gpu" style="flex:1; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
+              <option value="auto">Automático (CUDA se disponível, senão CPU)</option>
+            </select>
+            <button type="button" class="btn btn-secondary" style="flex:0 0 auto; padding:10px 14px;" onclick="applyQwen3Gpu()">Aplicar GPU TTS</button>
+          </div>
+        </div>
+
+        <div id="qwen3GpuGroup" style="display:none; margin-top:10px;">
+          <label for="qwen3Gpu">Placa de Vídeo (GPU) para Qwen3-TTS 0.6B:</label>
+          <div style="display:flex; gap:8px;">
+            <select id="qwen3Gpu" style="flex:1; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
+              <option value="auto">Automático (CUDA se disponível, senão CPU)</option>
+            </select>
+            <button type="button" class="btn btn-secondary" style="flex:0 0 auto; padding:10px 14px;" onclick="applyQwen3Gpu()">Aplicar GPU TTS</button>
+          </div>
+        </div>
+
+        <div id="ttsTagsBox" style="margin-top:10px; padding:10px 12px; border-radius:8px; background:rgba(2,6,23,0.65); border:1px solid rgba(255,255,255,0.09); font-size:12px; color:#cbd5e1; line-height:1.45;"></div>
+      </div>
+
+      <div class="btn-row">
+        <button class="btn btn-primary" onclick="saveConfiguration()">Salvar Configuração</button>
+        <button class="btn btn-secondary" onclick="testConnection()">Testar Geração de Texto</button>
+      </div>
+
+      <div class="alert-banner" id="alertBox"></div>
+    </div>
+
+    <!-- Card de Logs ao Vivo -->
+    <div class="card">
+      <div class="card-header-row">
+        <div>
+          <div class="card-title">CLI em tempo real</div>
+          <p class="card-desc">Acompanhe todos os logs do servidor, IPC, voz, IA e conversas do Project Zomboid.</p>
+        </div>
+        <button type="button" class="btn btn-secondary btn-copy-logs" id="copyLogsBtn" onclick="copyAllLogs()" title="Copiar todo o histórico de logs">Copiar histórico</button>
+      </div>
+      <div class="log-box" id="logContainer">
+        <div class="log-line"><span class="log-time">[00:00:00]</span> <span class="log-type type-PZ">INFO</span> Aguardando conexões do Project Zomboid...</div>
+      </div>
+    </div>
+  </main>
+
+  <!-- Aba 2: Criador de NPCs & Testador de Vozes Kokoro -->
+  <section id="tabVoices" style="display:none; flex-direction:column; gap:20px; max-width:1400px; width:100%; margin:0 auto; padding:24px 32px;">
+    <div class="card">
+      <div class="card-title" id="npcCreatorTitle">Criador de NPCs &amp; Testador de Vozes (<span id="npcCreatorTtsName">Kokoro-82M</span>)</div>
+      <p class="card-desc">Gere um personagem aleatório com a IA, ajuste voz/tom/descrição/frase, teste sem salvar ou clique em <strong>Salvar</strong> para adicionar à lista abaixo.</p>
+
+      <div style="display:grid; grid-template-columns: 1.6fr 1fr; gap:12px; margin-bottom:12px;">
+        <div>
+          <label for="npcNameInput">Nome do Personagem:</label>
+          <input type="text" id="npcNameInput" placeholder="Ex: Marcos Silva..." />
+        </div>
+        <div>
+          <label for="genCity">Cidade de Spawn (<span id="mapResTotal">5843</span> casas):</label>
+          <select id="genCity" onchange="refreshNpcPromptPreview()" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
+            <option value="random" selected>Aleatória (Todo Knox Country)</option>
+          </select>
+        </div>
+      </div>
+
+      <div style="display:grid; grid-template-columns: 1fr 1fr 1fr; gap:12px; margin-bottom:12px;">
+        <div>
+          <label for="genAgeRange">Faixa de Idade (Aleatório):</label>
+          <select id="genAgeRange" onchange="refreshNpcPromptPreview()" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
+            <option value="random" selected>Aleatório</option>
+            <option value="0-12">0 - 12 anos</option>
+            <option value="12-18">12 - 18 anos</option>
+            <option value="18-25">18 - 25 anos</option>
+            <option value="25-35">25 - 35 anos</option>
+            <option value="35-50">35 - 50 anos</option>
+            <option value="50-65">50 - 65 anos</option>
+            <option value="65-90">65 - 90 anos</option>
+          </select>
+        </div>
+        <div>
+          <label for="genGender">Sexo (Aleatório):</label>
+          <select id="genGender" onchange="refreshNpcPromptPreview()" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
+            <option value="random" selected>Aleatório</option>
+            <option value="male">Masculino</option>
+            <option value="female">Feminino</option>
+          </select>
+        </div>
+        <div>
+          <label for="genPersonality">Personalidade:</label>
+          <select id="genPersonality" onchange="refreshNpcPromptPreview()" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
+            <option value="random" selected>Aleatório</option>
+            <option value="Corajoso e protetor">Corajoso e protetor</option>
+            <option value="Cauteloso e desconfiado">Cauteloso e desconfiado</option>
+            <option value="Sarcástico e pragmático">Sarcástico e pragmático</option>
+            <option value="Empático e calmo">Empático e calmo</option>
+            <option value="Teimoso e impulsivo">Teimoso e impulsivo</option>
+            <option value="Analítico e organizado">Analítico e organizado</option>
+            <option value="Assustado e ansioso">Assustado e ansioso</option>
+            <option value="Carismático e otimista">Carismático e otimista</option>
+            <option value="Solitário e frio">Solitário e frio</option>
+            <option value="Irônico e bem-humorado">Irônico e bem-humorado</option>
+          </select>
+        </div>
+      </div>
+
+      <div style="display:grid; grid-template-columns: 1fr 1fr 1fr; gap:12px; margin-bottom:12px;">
+        <div>
+          <label for="testVoiceSelect">Voz do TTS (<span id="ttsVoiceEngineName">Kokoro-82M</span>) — <span id="voiceCountLabel">54</span>:</label>
+          <select id="testVoiceSelect" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
+            <option value="pf_dora">pf_dora (PT Feminina)</option>
+          </select>
+        </div>
+        <div>
+          <label for="testVoiceLang">Idioma / Sotaque:</label>
+          <select id="testVoiceLang" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
+            <option value="pt-br" selected>Português (pt-br)</option>
+            <option value="en-us">Inglês US (en-us)</option>
+            <option value="en-gb">Inglês UK (en-gb)</option>
+            <option value="es">Espanhol (es)</option>
+            <option value="fr-fr">Francês (fr-fr)</option>
+            <option value="it">Italiano (it)</option>
+            <option value="ja">Japonês (ja)</option>
+            <option value="zh">Chinês (zh)</option>
+            <option value="hi">Hindi (hi)</option>
+          </select>
+        </div>
+        <div>
+          <label for="testVoiceMode">Efeito de Áudio:</label>
+          <select id="testVoiceMode" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
+            <option value="FACE_TO_FACE" selected>Presencial (Voz Limpa)</option>
+            <option value="RADIO">Rádio 102.2 MHz (Walkie-Talkie)</option>
+          </select>
+        </div>
+      </div>
+
+      <div style="display:grid; grid-template-columns: 1fr 1fr; gap:12px; margin-bottom:12px;">
+        <div>
+          <label for="testVoicePitch">Pitch (Tom): <strong id="testVoicePitchLabel" style="color:#38bdf8;">1.00x</strong></label>
+          <input type="range" id="testVoicePitch" min="0.75" max="1.35" step="0.02" value="1.00" style="width:100%; accent-color:#38bdf8; cursor:pointer;" oninput="document.getElementById('testVoicePitchLabel').textContent = Number(this.value).toFixed(2) + 'x'" />
+        </div>
+        <div>
+          <label for="testVoiceSpeed">Velocidade: <strong id="testVoiceSpeedLabel" style="color:#38bdf8;">1.00x</strong></label>
+          <input type="range" id="testVoiceSpeed" min="0.75" max="1.35" step="0.05" value="1.00" style="width:100%; accent-color:#38bdf8; cursor:pointer;" oninput="document.getElementById('testVoiceSpeedLabel').textContent = Number(this.value).toFixed(2) + 'x'" />
+        </div>
+      </div>
+
+      <div style="margin-bottom:12px;">
+        <label for="npcDescInput">Descrição / Background do NPC:</label>
+        <textarea id="npcDescInput" rows="6" placeholder="História, profissão, personalidade, aparência e localização em Knox Country..." style="width:100%; min-height:150px; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14); font-family:inherit; resize:vertical;"></textarea>
+      </div>
+
+      <div style="margin-bottom:12px;">
+        <label for="testVoiceText">Frase de Teste:</label>
+        <textarea id="testVoiceText" rows="2" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14); font-family:inherit; resize:vertical;">Ei! Cuidado ali na esquina, tem dois infectados perto daquele carro de polícia!</textarea>
+      </div>
+
+      <div style="margin-bottom:12px;">
+        <label for="npcPromptPreview">Prompt enviado para a LLM (prévia antes de gerar):</label>
+        <textarea id="npcPromptPreview" rows="20" readonly style="width:100%; padding:10px; border-radius:8px; background:rgba(2,6,23,0.75); color:#94a3b8; border:1px solid rgba(255,255,255,0.1); font-family:'JetBrains Mono', monospace; font-size:11.5px; line-height:1.45; resize:vertical;"></textarea>
+      </div>
+
+      <div class="btn-row" style="margin-top:14px;">
+        <button type="button" class="btn btn-secondary" id="btnRandomNpc" onclick="generateDraftNpc()">Aleatório</button>
+        <button type="button" class="btn btn-secondary" id="btnRandomPhrase" onclick="generateRandomPhrase()">Nova Frase Aleatória</button>
+        <button type="button" class="btn btn-primary" onclick="testCustomVoice()">Executar</button>
+        <button type="button" class="btn btn-secondary" style="border:1px solid rgba(52,211,153,0.45); color:#34d399;" onclick="saveCurrentNpcToList()">Salvar</button>
+      </div>
+      <div class="alert-banner" id="voiceAlertBox"></div>
+    </div>
+
+    <!-- Card: Mapa Interativo do Project Zomboid (Build 42) -->
+    <div class="card">
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:10px;">
+        <div>
+          <div class="card-title" style="margin-bottom:2px;">Mapa Interativo do Project Zomboid (Build 42)</div>
+          <div style="font-size:0.82rem; color:var(--text-muted);">Arraste para mover &bull; Scroll para zoom &bull; Clique para marcar ponto vermelho e capturar coordenadas reais</div>
+        </div>
+        <div style="display:flex; gap:8px; align-items:center;">
+          <select id="mapJumpCity" onchange="jumpMapToSelectedCity()" style="padding:8px 10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14); font-size:0.84rem;">
+            <option value="">Ir para cidade...</option>
+          </select>
+          <button type="button" class="btn btn-secondary" style="padding:8px 12px; font-size:0.84rem; flex:0 0 auto;" onclick="resetPzMapView()">Resetar Visão</button>
+        </div>
+      </div>
+
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:10px; padding:8px 12px; border-radius:8px; background:rgba(15,23,42,0.7); border:1px solid rgba(255,255,255,0.08); font-size:0.84rem;">
+        <div id="mapClickedInfo" style="color:#f87171; font-weight:600;">Clique no mapa para marcar um ponto vermelho (X, Y, Z=0).</div>
+        <div id="mapHoverCoord" style="font-family:'JetBrains Mono', monospace; color:#94a3b8;">Cursor: X=--, Y=--</div>
+      </div>
+
+      <div style="position:relative; width:100%;">
+        <canvas id="pzMapCanvas" style="width:100%; height:460px; display:block; border-radius:10px; background:#09111a; cursor:grab; border:1px solid rgba(255,255,255,0.12);"></canvas>
+
+        <!-- Controle vertical de Andares (Eixo Z: Poroes/Bunkers <-> Arranha-ceus) -->
+        <div style="position:absolute; right:14px; top:50%; transform:translateY(-50%); display:flex; flex-direction:column; align-items:center; width:46px; background:rgba(15,23,42,0.88); border:1px solid rgba(255,255,255,0.18); border-radius:999px; box-shadow:0 8px 24px rgba(0,0,0,0.45); backdrop-filter:blur(8px); overflow:hidden; user-select:none;">
+          <button type="button" title="Subir andar (+Z)" onclick="changePzFloor(1)" style="width:100%; height:44px; background:transparent; border:none; color:#f8fafc; font-size:22px; font-weight:600; cursor:pointer; line-height:1;">+</button>
+          <div onclick="setPzFloor(0)" title="Clique para voltar ao Térreo (Z=0)" style="width:100%; padding:6px 2px; text-align:center; border-top:1px solid rgba(255,255,255,0.1); border-bottom:1px solid rgba(255,255,255,0.1); cursor:pointer;">
+            <div style="font-size:10px; color:#94a3b8; letter-spacing:0.5px;">ANDAR</div>
+            <div id="mapFloorLabel" style="font-size:13px; font-weight:700; color:#38bdf8; font-family:'JetBrains Mono', monospace;">Z=0</div>
+          </div>
+          <button type="button" title="Descer andar (-Z)" onclick="changePzFloor(-1)" style="width:100%; height:44px; background:transparent; border:none; color:#f8fafc; font-size:22px; font-weight:600; cursor:pointer; line-height:1;">&minus;</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Card: Lista de NPCs Salvos -->
+    <div class="card">
+      <div class="card-title">NPCs Salvos (<span id="genCountLabel">0</span>)</div>
+      <p class="card-desc">Clique em um personagem salvo para ver o background completo, coordenadas no mapa Build 42, relações e conversar com ele.</p>
+
+      <div style="display:grid; grid-template-columns: 280px 1fr; gap:16px;">
+        <div>
+          <div id="genList" style="max-height:340px; overflow-y:auto; display:flex; flex-direction:column; gap:6px;">
+            <div style="font-size:0.84rem; color:var(--text-muted);">Nenhum NPC salvo ainda.</div>
+          </div>
+        </div>
+        <div id="genDetailBox" style="background:rgba(15,23,42,0.65); border:1px solid rgba(255,255,255,0.08); border-radius:10px; padding:14px;">
+          <div style="color:var(--text-muted); font-size:0.9rem;">Use <strong>Aleatório</strong> ou preencha os campos acima e clique em <strong>Salvar</strong>.</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <script src="/app.js"></script>
+</body>
+</html>
