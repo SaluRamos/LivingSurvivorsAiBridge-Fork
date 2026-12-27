@@ -4,7 +4,12 @@
  * derivados da fonte única de verdade em sources/relationships.js.
  */
 
-const { TRUST_LEVELS, FRIENDSHIP_LEVELS, ROMANCE_LEVELS } = require("../relationships");
+const {
+  TRUST_LEVELS,
+  FRIENDSHIP_LEVELS,
+  ROMANCE_LEVELS,
+  getRelationshipEnumsCatalog
+} = require("../relationships");
 
 function buildEnum(levels) {
   const map = {};
@@ -23,5 +28,6 @@ const RomanceEnum = buildEnum(ROMANCE_LEVELS);
 module.exports = {
   TrustEnum,
   FriendshipEnum,
-  RomanceEnum
+  RomanceEnum,
+  getRelationshipEnumsCatalog
 };

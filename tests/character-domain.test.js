@@ -9,6 +9,12 @@ const {
   FriendshipEnum,
   RomanceEnum
 } = require("../sources/domain/Character");
+const { getRelationshipEnumsCatalog } = require("../sources/domain/relationship-enums");
+const {
+  getTrustLevelInfo,
+  getFriendshipLevelInfo,
+  getRomanceLevelInfo
+} = require("../sources/relationships");
 
 test("Relationship enums are frozen and populated", () => {
   assert.ok(Object.isFrozen(TrustEnum));
@@ -20,6 +26,33 @@ test("Relationship enums are frozen and populated", () => {
   assert.equal(TrustEnum.NEUTRO, "NEUTRO");
   assert.equal(FriendshipEnum.NEUTRO, "NEUTRO");
   assert.equal(RomanceEnum.DESCONHECIDO, "DESCONHECIDO");
+});
+
+test("getRelationshipEnumsCatalog exposes complete ordered thresholds matching domain lookups", () => {
+  const catalog = getRelationshipEnumsCatalog();
+  assert.equal(catalog.callTrustThreshold, CALL_TRUST_THRESHOLD);
+  assert.equal(catalog.minorRomanceMaxAge, 18);
+  assert.equal(catalog.trust.length, 20);
+  assert.equal(catalog.friendship.length, 20);
+  assert.equal(catalog.romance.length, 10);
+
+  for (let p = 0; p <= 100; p++) {
+    const score = p / 100;
+    const tInfo = getTrustLevelInfo(score);
+    const fInfo = getFriendshipLevelInfo(score);
+    const rInfo = getRomanceLevelInfo(score, 30);
+
+    const tCat = catalog.trust[Math.min(catalog.trust.length, Math.floor((p * catalog.trust.length) / 100) + 1) - 1];
+    const fCat = catalog.friendship[Math.min(catalog.friendship.length, Math.floor((p * catalog.friendship.length) / 100) + 1) - 1];
+    const rCat = catalog.romance[Math.min(catalog.romance.length, Math.floor((p * catalog.romance.length) / 100) + 1) - 1];
+
+    assert.equal(tCat.enumName, tInfo.enumName);
+    assert.equal(tCat.label, tInfo.label);
+    assert.equal(fCat.enumName, fInfo.enumName);
+    assert.equal(fCat.label, fInfo.label);
+    assert.equal(rCat.enumName, rInfo.enumName);
+    assert.equal(rCat.label, rInfo.label);
+  }
 });
 
 test("normalizeUnitScore uses > 2 rule so 1.05 clamps to 1.00 instead of 0.01", () => {

@@ -131,6 +131,39 @@ function getRomanceLevelInfo(romanceValue, age = 30) {
   };
 }
 
+function serializeEnumEntry(entry, totalLevels) {
+  const count = Math.max(1, Number(totalLevels) || 1);
+  const level = Number(entry.level) || 1;
+  const minScore = Number(((level - 1) / count).toFixed(2));
+  const maxScore = level >= count ? 1.0 : Number(((level / count) - 0.01).toFixed(2));
+  const item = {
+    level,
+    minScore,
+    maxScore,
+    enumName: entry.enumName,
+    label: entry.label
+  };
+  if (entry.signed !== undefined) item.signed = entry.signed;
+  if (entry.zone !== undefined) item.zone = entry.zone;
+  if (entry.answersCalls !== undefined) item.answersCalls = entry.answersCalls;
+  return item;
+}
+
+/**
+ * Catálogo leve dos enums de relacionamento exportado como fonte única da verdade para Mod/UI.
+ */
+function getRelationshipEnumsCatalog() {
+  return {
+    version: 1,
+    updatedAt: new Date().toISOString(),
+    callTrustThreshold: 0.55,
+    minorRomanceMaxAge: 18,
+    trust: TRUST_LEVELS.map((entry) => serializeEnumEntry(entry, TRUST_LEVELS.length)),
+    friendship: FRIENDSHIP_LEVELS.map((entry) => serializeEnumEntry(entry, FRIENDSHIP_LEVELS.length)),
+    romance: ROMANCE_LEVELS.map((entry) => serializeEnumEntry(entry, ROMANCE_LEVELS.length))
+  };
+}
+
 module.exports = {
   TRUST_LEVELS,
   getTrustLevelInfo,
@@ -138,5 +171,6 @@ module.exports = {
   getFriendshipLevelInfo,
   ROMANCE_LEVELS,
   getRomanceLevelInfo,
+  getRelationshipEnumsCatalog,
   clampStatusDelta
 };

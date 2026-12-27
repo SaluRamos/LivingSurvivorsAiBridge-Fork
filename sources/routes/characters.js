@@ -4,6 +4,7 @@
  */
 
 const { getTrustLevelInfo, getFriendshipLevelInfo, getRomanceLevelInfo, buildRandomCharacterPrompt, generateRandomCharacter, generateRandomPhraseForNpc, generateCharacterChatReply } = require("../ai-providers");
+const { getRelationshipEnumsCatalog } = require("../domain/relationship-enums");
 const { speakElenaReply } = require("../voice-engine");
 const lmGpu = require("../lmstudio-gpu");
 const { getConfig, saveConfig, loadGeneratedCharacters, saveGeneratedCharacters: _saveGeneratedCharacters, getCharacterMemory, updateCharacterMemory, addLog } = require("../config-store");
@@ -46,6 +47,13 @@ function extractQuickFacts(userMsg, existingFacts = []) {
 
 module.exports = async function handleCharacterRoutes(req, res, url) {
   const config = getConfig();
+  // API: Catálogo único dos enums de relacionamento (fonte única da verdade para Mod/UI)
+  if (url.pathname === "/api/relationships/enums" && req.method === "GET") {
+    res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+    res.end(JSON.stringify({ ok: true, ...getRelationshipEnumsCatalog() }));
+    return true;
+  }
+
   // API: Gerador de Personagens Infinitos (LLM)
   if (url.pathname === "/api/characters" && req.method === "GET") {
     res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });

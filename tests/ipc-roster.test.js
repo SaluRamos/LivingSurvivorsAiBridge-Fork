@@ -1,8 +1,24 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 
-const { buildRosterPayload, getIpcStatus } = require("../sources/ipc-bridge");
+const {
+  buildRosterPayload,
+  buildRelationshipEnumsPayload,
+  checkEnumRequestsFromGame,
+  getIpcStatus
+} = require("../sources/ipc-bridge");
 const { Character } = require("../sources/domain/Character");
+
+test("buildRelationshipEnumsPayload exports non-empty trust, friendship, and romance catalogs", () => {
+  const enumsPayload = buildRelationshipEnumsPayload();
+  assert.equal(typeof checkEnumRequestsFromGame, "function");
+  assert.equal(enumsPayload.trust.length, 20);
+  assert.equal(enumsPayload.friendship.length, 20);
+  assert.equal(enumsPayload.romance.length, 10);
+  assert.equal(enumsPayload.trust[0].minScore, 0);
+  assert.equal(enumsPayload.trust[19].maxScore, 1);
+  assert.equal(enumsPayload.romance[0].label, "Desconhecido");
+});
 
 test("getIpcStatus returns valid IPC state including boolean zomboidProcAlive without ReferenceError", () => {
   const st = getIpcStatus();

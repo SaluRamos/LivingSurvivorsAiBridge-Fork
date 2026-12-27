@@ -22,15 +22,20 @@ const {
   updateCharacterMemory,
   addLog
 } = require("./config-store");
+const { getTrustLevelInfo, getFriendshipLevelInfo, getRomanceLevelInfo } = require("./relationships");
+const { getRelationshipEnumsCatalog } = require("./domain/relationship-enums");
 const { Character } = require("./domain/Character");
 
 const IPC_REQ_NAME = "living_ai_request.json";
 const IPC_RES_NAME = "living_ai_response.json";
 const IPC_VOICE_NAME = "living_voice_cmd.json";
 const IPC_STATUS_UPDATE_NAME = "living_status_update.json";
+const IPC_ENUM_REQ_NAME = "living_enum_request.json";
+const IPC_ENUMS_NAME = "living_relationship_enums.json";
 const IPC_HB_NAME = "living_heartbeat.json";
 const IPC_ROSTER_NAME = "living_npc_roster.json";
 const VAD_SILENCE_MS = 3000;
+const syncedEnumDirs = new Set();
 
 function getZomboidRootDir() {
   const userProfile = process.env.USERPROFILE || process.env.HOME || "";
@@ -136,9 +141,15 @@ function safeWriteFileSync(filePath, content, retries = 4) {
 function setActiveIpcDir(dir) {
   if (!dir) return;
   const norm = path.normalize(dir);
-  if (norm.toLowerCase() !== String(activeIpcDir || "").toLowerCase()) {
+  const key = norm.toLowerCase();
+  if (key !== String(activeIpcDir || "").toLowerCase()) {
     activeIpcDir = norm;
     addLog("IPC", `Canal IPC ativo conectado: ${activeIpcDir}`);
+  }
+  if (!syncedEnumDirs.has(key)) {
+    try {
+      syncRelationshipEnumsToIpc([norm]);
+    } catch (e) {}
   }
 }
 
@@ -267,6 +278,26 @@ function isGameActive() {
 let gamePreviouslyActive = false;
 let isProcessing = false;
 let processingStartedAt = 0;
+
+function buildRelationshipEnumsPayload() {
+  return getRelationshipEnumsCatalog();
+}
+
+function syncRelationshipEnumsToIpc(targetDirs = null) {
+  const payloadObj = buildRelationshipEnumsPayload();
+  const payload = toAsciiJson(payloadObj);
+  const dirs = Array.isArray(targetDirs) && targetDirs.length > 0 ? targetDirs : getCandidateIpcDirs(false);
+  let synced = 0;
+  for (const dir of dirs) {
+    try {
+      if (safeWriteFileSync(path.join(dir, IPC_ENUMS_NAME), payload)) {
+        syncedEnumDirs.add(path.normalize(dir).toLowerCase());
+        synced++;
+      }
+    } catch (e) {}
+  }
+  return synced;
+}
 
 function buildRosterPayload(characters) {
   const list = Array.isArray(characters) ? characters : [];
@@ -678,6 +709,25 @@ async function tickWatchdogAndVad() {
   gamePreviouslyActive = active;
 }
 
+function checkEnumRequestsFromGame() {
+  const pending = findPendingIpcFile(IPC_ENUM_REQ_NAME);
+  if (!pending) return false;
+  try {
+    const raw = safeReadFileSync(pending.filePath).trim();
+    if (!raw) return false;
+    safeWriteFileSync(pending.filePath, "");
+    setActiveIpcDir(pending.dir);
+    const count = syncRelationshipEnumsToIpc([pending.dir]);
+    if (count > 0) {
+      addLog("IPC", `Catálogo de enums enviado sob demanda para ${pending.dir} (${IPC_ENUMS_NAME}).`);
+    }
+    return count > 0;
+  } catch (e) {
+    addLog("ERRO", `Falha ao processar pedido de enums do jogo: ${e.message}`);
+    return false;
+  }
+}
+
 let ipcPollingStarted = false;
 
 let isHandlingStatusUpdate = false;
@@ -725,6 +775,7 @@ function startIpcPolling() {
 
   setInterval(tickWatchdogAndVad, 1000);
   setInterval(checkVoiceControlCommands, 50);
+  setInterval(checkEnumRequestsFromGame, 200);
   setInterval(checkStatusUpdatesFromGame, 200);
   setInterval(checkZomboidRequests, 200);
 }
@@ -746,7 +797,10 @@ module.exports = {
   isGameActive,
   getIpcStatus,
   checkVoiceControlCommands,
+  checkEnumRequestsFromGame,
   checkZomboidRequests,
+  buildRelationshipEnumsPayload,
+  syncRelationshipEnumsToIpc,
   buildRosterPayload,
   syncNpcRosterToIpc,
   startIpcPolling

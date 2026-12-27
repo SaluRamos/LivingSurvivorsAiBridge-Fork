@@ -10,7 +10,7 @@ const path = require("path");
 const { audioIO } = require("./audio-io");
 const lmGpu = require("./lmstudio-gpu");
 const { getConfig, addLog, loadGeneratedCharacters } = require("./config-store");
-const { getCandidateIpcDirs, isGameActive, syncNpcRosterToIpc, startIpcPolling } = require("./ipc-bridge");
+const { getCandidateIpcDirs, isGameActive, syncRelationshipEnumsToIpc, syncNpcRosterToIpc, startIpcPolling } = require("./ipc-bridge");
 const { startKokoroServerIfInstalled, startChatterboxServerIfSelected, startQwen3ServerIfSelected, startNeuTtsMiniServerIfSelected } = require("./tts-servers");
 
 const handleSystemRoutes = require("./routes/system");
@@ -100,6 +100,10 @@ server.listen(PORT, async () => {
   addLog("CONFIG", `Canais IPC monitorados (${watched.length}): ${watched.join(" | ")}`);
 
   startIpcPolling();
+  try {
+    const syncedEnums = syncRelationshipEnumsToIpc();
+    addLog("CONFIG", `Enums de relacionamento sincronizados em ${syncedEnums} canal(is) IPC (living_relationship_enums.json).`);
+  } catch (e) {}
   try {
     const synced = syncNpcRosterToIpc(loadGeneratedCharacters());
     addLog("CONFIG", `Roster de NPCs sincronizado com o jogo (${synced} NPCs em living_npc_roster.json).`);
