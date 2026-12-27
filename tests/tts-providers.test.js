@@ -10,8 +10,9 @@ const {
   getTtsPromptHint
 } = require("../sources/tts-models");
 const { speakElenaReply, cleanTextForSpeech } = require("../sources/voice-engine");
+const { waitForHealth } = require("../sources/tts-servers");
 
-const EXPECTED_TTS_IDS = ["kokoro", "chatterbox-turbo", "qwen3-tts", "gemini", "sapi"];
+const EXPECTED_TTS_IDS = ["kokoro", "chatterbox-turbo", "qwen3-tts", "neutts-mini", "gemini", "sapi"];
 
 function withMockFetch(mockImpl, fn) {
   const originalFetch = global.fetch;
@@ -61,6 +62,7 @@ test("getTtsPromptHint returns engine-specific instructions", () => {
   assert.match(getTtsPromptHint("chatterbox-turbo"), /\[laugh\]/);
   assert.match(getTtsPromptHint("kokoro"), /\[pausa\]/);
   assert.match(getTtsPromptHint("qwen3-tts"), /Qwen3-TTS/i);
+  assert.match(getTtsPromptHint("neutts-mini"), /NeuTTS Mini/i);
   assert.match(getTtsPromptHint("gemini"), /Gemini/i);
   assert.match(getTtsPromptHint("sapi"), /SAPI/i);
 });
@@ -129,6 +131,49 @@ test("qwen3-tts strict mode returns error without falling back", async () => {
       assert.equal(res.ok, false);
       assert.equal(res.reason, "qwen3_error");
       assert.deepEqual(calledUrls, ["http://127.0.0.1:8882/tts"]);
+    }
+  );
+});
+
+test("neutts-mini strict mode returns error without falling back", async () => {
+  const calledUrls = [];
+  await withMockFetch(
+    async (url) => {
+      calledUrls.push(String(url));
+      throw new Error("connection refused");
+    },
+    async () => {
+      const res = await speakElenaReply(
+        {
+          ttsProvider: "neutts-mini",
+          neuttsMiniUrl: "http://127.0.0.1:8883",
+          kokoroUrl: "http://127.0.0.1:8880",
+          geminiKey: "should-not-be-used"
+        },
+        "Teste estrito neutts mini",
+        { communicationMode: "FACE_TO_FACE", selectedLanguage: "PT" },
+        () => {},
+        { kokoroVoice: "beatriz" },
+        { id: "custom_test", fullname: "beatriz", gender: "female", age: 30 }
+      );
+      assert.equal(res.ok, false);
+      assert.equal(res.reason, "neutts_mini_error");
+      assert.deepEqual(calledUrls, ["http://127.0.0.1:8883/tts"]);
+    }
+  );
+});
+
+test("waitForHealth aborts immediately when spawned child process exits prematurely", async () => {
+  await withMockFetch(
+    async () => {
+      throw new Error("connection refused");
+    },
+    async () => {
+      const t0 = Date.now();
+      const ok = await waitForHealth("http://127.0.0.1:18883", "NeuTTS Mini 1 (Mock)", 30000, () => false);
+      const elapsed = Date.now() - t0;
+      assert.equal(ok, false);
+      assert.ok(elapsed < 1500, `Expected immediate abort (<1500ms), got ${elapsed}ms`);
     }
   );
 });

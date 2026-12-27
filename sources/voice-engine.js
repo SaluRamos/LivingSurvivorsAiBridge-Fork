@@ -167,6 +167,7 @@ const modelCooldownUntil = new Map();
 // (ex.: Clementine lendo a carta dos pais) quando outra mensagem chegar logo em seguida!
 const voicePlaybackQueue = [];
 let voiceQueueRunning = false;
+let voiceQueueExpectedEndAt = 0;
 let voiceWavSeq = 0;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -206,13 +207,17 @@ async function drainVoicePlaybackQueue() {
 }
 
 function enqueueVoicePlayback(wavPath, durationSec, label, onLog) {
+  const now = Date.now();
   const wasQueued = voiceQueueRunning || voicePlaybackQueue.length > 0;
+  const playbackDelayMs = Math.max(0, voiceQueueExpectedEndAt - now);
+  const itemDurationMs = Math.max(800, Math.ceil(((Number(durationSec) || 2.0) + 0.45) * 1000));
+  voiceQueueExpectedEndAt = now + playbackDelayMs + itemDurationMs;
   if (wasQueued && onLog) {
     onLog("VOZ", `Fala em andamento! Enfileirando '${label}' (${durationSec}s) para tocar assim que a atual terminar.`);
   }
   voicePlaybackQueue.push({ wavPath, durationSec, label, onLog, wasQueued });
   drainVoicePlaybackQueue();
-  return wasQueued;
+  return { queued: wasQueued, playbackDelayMs };
 }
 
 function isEnglishText(text) {
@@ -863,6 +868,34 @@ async function callQwen3Tts(qwen3Url, spokenText, questContext, aiMeta = {}, sur
   return { pcm, voice };
 }
 
+async function callNeuTtsMini(neuttsMiniUrl, spokenText, questContext, aiMeta = {}, survivor = null) {
+  const baseUrl = String(neuttsMiniUrl || "http://127.0.0.1:8883").replace(/\/+$/, "");
+  const voice = String(aiMeta?.kokoroVoice || aiMeta?.voice || survivor?.kokoroVoice || "beatriz").trim();
+  const lang = String(aiMeta?.kokoroLang || resolveKokoroLang(questContext) || "pt-br").trim();
+  const res = await fetch(`${baseUrl}/tts`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      text: spokenText,
+      voice,
+      lang,
+      gender: survivor?.gender || ""
+    }),
+    signal: AbortSignal.timeout(30000)
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`Erro NeuTTS Mini 1 (${res.status}): ${errText.slice(0, 180)}`);
+  }
+  const ab = await res.arrayBuffer();
+  const pcm = Buffer.from(ab);
+  if (pcm.length < 64) {
+    throw new Error("NeuTTS Mini 1 retornou audio vazio");
+  }
+  const resolvedVoice = (res.headers && typeof res.headers.get === "function" && res.headers.get("x-neutts-voice")) || voice;
+  return { pcm, voice: resolvedVoice };
+}
+
 // Pipeline completo: Sintetiza a voz exclusiva do sobrevivente + Filtro Walkie-Talkie + Toca no Windows
 async function speakElenaReply(config, replyText, questContext, onLog, aiMeta = {}, survivor = null) {
   const spokenText = cleanTextForSpeech(replyText, questContext);
@@ -873,6 +906,21 @@ async function speakElenaReply(config, replyText, questContext, onLog, aiMeta = 
   let rawPcm = null;
   let ttsSource = profile.label || "GEMINI_TTS";
   let pitchOverride = profile.pitchFactor;
+
+  if (ttsMode === "neutts-mini") {
+    try {
+      const nmRes = await callNeuTtsMini(config.neuttsMiniUrl, spokenText, questContext, aiMeta, survivor);
+      rawPcm = nmRes.pcm;
+      ttsSource = `${profile.label} (NeuTTSMini:${nmRes.voice})`;
+      const customPitch = Number(aiMeta?.pitchFactor);
+      pitchOverride = Number.isFinite(customPitch) && customPitch >= 0.5 && customPitch <= 1.6 ? customPitch : 1.0;
+    } catch (nmErr) {
+      const errMsg = `NeuTTS Mini 1 indisponível/falhou: ${nmErr.message}`;
+      if (onLog) onLog("ERRO", errMsg);
+      // Modo estrito: quando NeuTTS Mini 1 esta selecionado, NAO cai silenciosamente para Kokoro/Gemini!
+      return { ok: false, reason: "neutts_mini_error", error: errMsg };
+    }
+  }
 
   if (ttsMode === "qwen3-tts") {
     try {
@@ -970,13 +1018,14 @@ async function speakElenaReply(config, replyText, questContext, onLog, aiMeta = 
   fs.writeFileSync(outWavPath, finalWavBuf);
 
   const durationSec = Math.round(((finalWavBuf.length - 44) / (SAMPLE_RATE * 2)) * 10) / 10;
-  const queued = enqueueVoicePlayback(outWavPath, durationSec, ttsSource, onLog);
+  const playback = enqueueVoicePlayback(outWavPath, durationSec, ttsSource, onLog);
 
   return {
     ok: true,
     ttsSource,
     durationSec,
-    queued,
+    queued: playback.queued,
+    playbackDelayMs: playback.playbackDelayMs,
     wavPath: outWavPath
   };
 }

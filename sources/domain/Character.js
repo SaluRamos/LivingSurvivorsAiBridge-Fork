@@ -135,6 +135,9 @@ class Character {
     const freq = this.frequency && this.frequency >= 88000 && this.frequency <= 108000
       ? this.frequency
       : defaultFreq;
+    const trustInfo = this.getTrustInfo();
+    const friendshipInfo = this.getFriendshipInfo();
+    const romanceInfo = this.getRomanceInfo();
     return {
       id: this.id,
       fullname: this.fullname,
@@ -150,7 +153,10 @@ class Character {
       freqText: `${(freq / 1000).toFixed(1)} MHz`,
       trust: this.trust,
       friendship: this.friendship,
-      romance: this.isMinor() ? 0 : this.romance
+      romance: this.isMinor() ? 0 : this.romance,
+      trustLabel: trustInfo.label,
+      friendshipLabel: friendshipInfo.label,
+      romanceLabel: romanceInfo.disabled ? "" : romanceInfo.label
     };
   }
 

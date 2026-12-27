@@ -9,7 +9,7 @@ module.exports = {
   supportsVision: false,
   supportsGpu: false,
 
-  async complete({ config, systemPrompt, userPrompt, temperature = 0.85, maxTokens = 750, expectJson = false }) {
+  async complete({ config, systemPrompt, userPrompt, temperature = 0.85, maxTokens = 750, timeoutMs = 20000, expectJson = false }) {
     if (!config.groqKey) throw new Error("Chave Groq não configurada.");
     const body = {
       model: config.groqModel || "llama-3.3-70b-versatile",
@@ -29,7 +29,7 @@ module.exports = {
         "Content-Type": "application/json"
       },
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(20000)
+      signal: AbortSignal.timeout(timeoutMs)
     });
     if (!res.ok) throw new Error(`Groq (${res.status}): ${(await res.text()).slice(0, 140)}`);
     const json = await res.json();

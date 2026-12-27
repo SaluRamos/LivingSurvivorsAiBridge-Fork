@@ -23,6 +23,7 @@ let currentProvider = "gemini";
       const key = String(id || currentTtsProvider || 'kokoro').toLowerCase();
       if (key === 'chatterbox-turbo') return 'Chatterbox Turbo';
       if (key === 'qwen3-tts') return 'Qwen3-TTS 0.6B';
+      if (key === 'neutts-mini') return 'NeuTTS Mini 1';
       if (key === 'gemini') return 'Google Gemini TTS';
       if (key === 'sapi') return 'Windows SAPI';
       return 'Kokoro-82M';
@@ -43,16 +44,21 @@ let currentProvider = "gemini";
       const sel = document.getElementById('ttsProviderSelect');
       if (sel) sel.value = currentTtsProvider;
       updateTtsLabelsUi();
+      const info = ttsModelsCatalog.find(m => m.id === currentTtsProvider);
+      if (info && Array.isArray(info.languages)) {
+        updateVoiceLanguagesSelect(info.languages);
+      }
       if (typeof loadVoices === 'function') loadVoices(currentTtsProvider);
       const kGrp = document.getElementById('kokoroGpuGroup');
       const cbGrp = document.getElementById('chatterboxGpuGroup');
       const q3Grp = document.getElementById('qwen3GpuGroup');
+      const nmGrp = document.getElementById('neuttsMiniTokenGroup');
       if (kGrp) kGrp.style.display = currentTtsProvider === 'kokoro' ? 'block' : 'none';
       if (cbGrp) cbGrp.style.display = currentTtsProvider === 'chatterbox-turbo' ? 'block' : 'none';
       if (q3Grp) q3Grp.style.display = currentTtsProvider === 'qwen3-tts' ? 'block' : 'none';
+      if (nmGrp) nmGrp.style.display = currentTtsProvider === 'neutts-mini' ? 'block' : 'none';
       const tagsBox = document.getElementById('ttsTagsBox');
       if (tagsBox) {
-        const info = ttsModelsCatalog.find(m => m.id === currentTtsProvider);
         if (info) {
           const tagsHtml = (info.tags && info.tags.length > 0)
             ? info.tags.map(t => '<code style="color:#6ee7b7; background:rgba(16,185,129,0.12); padding:1px 5px; border-radius:4px;">' + escHtml(t.tag) + '</code> ' + escHtml(t.description)).join(' &bull; ')
@@ -185,12 +191,16 @@ let currentProvider = "gemini";
         if (data.ollamaModel) document.getElementById('ollamaModel').value = data.ollamaModel;
         if (data.lmstudioUrl) document.getElementById('lmstudioUrl').value = data.lmstudioUrl;
         if (data.lmstudioModel) document.getElementById('lmstudioModel').value = data.lmstudioModel;
+        if (data.llmMaxTokens !== undefined) document.getElementById('llmMaxTokens').value = data.llmMaxTokens;
+        if (data.llmTemperature !== undefined) document.getElementById('llmTemperature').value = Number(data.llmTemperature).toFixed(2);
+        if (data.llmTimeoutSec !== undefined) document.getElementById('llmTimeoutSec').value = data.llmTimeoutSec;
         await loadLmStudioDevices(data.lmstudioGpu, data.lmstudioGgufPath);
         await loadTtsModels(data.ttsProvider || 'kokoro');
         await loadKokoroDevices(data.kokoroGpu);
         await loadChatterboxDevices(data.chatterboxGpu);
         await loadQwen3Devices(data.qwen3Gpu);
         if (data.openaiKey) document.getElementById('openaiKey').value = data.openaiKey;
+        if (data.hfToken && document.getElementById('hfToken')) document.getElementById('hfToken').value = data.hfToken;
         const volEl = document.getElementById('voiceVolume');
         if (volEl && typeof data.voiceVolume === 'number') {
           const pct = Math.round(data.voiceVolume * 100);
@@ -351,7 +361,11 @@ let currentProvider = "gemini";
         lmstudioModel: document.getElementById('lmstudioModel').value.trim() || 'auto',
         lmstudioGpu,
         lmstudioGgufPath,
+        llmMaxTokens: Math.max(128, Math.min(32768, Math.round(Number(document.getElementById('llmMaxTokens')?.value) || 1800))),
+        llmTemperature: Math.max(0, Math.min(2, Number(document.getElementById('llmTemperature')?.value ?? 0.8))),
+        llmTimeoutSec: Math.max(5, Math.min(600, Math.round(Number(document.getElementById('llmTimeoutSec')?.value) || 60))),
         openaiKey: document.getElementById('openaiKey').value.trim(),
+        hfToken: document.getElementById('hfToken')?.value.trim() || '',
         kokoroGpu,
         chatterboxGpu,
         qwen3Gpu
@@ -578,13 +592,67 @@ let currentProvider = "gemini";
       return v + " (" + tag + ")";
     }
 
+    const TTS_LANGUAGE_LABELS = {
+      'pt-br': 'Português (pt-br)',
+      'pt': 'Português (pt)',
+      'en-us': 'Inglês US (en-us)',
+      'en-gb': 'Inglês UK (en-gb)',
+      'es': 'Espanhol (es)',
+      'fr': 'Francês (fr)',
+      'fr-fr': 'Francês (fr-fr)',
+      'de': 'Alemão (de)',
+      'it': 'Italiano (it)',
+      'ja': 'Japonês (ja)',
+      'ko': 'Coreano (ko)',
+      'ru': 'Russo (ru)',
+      'zh': 'Chinês (zh)',
+      'hi': 'Hindi (hi)'
+    };
+
+    function formatTtsLanguageLabel(code) {
+      const norm = String(code || '').trim().toLowerCase();
+      return TTS_LANGUAGE_LABELS[norm] || norm;
+    }
+
+    function setSelectValueIfSupported(sel, preferred, fallback) {
+      if (!sel || !sel.options || sel.options.length === 0) return;
+      const options = Array.from(sel.options).map(o => o.value);
+      const normPref = String(preferred || '').trim().toLowerCase();
+      if (normPref && options.includes(normPref)) {
+        sel.value = normPref;
+      } else if (fallback && options.includes(fallback)) {
+        sel.value = fallback;
+      } else {
+        sel.value = options[0];
+      }
+    }
+
+    function updateVoiceLanguagesSelect(languages) {
+      const langSel = document.getElementById('testVoiceLang');
+      if (!langSel) return;
+      const list = (Array.isArray(languages) && languages.length > 0)
+        ? [...new Set(languages.map(l => String(l).trim().toLowerCase()).filter(Boolean))]
+        : ['pt-br'];
+      const previous = String(langSel.value || '').trim().toLowerCase();
+      langSel.innerHTML = list.map(code =>
+        '<option value="' + escHtml(code) + '">' + escHtml(formatTtsLanguageLabel(code)) + '</option>'
+      ).join('');
+      setSelectValueIfSupported(langSel, previous, 'pt-br');
+    }
+
+    let loadVoicesSeq = 0;
+
     async function loadVoices(providerOverride) {
+      const reqSeq = ++loadVoicesSeq;
       try {
         const targetProvider = String(providerOverride || currentTtsProvider || '').toLowerCase();
         const qs = targetProvider ? ('?provider=' + encodeURIComponent(targetProvider)) : '';
         const res = await fetch('/api/voices' + qs);
         const data = await res.json();
-        if (!data.ok) return;
+        if (reqSeq !== loadVoicesSeq || !data.ok) return;
+        if (Array.isArray(data.languages)) {
+          updateVoiceLanguagesSelect(data.languages);
+        }
         voicePresets = data.presets || [];
         const presetSel = document.getElementById('testVoicePreset');
         if (presetSel && voicePresets.length) {
@@ -596,16 +664,40 @@ let currentProvider = "gemini";
         const countLabel = document.getElementById('voiceCountLabel');
         if (voiceSel && Array.isArray(data.voices)) {
           if (countLabel) countLabel.textContent = String(data.voices.length);
+          const providerId = data.activeProvider || targetProvider;
+          const neuttsLabels = {
+            beatriz: 'beatriz (PT-BR Fem)', rafael: 'rafael (PT-BR Masc)',
+            amelia: 'amelia (EN Fem)', oscar: 'oscar (EN Masc)',
+            lucia: 'lucia (ES Fem)', carmen: 'carmen (ES Fem)', diego: 'diego (ES Masc)',
+            camille: 'camille (FR Fem)', chloe: 'chloe (FR Fem)', louis: 'louis (FR Masc)',
+            lena: 'lena (DE Fem)', jonas: 'jonas (DE Masc)', felix: 'felix (DE Masc)',
+            giulia: 'giulia (IT Fem)', marco: 'marco (IT Masc)',
+            haruka: 'haruka (JA Fem)', kenji: 'kenji (JA Masc)',
+            minji: 'minji (KO Fem)', junho: 'junho (KO Masc)',
+            mei: 'mei (ZH Fem)', wei: 'wei (ZH Masc)', hao: 'hao (ZH Masc)'
+          };
           const sorted = [...data.voices].sort((a, b) => {
+            if (providerId === 'neutts-mini') {
+              const aPt = (a === 'beatriz' || a === 'rafael') ? 0 : 1;
+              const bPt = (b === 'beatriz' || b === 'rafael') ? 0 : 1;
+              return aPt - bPt || a.localeCompare(b);
+            }
             const aPt = a.startsWith('p') ? 0 : 1;
             const bPt = b.startsWith('p') ? 0 : 1;
             return aPt - bPt || a.localeCompare(b);
           });
-          const useKokoroFmt = ['kokoro', 'chatterbox-turbo', 'qwen3-tts'].includes(data.activeProvider || targetProvider);
-          voiceSel.innerHTML = sorted.map(v =>
-            '<option value="' + v + '">' + (useKokoroFmt ? formatKokoroVoiceLabel(v) : v) + '</option>'
-          ).join('');
-          voiceSel.value = sorted.includes('pf_dora') ? 'pf_dora' : (sorted[0] || '');
+          const useKokoroFmt = ['kokoro', 'chatterbox-turbo', 'qwen3-tts'].includes(providerId);
+          voiceSel.innerHTML = sorted.map(v => {
+            const lbl = providerId === 'neutts-mini'
+              ? (neuttsLabels[v] || v)
+              : (useKokoroFmt ? formatKokoroVoiceLabel(v) : v);
+            return '<option value="' + v + '">' + lbl + '</option>';
+          }).join('');
+          if (providerId === 'neutts-mini') {
+            voiceSel.value = sorted.includes('beatriz') ? 'beatriz' : (sorted[0] || '');
+          } else {
+            voiceSel.value = sorted.includes('pf_dora') ? 'pf_dora' : (sorted[0] || '');
+          }
         }
       } catch (e) {}
     }
@@ -617,7 +709,7 @@ let currentProvider = "gemini";
       const voiceSel = document.getElementById('testVoiceSelect');
       if (voiceSel && preset.voice) voiceSel.value = preset.voice;
       const langSel = document.getElementById('testVoiceLang');
-      if (langSel && preset.lang) langSel.value = preset.lang;
+      if (langSel && preset.lang) setSelectValueIfSupported(langSel, preset.lang, 'pt-br');
       const pitchEl = document.getElementById('testVoicePitch');
       if (pitchEl && preset.pitch) {
         pitchEl.value = preset.pitch;
@@ -715,7 +807,7 @@ let currentProvider = "gemini";
         const voiceSel = document.getElementById('testVoiceSelect');
         if (voiceSel && c.kokoroVoice) voiceSel.value = c.kokoroVoice;
         const langSel = document.getElementById('testVoiceLang');
-        if (langSel) langSel.value = 'pt-br';
+        if (langSel) setSelectValueIfSupported(langSel, 'pt-br', 'pt-br');
         const pitchEl = document.getElementById('testVoicePitch');
         if (pitchEl && c.pitchFactor) {
           pitchEl.value = c.pitchFactor;
@@ -842,6 +934,7 @@ let currentProvider = "gemini";
     }
 
     function selectGeneratedChar(id) {
+      if (micEnabled && id !== selectedGenCharId) toggleNpcMic();
       selectedGenCharId = id;
       renderCharacterList();
       renderSelectedCharacter();
@@ -1087,11 +1180,13 @@ let currentProvider = "gemini";
         + '</div>'
         + friendshipSliderHtml
         + romanceSliderHtml
-        + '<div style="display:flex; gap:8px; align-items:center;">'
-        + '<input type="text" id="genChatInput" onkeydown="if(event.key===\'Enter\'){chatWithGeneratedNpc();}" placeholder="Falar com ' + escHtml(c.fullname) + '... (Enter envia • Segure Espaço fora do campo p/ mic)" style="flex:1; padding:8px 10px; border-radius:8px; background:rgba(15,23,42,0.9); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);" />'
-        + '<button type="button" id="btnNpcTtsToggle" title="Ativar/Desativar fala do TTS" onclick="toggleNpcTts()" style="flex:0 0 auto; width:40px; height:38px; border-radius:8px; cursor:pointer; font-size:18px; display:flex; align-items:center; justify-content:center; border:1px solid ' + (npcTtsEnabled ? '#34d399' : 'rgba(255,255,255,0.18)') + '; background:' + (npcTtsEnabled ? 'rgba(52,211,153,0.2)' : 'rgba(15,23,42,0.75)') + '; color:' + (npcTtsEnabled ? '#6ee7b7' : '#94a3b8') + ';">&#127911;</button>'
+        + '<div class="npc-voice-controls">'
+        + '<button type="button" id="btnNpcMicToggle" class="npc-mic-toggle" aria-label="Ativar microfone" aria-pressed="' + (micEnabled ? 'true' : 'false') + '" title="Ativar microfone" onclick="toggleNpcMic()">'
+        + '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3Z"/><path d="M19 11a7 7 0 0 1-14 0M12 18v4m-4 0h8"/></svg>'
+        + '</button>'
+        + '<button type="button" id="btnNpcTtsToggle" title="Ativar/Desativar fala do TTS" aria-label="Ativar ou desativar resposta falada" onclick="toggleNpcTts()" style="position:absolute; right:0; top:50%; transform:translateY(-50%); width:40px; height:38px; border-radius:8px; cursor:pointer; font-size:18px; display:flex; align-items:center; justify-content:center; border:1px solid ' + (npcTtsEnabled ? '#34d399' : 'rgba(255,255,255,0.18)') + '; background:' + (npcTtsEnabled ? 'rgba(52,211,153,0.2)' : 'rgba(15,23,42,0.75)') + '; color:' + (npcTtsEnabled ? '#6ee7b7' : '#94a3b8') + ';">&#127911;</button>'
         + '</div>'
-        + '<div id="npcMicStatus" style="margin-top:6px; font-size:0.78rem; color:#94a3b8;">Segure <strong>Espaço</strong> para falar no microfone e solte para enviar &bull; Clique em &#127911; para ' + (npcTtsEnabled ? 'mutar' : 'ativar') + ' a voz TTS.</div>'
+        + '<div id="npcMicStatus" class="npc-mic-status">Microfone desligado. Ative para conversar por voz; a fala é enviada após 2 segundos de silêncio.</div>'
         + '<div id="genChatReply" style="margin-top:8px; font-size:0.86rem; color:#e2e8f0; max-height:180px; overflow-y:auto;"></div>'
         + '<div id="npcMemoryBox" style="margin-top:10px; background:rgba(15,23,42,0.55); border:1px solid rgba(56,189,248,0.16); border-radius:8px; padding:8px 10px;">'
         + '<div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:4px;">'
@@ -1228,9 +1323,20 @@ let currentProvider = "gemini";
     let npcTtsEnabled = true;
     let activeMicRec = null;
     let isMicListening = false;
-    let pttTranscript = '';
-    let pttShouldSend = false;
-    let pttKeyBound = false;
+    let micEnabled = false;
+    let micStream = null;
+    let micAudioContext = null;
+    let micAnalyser = null;
+    let micVadFrame = null;
+    let micLastVoiceAt = 0;
+    let micNoiseFloor = 0.004;
+    let micNpcPlaybackStartAt = 0;
+    let micNpcPlaybackUntil = 0;
+    let micNpcReplyText = '';
+    let micDeferredTranscript = '';
+    let micDeferredCharacterId = null;
+    let micDeferredFlushTimer = null;
+    let micChatQueue = Promise.resolve();
 
     function toggleNpcTts() {
       npcTtsEnabled = !npcTtsEnabled;
@@ -1241,9 +1347,7 @@ let currentProvider = "gemini";
         btn.style.color = npcTtsEnabled ? '#6ee7b7' : '#94a3b8';
       }
       const st = document.getElementById('npcMicStatus');
-      if (st && !isMicListening) {
-        st.innerHTML = 'Segure <strong>Espaço</strong> para falar no microfone e solte para enviar &bull; Clique em &#127911; para ' + (npcTtsEnabled ? 'mutar' : 'ativar') + ' a voz TTS.';
-      }
+      if (st && !micEnabled) st.textContent = 'Microfone desligado. Ative para conversar por voz; a fala é enviada após 2 segundos de silêncio.';
     }
 
     function renderNpcChatHistory(c) {
@@ -1289,135 +1393,281 @@ let currentProvider = "gemini";
       replyBox.scrollTop = replyBox.scrollHeight;
     }
 
-    function startSpacebarPtt() {
-      const tabVoices = document.getElementById('tabVoices');
-      if (!tabVoices || tabVoices.style.display === 'none') return;
-      const c = generatedChars.find(x => x.id === selectedGenCharId);
-      if (!c || isMicListening) return;
-      const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
-      if (!SpeechRec) {
-        showAlert('Seu navegador não suporta Web Speech API. Use Chrome ou Edge em http://localhost:3000!', true);
+    function setNpcMicStatus(message, isError = false) {
+      const st = document.getElementById('npcMicStatus');
+      if (!st) return;
+      st.textContent = message;
+      st.style.color = isError ? '#f87171' : (micEnabled ? '#38bdf8' : '#94a3b8');
+    }
+
+    function updateNpcMicButton() {
+      const btn = document.getElementById('btnNpcMicToggle');
+      if (!btn) return;
+      btn.setAttribute('aria-pressed', micEnabled ? 'true' : 'false');
+      btn.setAttribute('aria-label', micEnabled ? 'Desativar microfone' : 'Ativar microfone');
+      btn.title = micEnabled ? 'Desativar microfone' : 'Ativar microfone';
+      btn.classList.toggle('is-listening', micEnabled && isMicListening);
+      btn.classList.toggle('is-enabled', micEnabled);
+    }
+
+    async function toggleNpcMic() {
+      if (micEnabled) {
+        micEnabled = false;
+        micNpcPlaybackStartAt = 0;
+        micNpcPlaybackUntil = 0;
+        micDeferredTranscript = '';
+        micDeferredCharacterId = null;
+        if (micDeferredFlushTimer) clearTimeout(micDeferredFlushTimer);
+        micDeferredFlushTimer = null;
+        const recorder = activeMicRec;
+        activeMicRec = null;
+        isMicListening = false;
+        if (micVadFrame) cancelAnimationFrame(micVadFrame);
+        micVadFrame = null;
+        if (recorder && recorder.state !== 'inactive') {
+          try {
+            const stopped = new Promise(resolve => recorder.addEventListener('stop', resolve, { once: true }));
+            recorder.stop();
+            await stopped;
+          } catch (e) {}
+        }
+        micStream?.getTracks().forEach(track => track.stop());
+        micStream = null;
+        micAnalyser = null;
+        if (micAudioContext && micAudioContext.state !== 'closed') {
+          try { await micAudioContext.close(); } catch (e) {}
+        }
+        micAudioContext = null;
+        updateNpcMicButton();
+        setNpcMicStatus('Microfone desligado.');
         return;
       }
-      const rec = new SpeechRec();
-      activeMicRec = rec;
-      pttTranscript = '';
-      pttShouldSend = false;
-      const langCode = String(c.lang || 'pt-br').toLowerCase();
-      rec.lang = langCode.startsWith('en') ? 'en-US' : (langCode.startsWith('es') ? 'es-ES' : 'pt-BR');
-      rec.interimResults = true;
-      rec.continuous = true;
 
-      const input = document.getElementById('genChatInput');
-      const st = document.getElementById('npcMicStatus');
-
-      rec.onstart = () => {
-        isMicListening = true;
-        if (st) st.innerHTML = '<span style="color:#f87171; font-weight:600;">&#9679; Gravando... solte Espaço para enviar!</span>';
-      };
-
-      rec.onresult = (event) => {
-        let finalStr = '';
-        let interimStr = '';
-        for (let i = 0; i < event.results.length; i++) {
-          const tr = event.results[i][0].transcript;
-          if (event.results[i].isFinal) finalStr += tr + ' ';
-          else interimStr += tr;
-        }
-        pttTranscript = (finalStr + interimStr).trim();
-        if (input) input.value = pttTranscript;
-      };
-
-      rec.onerror = (ev) => {
-        if (st) {
-          st.innerHTML = '<span style="color:#fbbf24;">Microfone: ' + escHtml(ev.error) + '</span>';
-        }
-        if (ev.error !== 'no-speech' && ev.error !== 'aborted') {
-          showAlert('Erro no microfone (' + ev.error + '). Verifique a permissão no navegador.', true);
-        }
-      };
-
-      let pttStopAt = 0;
-      rec.onend = () => {
-        const doSend = pttShouldSend;
-        const sttMs = pttStopAt > 0 ? Math.max(0, Math.round(performance.now() - pttStopAt)) : 0;
-        const finalize = () => {
-          const textToSend = (pttTranscript || (input ? input.value : '') || '').trim();
-          isMicListening = false;
-          activeMicRec = null;
-          pttShouldSend = false;
-          if (doSend && textToSend) {
-            if (st) st.innerHTML = '<span style="color:#38bdf8;">Enviado! Aguardando resposta da LLM...</span>';
-            chatWithGeneratedNpc(textToSend, sttMs);
-          } else if (doSend && !textToSend) {
-            if (st) st.innerHTML = '<span style="color:#fbbf24;">Nenhuma fala detectada. Confira se o microfone está liberado no navegador e tente novamente.</span>';
-          } else if (st) {
-            st.innerHTML = 'Segure <strong>Espaço</strong> para falar no microfone e solte para enviar &bull; Clique em &#127911; para ' + (npcTtsEnabled ? 'mutar' : 'ativar') + ' a voz TTS.';
-          }
-        };
-        if (doSend && !pttTranscript.trim()) {
-          setTimeout(finalize, 200);
-        } else {
-          finalize();
-        }
-      };
-
-      rec._markStop = () => {
-        pttStopAt = performance.now();
-        if (st) st.innerHTML = '<span style="color:#38bdf8;">Convertendo áudio em texto...</span>';
-      };
-
+      if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
+        showAlert('Este navegador não oferece captura de áudio compatível. Use Chrome ou Edge em http://localhost:3000.', true);
+        return;
+      }
+      micEnabled = true;
+      updateNpcMicButton();
+      setNpcMicStatus('Solicitando acesso ao microfone…');
       try {
-        rec.start();
+        await startNpcAudioCapture();
       } catch (e) {
+        micEnabled = false;
         isMicListening = false;
-        activeMicRec = null;
-        if (st) st.innerHTML = '<span style="color:#f87171;">Falha ao iniciar microfone: ' + escHtml(e.message) + '</span>';
+        micStream?.getTracks().forEach(track => track.stop());
+        micStream = null;
+        updateNpcMicButton();
+        setNpcMicStatus('Não foi possível iniciar o microfone: ' + e.message, true);
+        showAlert('Não foi possível iniciar o microfone: ' + e.message, true);
       }
     }
 
-    function stopSpacebarPtt() {
-      if (!activeMicRec) return;
-      pttShouldSend = true;
-      if (typeof activeMicRec._markStop === 'function') activeMicRec._markStop();
-      try { activeMicRec.stop(); } catch (e) {}
-    }
-
-    function bindSpacebarPttOnce() {
-      if (pttKeyBound) return;
-      pttKeyBound = true;
-      window.addEventListener('keydown', (e) => {
-        if (e.code !== 'Space' || e.repeat) return;
-        const tag = (e.target && e.target.tagName) ? e.target.tagName.toUpperCase() : '';
-        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'BUTTON') return;
-        const tabVoices = document.getElementById('tabVoices');
-        if (!tabVoices || tabVoices.style.display === 'none') return;
-        e.preventDefault();
-        startSpacebarPtt();
-      });
-      window.addEventListener('keyup', (e) => {
-        if (e.code !== 'Space') return;
-        if (activeMicRec) {
-          e.preventDefault();
-          stopSpacebarPtt();
+    async function startNpcAudioCapture() {
+      const tabVoices = document.getElementById('tabVoices');
+      if (!tabVoices || tabVoices.style.display === 'none') throw new Error('Abra a aba de NPCs para ativar a captura.');
+      if (!generatedChars.find(x => x.id === selectedGenCharId)) throw new Error('Selecione um NPC antes de ativar o microfone.');
+      micStream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          channelCount: { ideal: 1 },
+          echoCancellation: { ideal: true },
+          noiseSuppression: { ideal: true },
+          autoGainControl: { ideal: true }
         }
       });
+      const micSettings = micStream.getAudioTracks()[0]?.getSettings?.() || {};
+      const AudioContextCtor = window.AudioContext || window.webkitAudioContext;
+      if (!AudioContextCtor) throw new Error('Web Audio API não está disponível neste navegador.');
+      micAudioContext = new AudioContextCtor();
+      await micAudioContext.resume();
+      micAnalyser = micAudioContext.createAnalyser();
+      micAnalyser.fftSize = 1024;
+      micAudioContext.createMediaStreamSource(micStream).connect(micAnalyser);
+      micNoiseFloor = 0.004;
+      isMicListening = true;
+      updateNpcMicButton();
+      const suppressionLabel = micSettings.noiseSuppression === false
+        ? 'O navegador não aplicou supressão de ruído.'
+        : 'Supressão de ruído ativada pelo navegador.';
+      setNpcMicStatus(suppressionLabel + ' Fale normalmente; envio após 2 segundos sem fala.', micSettings.noiseSuppression === false);
+      runNpcMicVad();
     }
-    bindSpacebarPttOnce();
 
-    async function chatWithGeneratedNpc(overrideText = null, sttMs = null) {
-      const c = generatedChars.find(x => x.id === selectedGenCharId);
+    function runNpcMicVad() {
+      if (!micEnabled || !micAnalyser) return;
+      const samples = new Float32Array(micAnalyser.fftSize);
+      micAnalyser.getFloatTimeDomainData(samples);
+      let sum = 0;
+      for (let i = 0; i < samples.length; i++) sum += samples[i] * samples[i];
+      const rms = Math.sqrt(sum / samples.length);
+      const threshold = Math.max(0.012, Math.min(0.035, micNoiseFloor * 2.4));
+      const now = performance.now();
+
+      if (!activeMicRec) {
+        if (rms > threshold) {
+          startNpcUtteranceRecording();
+          micLastVoiceAt = now;
+        } else if (rms < 0.06) {
+          micNoiseFloor = micNoiseFloor * 0.96 + rms * 0.04;
+        }
+      } else if (rms > threshold) {
+        micLastVoiceAt = now;
+      } else if (now - micLastVoiceAt >= 2000) {
+        const recorder = activeMicRec;
+        activeMicRec = null;
+        if (recorder.state !== 'inactive') recorder.stop();
+      }
+      micVadFrame = requestAnimationFrame(runNpcMicVad);
+    }
+
+    function startNpcUtteranceRecording() {
+      if (!micEnabled || !micStream || activeMicRec) return;
+      const recorder = new MediaRecorder(micStream);
+      const parts = [];
+      const targetCharacterId = selectedGenCharId;
+      const recordingStartedAt = performance.now();
+      activeMicRec = recorder;
+      recorder.ondataavailable = ev => { if (ev.data && ev.data.size > 0) parts.push(ev.data); };
+      recorder.onstop = () => {
+        if (micEnabled && !recorder._discard && parts.length > 0) {
+          const blob = new Blob(parts, { type: recorder.mimeType || parts[0].type || 'audio/webm' });
+          const overlappedNpcPlayback = recordingStartedAt < micNpcPlaybackUntil && performance.now() > micNpcPlaybackStartAt;
+          queueNpcAudioTranscription(blob, targetCharacterId, overlappedNpcPlayback);
+        }
+      };
+      recorder.onerror = () => setNpcMicStatus('Erro ao gravar áudio do microfone.', true);
+      recorder.start(250);
+      setNpcMicStatus('Ouvindo fala… o envio começa após 2 segundos de silêncio.');
+    }
+
+    async function audioBlobToWavBase64(blob) {
+      const raw = await blob.arrayBuffer();
+      const decodeContext = new (window.AudioContext || window.webkitAudioContext)();
+      let decoded;
+      try {
+        decoded = await decodeContext.decodeAudioData(raw.slice(0));
+      } finally {
+        try { await decodeContext.close(); } catch (e) {}
+      }
+      const targetRate = 16000;
+      const frameCount = Math.max(1, Math.floor(decoded.length * targetRate / decoded.sampleRate));
+      const mono = new Float32Array(frameCount);
+      const channels = Array.from({ length: decoded.numberOfChannels }, (_, i) => decoded.getChannelData(i));
+      for (let i = 0; i < frameCount; i++) {
+        const srcIndex = i * decoded.sampleRate / targetRate;
+        const left = Math.floor(srcIndex);
+        const mix = srcIndex - left;
+        let sample = 0;
+        for (const channel of channels) {
+          const a = channel[Math.min(left, channel.length - 1)] || 0;
+          const b = channel[Math.min(left + 1, channel.length - 1)] || a;
+          sample += a + (b - a) * mix;
+        }
+        mono[i] = sample / channels.length;
+      }
+      const wav = new ArrayBuffer(44 + mono.length * 2);
+      const view = new DataView(wav);
+      const writeAscii = (offset, value) => { for (let i = 0; i < value.length; i++) view.setUint8(offset + i, value.charCodeAt(i)); };
+      writeAscii(0, 'RIFF'); view.setUint32(4, 36 + mono.length * 2, true);
+      writeAscii(8, 'WAVE'); writeAscii(12, 'fmt '); view.setUint32(16, 16, true);
+      view.setUint16(20, 1, true); view.setUint16(22, 1, true);
+      view.setUint32(24, targetRate, true); view.setUint32(28, targetRate * 2, true);
+      view.setUint16(32, 2, true); view.setUint16(34, 16, true);
+      writeAscii(36, 'data'); view.setUint32(40, mono.length * 2, true);
+      for (let i = 0; i < mono.length; i++) {
+        const sample = Math.max(-1, Math.min(1, mono[i]));
+        view.setInt16(44 + i * 2, sample < 0 ? sample * 32768 : sample * 32767, true);
+      }
+      let binary = '';
+      const bytes = new Uint8Array(wav);
+      for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+      return btoa(binary);
+    }
+
+    function queueNpcAudioTranscription(blob, characterId, overlappedNpcPlayback) {
+      micChatQueue = micChatQueue.then(async () => {
+        const startedAt = performance.now();
+        setNpcMicStatus('Supressão de ruído e transcrição em andamento…');
+        const audioBase64 = await audioBlobToWavBase64(blob);
+        const res = await fetch('/api/transcribe', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ audioBase64 })
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) throw new Error(data.error || 'Falha ao transcrever áudio.');
+        let transcript = String(data.transcript || '').trim();
+        if (transcript) {
+          if (overlappedNpcPlayback) transcript = removeNpcEchoTranscript(transcript, micNpcReplyText);
+          if (!transcript) {
+            setNpcMicStatus('Eco da resposta do NPC descartado; microfone continua ouvindo.');
+            return;
+          }
+          if (performance.now() < micNpcPlaybackUntil) {
+            micDeferredTranscript = [micDeferredTranscript, transcript].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
+            micDeferredCharacterId = characterId;
+            scheduleDeferredMicTranscript();
+            setNpcMicStatus('Fala guardada. Vou enviar depois que o áudio do NPC terminar.');
+            return;
+          }
+          const combinedTranscript = [micDeferredTranscript, transcript].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
+          const targetCharacterId = micDeferredCharacterId || characterId;
+          micDeferredTranscript = '';
+          micDeferredCharacterId = null;
+          if (micDeferredFlushTimer) clearTimeout(micDeferredFlushTimer);
+          micDeferredFlushTimer = null;
+          setNpcMicStatus('Transcrição pronta. Aguardando resposta…');
+          await chatWithGeneratedNpc(combinedTranscript, Math.round(performance.now() - startedAt), targetCharacterId);
+        }
+        if (micEnabled) {
+          if (performance.now() < micNpcPlaybackUntil) setNpcMicStatus('Fala guardada até o áudio do NPC terminar.');
+          else setNpcMicStatus(transcript ? 'Resposta concluída. Microfone continua ouvindo.' : 'Nenhuma fala clara detectada. Microfone continua ouvindo.');
+        }
+      }).catch(err => setNpcMicStatus('Falha na transcrição: ' + err.message, true));
+    }
+
+    function removeNpcEchoTranscript(transcript, npcReply) {
+      const words = text => String(text || '').toLocaleLowerCase('pt-BR')
+        .normalize('NFD').replace(/[\u0300-\u036f]/g, '').match(/[a-z0-9]+/g) || [];
+      const stopWords = new Set(['a','o','as','os','um','uma','uns','umas','de','do','da','dos','das','e','ou','que','se','em','no','na','nos','nas','por','para','com','ao','aos','eu','voce','ele','ela','eles','elas','me','te','lhe','isso','essa','esse','esta','este','foi','ser','estar','tem','tinha','muito','mais','mas','como','quando','onde','porque']);
+      const heard = words(transcript).filter(w => !stopWords.has(w));
+      const said = new Set(words(npcReply).filter(w => !stopWords.has(w)));
+      if (heard.length < 3 || said.size === 0) return transcript;
+      const matching = heard.filter(w => said.has(w)).length;
+      const ratio = matching / heard.length;
+      return matching >= 3 && ratio >= 0.72 ? '' : transcript;
+    }
+
+    function scheduleDeferredMicTranscript() {
+      if (!micDeferredTranscript) return;
+      if (micDeferredFlushTimer) clearTimeout(micDeferredFlushTimer);
+      const delay = Math.max(0, micNpcPlaybackUntil - performance.now());
+      micDeferredFlushTimer = setTimeout(flushDeferredMicTranscript, delay);
+    }
+
+    function flushDeferredMicTranscript() {
+      micDeferredFlushTimer = null;
+      if (!micDeferredTranscript || !micEnabled || performance.now() < micNpcPlaybackUntil) return;
+      const text = micDeferredTranscript;
+      const characterId = micDeferredCharacterId || selectedGenCharId;
+      micDeferredTranscript = '';
+      micDeferredCharacterId = null;
+      micChatQueue = micChatQueue.then(() => chatWithGeneratedNpc(text, 0, characterId))
+        .catch(err => setNpcMicStatus('Falha ao enviar fala guardada: ' + err.message, true));
+    }
+
+    async function chatWithGeneratedNpc(overrideText = null, sttMs = null, characterIdOverride = null) {
+      const c = generatedChars.find(x => x.id === (characterIdOverride || selectedGenCharId));
       if (!c) return;
-      const input = document.getElementById('genChatInput');
       const replyBox = document.getElementById('genChatReply');
-      const msg = String(overrideText !== null ? overrideText : (input?.value || '')).trim() || 'Oi, qual é a sua história?';
+      const msg = String(overrideText || '').trim();
+      if (!msg) return;
       if (!npcChatHistories[c.id]) npcChatHistories[c.id] = [];
       const historySnapshot = npcChatHistories[c.id].slice(-10);
       if (replyBox) {
         replyBox.innerHTML += '<div style="margin-top:4px; color:#94a3b8;"><strong>Você:</strong> ' + escHtml(msg) + ' <em>(pensando...)</em></div>';
         replyBox.scrollTop = replyBox.scrollHeight;
       }
-      if (input) input.value = '';
       try {
         const trustVal = getNpcTrustInfo(c.trust).score;
         const friendshipVal = getNpcFriendshipInfo(c.friendship).score;
@@ -1428,6 +1678,7 @@ let currentProvider = "gemini";
           body: JSON.stringify({ characterId: c.id, message: msg, history: historySnapshot, speak: npcTtsEnabled, trust: trustVal, friendship: friendshipVal, romance: romanceVal, sttMs: sttMs })
         });
         const data = await res.json();
+        resumeNpcMicAfterResponse(data);
         if (data.ok) {
           if (data.stats) {
             c.trust = data.stats.trust;
@@ -1459,11 +1710,33 @@ let currentProvider = "gemini";
             });
           }
           renderNpcChatHistory(c);
+          return data;
         } else {
           if (replyBox) replyBox.innerHTML += '<div style="margin-top:4px; color:#f87171;">Erro: ' + escHtml(data.error) + '</div>';
+          return data;
         }
       } catch (e) {
+        resumeNpcMicAfterResponse(null);
         if (replyBox) replyBox.innerHTML += '<div style="margin-top:4px; color:#f87171;">Erro: ' + escHtml(e.message) + '</div>';
+        return null;
+      }
+    }
+
+    function resumeNpcMicAfterResponse(data) {
+      if (!micEnabled) return;
+      const voice = data?.voice;
+      if (npcTtsEnabled && data?.ok && voice?.ok && Number(voice.durationSec) > 0) {
+        const playbackDelayMs = Math.max(0, Number(voice.playbackDelayMs) || 0);
+        micNpcPlaybackStartAt = performance.now() + playbackDelayMs;
+        micNpcPlaybackUntil = micNpcPlaybackStartAt + Number(voice.durationSec) * 1000 + 700;
+        micNpcReplyText = String(data.reply || '');
+        scheduleDeferredMicTranscript();
+        setNpcMicStatus('Ouvindo e guardando falas; os prompts são enviados após o áudio do NPC terminar.');
+      } else {
+        micNpcPlaybackStartAt = 0;
+        micNpcPlaybackUntil = 0;
+        micNpcReplyText = '';
+        if (micDeferredTranscript) flushDeferredMicTranscript();
       }
     }
 

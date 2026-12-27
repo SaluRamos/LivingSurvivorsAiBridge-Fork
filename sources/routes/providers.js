@@ -10,7 +10,12 @@ const lmGpu = require("../lmstudio-gpu");
 const { getAllTtsModels } = require("../tts-models");
 const { getAllLlmProviders } = require("../providers/llm/registry");
 const { getConfig, saveConfig, addLog } = require("../config-store");
-const { startKokoroServerIfInstalled, startChatterboxServerIfSelected } = require("../tts-servers");
+const {
+  startKokoroServerIfInstalled,
+  startChatterboxServerIfSelected,
+  startQwen3ServerIfSelected,
+  startNeuTtsMiniServerIfSelected
+} = require("../tts-servers");
 
 module.exports = async function handleProviderRoutes(req, res, url) {
   const config = getConfig();
@@ -284,14 +289,27 @@ module.exports = async function handleProviderRoutes(req, res, url) {
       "zf_xiaobei", "zf_xiaoni", "zf_xiaoxiao", "zf_xiaoyi", "zm_yunjian", "zm_yunxi", "zm_yunxia", "zm_yunyang"
     ];
 
+    const neuttsMiniVoices = [
+      "beatriz", "rafael",
+      "amelia", "oscar",
+      "carmen", "diego", "lucia",
+      "camille", "chloe", "louis",
+      "felix", "jonas", "lena",
+      "giulia", "marco",
+      "haruka", "kenji",
+      "junho", "minji",
+      "hao", "mei", "wei"
+    ];
+
     let voices = Array.isArray(modelInfo?.voices) && modelInfo.voices.length > 0
       ? modelInfo.voices
-      : fallbackVoices;
+      : (activeProvider === "neutts-mini" ? neuttsMiniVoices : fallbackVoices);
     let engineOnline = false;
     let engineUrl = "";
     if (activeProvider === "kokoro") engineUrl = config.kokoroUrl || "http://127.0.0.1:8880";
     else if (activeProvider === "chatterbox-turbo") engineUrl = config.chatterboxUrl || "http://127.0.0.1:8881";
     else if (activeProvider === "qwen3-tts") engineUrl = config.qwen3Url || "http://127.0.0.1:8882";
+    else if (activeProvider === "neutts-mini") engineUrl = config.neuttsMiniUrl || "http://127.0.0.1:8883";
 
     if (engineUrl) {
       try {
@@ -309,8 +327,12 @@ module.exports = async function handleProviderRoutes(req, res, url) {
       engineOnline = true;
     }
 
+    const modelLanguages = Array.isArray(modelInfo?.languages) && modelInfo.languages.length > 0
+      ? modelInfo.languages
+      : ["pt-br"];
+    const defaultLang = modelLanguages.includes("pt-br") ? "pt-br" : modelLanguages[0];
     const presets = [
-      { id: "custom", label: "Personalizado (Livre)", voice: voices[0] || "pf_dora", pitch: 1.00, lang: "pt-br" }
+      { id: "custom", label: "Personalizado (Livre)", voice: voices[0] || "pf_dora", pitch: 1.00, lang: defaultLang }
     ];
 
     res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
@@ -319,7 +341,7 @@ module.exports = async function handleProviderRoutes(req, res, url) {
       activeProvider,
       engineOnline,
       kokoroOnline: activeProvider === "kokoro" ? engineOnline : false,
-      languages: Array.isArray(modelInfo?.languages) ? modelInfo.languages : ["pt-br"],
+      languages: modelLanguages,
       voices,
       presets
     }));
@@ -355,7 +377,8 @@ module.exports = async function handleProviderRoutes(req, res, url) {
           maggie: { id: "survivor_maggie_01", fullname: "Maggie", age: 27, gender: "female" }
         };
         const selectedVoice = payload.voice ? String(payload.voice).trim() : "";
-        const isMaleVoice = /^[a-z]m_/i.test(selectedVoice);
+        const maleNamedVoices = new Set(["rafael", "oscar", "diego", "louis", "jonas", "felix", "marco", "kenji", "junho", "wei", "hao"]);
+        const isMaleVoice = /^[a-z]m_/i.test(selectedVoice) || maleNamedVoices.has(selectedVoice.toLowerCase());
         const survivor = payload.preset && presetMap[payload.preset]
           ? presetMap[payload.preset]
           : {
@@ -373,6 +396,17 @@ module.exports = async function handleProviderRoutes(req, res, url) {
         }
         if (payload.speed !== undefined && payload.speed !== null && payload.speed !== "") {
           aiMeta.kokoroSpeed = Number(payload.speed);
+        }
+
+        const activeTts = String(config.ttsProvider || "kokoro").toLowerCase();
+        if (activeTts === "neutts-mini") {
+          await startNeuTtsMiniServerIfSelected(false);
+        } else if (activeTts === "qwen3-tts") {
+          await startQwen3ServerIfSelected();
+        } else if (activeTts === "chatterbox-turbo") {
+          await startChatterboxServerIfSelected();
+        } else if (activeTts === "kokoro") {
+          await startKokoroServerIfInstalled();
         }
 
         const voiceDesc = aiMeta.kokoroVoice || (survivor ? survivor.fullname : "NPC");

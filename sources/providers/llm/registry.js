@@ -11,6 +11,7 @@ const groq = require("./adapters/groq");
 const ollama = require("./adapters/ollama");
 const lmstudio = require("./adapters/lmstudio");
 const openai = require("./adapters/openai");
+const { resolveLlmParams } = require("./utils");
 
 const LLM_PROVIDERS = {
   [gemini.id]: gemini,
@@ -43,12 +44,18 @@ async function callLlmComplete(config, opts) {
   if (!adapter) {
     throw new Error(`Provedor LLM desconhecido: ${providerId}`);
   }
+  const { maxTokens, temperature, timeoutMs } = resolveLlmParams(config, {
+    maxTokens: opts.maxTokens ?? 750,
+    temperature: opts.temperature ?? 0.85,
+    timeoutMs: opts.timeoutMs ?? 60000
+  });
   return adapter.complete({
     config,
     systemPrompt: opts.systemPrompt || "",
     userPrompt: opts.userPrompt || "",
-    temperature: opts.temperature ?? 0.85,
-    maxTokens: opts.maxTokens ?? 750,
+    temperature,
+    maxTokens,
+    timeoutMs,
     expectJson: Boolean(opts.expectJson)
   });
 }

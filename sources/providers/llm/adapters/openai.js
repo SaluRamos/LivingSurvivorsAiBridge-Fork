@@ -9,7 +9,7 @@ module.exports = {
   supportsVision: true,
   supportsGpu: false,
 
-  async complete({ config, systemPrompt, userPrompt, temperature = 0.85, maxTokens = 750, expectJson = false }) {
+  async complete({ config, systemPrompt, userPrompt, temperature = 0.85, maxTokens = 750, timeoutMs = 20000, expectJson = false }) {
     if (!config.openaiKey) throw new Error("Chave OpenAI não configurada.");
     const body = {
       model: config.openaiModel || "gpt-4o-mini",
@@ -29,7 +29,7 @@ module.exports = {
         "Content-Type": "application/json"
       },
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(20000)
+      signal: AbortSignal.timeout(timeoutMs)
     });
     if (!res.ok) throw new Error(`OpenAI (${res.status}): ${(await res.text()).slice(0, 140)}`);
     const json = await res.json();

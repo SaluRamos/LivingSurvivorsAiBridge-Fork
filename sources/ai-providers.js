@@ -329,6 +329,14 @@ function buildLanguageDirective(langCode, isClarice = false) {
 
 
 const {
+  stripThinkBlocks,
+  stripMarkdownCodeFences,
+  resolveLMStudioModel,
+  extractJsonObject,
+  resolveLlmParams
+} = require("./providers/llm/utils");
+
+const {
   TRUST_LEVELS,
   getTrustLevelInfo,
   FRIENDSHIP_LEVELS,
@@ -570,11 +578,9 @@ function parseAIResponse(text) {
       action: "NONE"
     };
   }
-  let clean = text.trim();
-  clean = clean.replace(/```json\s*/gi, "").replace(/```\s*$/g, "").trim();
-
-  try {
-    const data = JSON.parse(clean);
+  const clean = stripMarkdownCodeFences(stripThinkBlocks(text));
+  const data = extractJsonObject(clean);
+  if (data) {
     const td = clampTrustDelta(data.trustDelta);
     const offTopic = data.offTopic === true || td <= -5;
     const ackDead = data.parentsDeathAcknowledged === true;
@@ -607,7 +613,8 @@ function parseAIResponse(text) {
       parentsDeathAcknowledged: ackDead,
       action: (data.action || "NONE").toUpperCase()
     };
-  } catch (err) {
+  }
+  {
     const transcriptMatch = clean.match(/"playerTranscript"\s*:\s*"([^"\\]*(?:\\.[^"\\]*)*)"/i);
     const replyMatch = clean.match(/"reply"\s*:\s*"([^"\\]*(?:\\.[^"\\]*)*)"/i);
     const langMatch = clean.match(/"language"\s*:\s*"([^"]+)"/i);
@@ -755,17 +762,15 @@ async function callGemini(config, survivor, message, history, questContext) {
           model: model,
           messages: [{ role: "user", content: prompt }],
           temperature: 0.85,
-          max_tokens: 450,
+          max_tokens: 1200,
           stream: false
         }),
-        signal: AbortSignal.timeout(15000)
+        signal: AbortSignal.timeout(45000)
       });
       if (res.ok) {
         const json = await res.json();
-        const rawText = stripThinkBlocks(json.choices?.[0]?.message?.content);
-        const match = rawText.match(/\{[\s\S]*\}/);
-        if (match) {
-          const parsed = JSON.parse(match[0]);
+        const parsed = extractJsonObject(json.choices?.[0]?.message?.content);
+        if (parsed) {
           const validIds = new Set([idA, idB]);
           const rawTurns = Array.isArray(parsed.turns) ? parsed.turns : [];
           const cleanTurns = [];
@@ -804,8 +809,13 @@ async function callGemini(config, survivor, message, history, questContext) {
     return { ok: false, reason: "lmstudio_unavailable" };
   }
 
+  const { maxTokens, temperature, timeoutMs } = resolveLlmParams(config, {
+    maxTokens: 1200,
+    temperature: 0.70,
+    timeoutMs: 18000
+  });
   const now = Date.now();
-  const deadline = now + 18000;
+  const deadline = now + Math.max(18000, timeoutMs);
   const activeModels = GEMINI_TEXT_MODELS.filter((m) => (llmModelCooldownUntil.get(m) || 0) <= now);
   const modelsToTry = activeModels.length > 0 ? activeModels : GEMINI_TEXT_MODELS;
 
@@ -821,7 +831,7 @@ async function callGemini(config, survivor, message, history, questContext) {
           systemInstruction: {
             parts: [{ text: systemPrompt }]
           },
-          generationConfig: buildGeminiGenerationConfig(model, 0.70)
+          generationConfig: buildGeminiGenerationConfig(model, temperature, maxTokens)
         };
 
         const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
@@ -884,11 +894,16 @@ async function callGroq(config, survivor, message, history, questContext) {
   }
   messages.push({ role: "user", content: message });
 
+  const { maxTokens, temperature, timeoutMs } = resolveLlmParams(config, {
+    maxTokens: 420,
+    temperature: 0.72,
+    timeoutMs: 12000
+  });
   const body = {
     model: "llama-3.3-70b-versatile",
     messages: messages,
-    temperature: 0.72,
-    max_tokens: 420,
+    temperature,
+    max_tokens: maxTokens,
     response_format: { type: "json_object" }
   };
 
@@ -899,7 +914,7 @@ async function callGroq(config, survivor, message, history, questContext) {
       "Content-Type": "application/json"
     },
     body: JSON.stringify(body),
-    signal: AbortSignal.timeout(12000)
+    signal: AbortSignal.timeout(timeoutMs)
   });
 
   if (!res.ok) {
@@ -930,19 +945,24 @@ async function callOllama(config, survivor, message, history, questContext) {
   }
   messages.push({ role: "user", content: message });
 
+  const { maxTokens, temperature, timeoutMs } = resolveLlmParams(config, {
+    maxTokens: 1800,
+    temperature: 0.72,
+    timeoutMs: 60000
+  });
   const body = {
     model: model,
     messages: messages,
     stream: false,
     format: "json",
-    options: { temperature: 0.72 }
+    options: { temperature, num_predict: maxTokens }
   };
 
   const res = await fetch(url, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
-    signal: AbortSignal.timeout(15000)
+    signal: AbortSignal.timeout(timeoutMs)
   });
 
   if (!res.ok) {
@@ -953,31 +973,6 @@ async function callOllama(config, survivor, message, history, questContext) {
   const json = await res.json();
   const rawText = json.message?.content;
   return parseAIResponse(rawText);
-}
-
-async function resolveLMStudioModel(baseUrl, configuredModel) {
-  const explicit = String(configuredModel || "").trim();
-  if (explicit && explicit.toLowerCase() !== "auto") {
-    return explicit;
-  }
-  try {
-    const res = await fetch(`${baseUrl}/v1/models`, {
-      method: "GET",
-      signal: AbortSignal.timeout(2500)
-    });
-    if (res.ok) {
-      const json = await res.json();
-      const models = Array.isArray(json?.data) ? json.data : [];
-      const chatModel = models.find((m) => m?.id && !String(m.id).toLowerCase().includes("embed"));
-      if (chatModel?.id) return chatModel.id;
-      if (models[0]?.id) return models[0].id;
-    }
-  } catch (e) {}
-  return "local-model";
-}
-
-function stripThinkBlocks(text) {
-  return String(text || "").replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
 }
 
 async function callLMStudio(config, survivor, message, history, questContext) {
@@ -1001,11 +996,16 @@ async function callLMStudio(config, survivor, message, history, questContext) {
   }
   messages.push({ role: "user", content: message });
 
+  const { maxTokens, temperature, timeoutMs } = resolveLlmParams(config, {
+    maxTokens: 1800,
+    temperature: 0.72,
+    timeoutMs: 60000
+  });
   const body = {
     model: model,
     messages: messages,
-    temperature: 0.72,
-    max_tokens: 420,
+    temperature,
+    max_tokens: maxTokens,
     stream: false
   };
 
@@ -1013,7 +1013,7 @@ async function callLMStudio(config, survivor, message, history, questContext) {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
-    signal: AbortSignal.timeout(25000)
+    signal: AbortSignal.timeout(timeoutMs)
   });
 
   if (!res.ok) {
@@ -1045,11 +1045,16 @@ async function callOpenAI(config, survivor, message, history, questContext) {
   }
   messages.push({ role: "user", content: message });
 
+  const { maxTokens, temperature, timeoutMs } = resolveLlmParams(config, {
+    maxTokens: 420,
+    temperature: 0.72,
+    timeoutMs: 12000
+  });
   const body = {
     model: "gpt-4o-mini",
     messages: messages,
-    temperature: 0.72,
-    max_tokens: 420,
+    temperature,
+    max_tokens: maxTokens,
     response_format: { type: "json_object" }
   };
 
@@ -1060,7 +1065,7 @@ async function callOpenAI(config, survivor, message, history, questContext) {
       "Content-Type": "application/json"
     },
     body: JSON.stringify(body),
-    signal: AbortSignal.timeout(12000)
+    signal: AbortSignal.timeout(timeoutMs)
   });
 
   if (!res.ok) {
@@ -1239,17 +1244,15 @@ Formato JSON obrigatório:
           model: model,
           messages: [{ role: "user", content: prompt }],
           temperature: 0.85,
-          max_tokens: 450,
+          max_tokens: 1200,
           stream: false
         }),
-        signal: AbortSignal.timeout(15000)
+        signal: AbortSignal.timeout(45000)
       });
       if (res.ok) {
         const json = await res.json();
-        const rawText = stripThinkBlocks(json.choices?.[0]?.message?.content);
-        const match = rawText.match(/\{[\s\S]*\}/);
-        if (match) {
-          const parsed = JSON.parse(match[0]);
+        const parsed = extractJsonObject(json.choices?.[0]?.message?.content);
+        if (parsed) {
           const validIds = new Set([idA, idB]);
           const rawTurns = Array.isArray(parsed.turns) ? parsed.turns : [];
           const cleanTurns = [];
@@ -1481,24 +1484,27 @@ REGRAS ESTRITAS:
       const rawBase = String(config.lmstudioUrl || "http://127.0.0.1:1234").trim();
       const baseUrl = rawBase.replace(/\/+$/, "").replace(/\/v1$/i, "");
       const model = await resolveLMStudioModel(baseUrl, config.lmstudioModel);
+      const { maxTokens, temperature, timeoutMs } = resolveLlmParams(config, {
+        maxTokens: 1200,
+        temperature: 0.85,
+        timeoutMs: 45000
+      });
       const res = await fetch(`${baseUrl}/v1/chat/completions`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           model: model,
           messages: [{ role: "user", content: prompt }],
-          temperature: 0.85,
-          max_tokens: 450,
+          temperature,
+          max_tokens: maxTokens,
           stream: false
         }),
-        signal: AbortSignal.timeout(15000)
+        signal: AbortSignal.timeout(timeoutMs)
       });
       if (res.ok) {
         const json = await res.json();
-        const rawText = stripThinkBlocks(json.choices?.[0]?.message?.content);
-        const match = rawText.match(/\{[\s\S]*\}/);
-        if (match) {
-          const parsed = JSON.parse(match[0]);
+        const parsed = extractJsonObject(json.choices?.[0]?.message?.content);
+        if (parsed) {
           const validIds = new Set([idA, idB]);
           const rawTurns = Array.isArray(parsed.turns) ? parsed.turns : [];
           const cleanTurns = [];

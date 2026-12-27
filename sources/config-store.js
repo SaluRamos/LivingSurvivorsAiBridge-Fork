@@ -26,6 +26,9 @@ let config = {
   lmstudioModel: "auto",
   lmstudioGpu: "app",
   lmstudioGgufPath: "",
+  llmMaxTokens: 1800,
+  llmTemperature: 0.8,
+  llmTimeoutSec: 60,
   kokoroGpu: "cpu",
   chatterboxGpu: "auto",
   qwen3Gpu: "auto",
@@ -33,6 +36,8 @@ let config = {
   kokoroUrl: "http://127.0.0.1:8880",
   chatterboxUrl: "http://127.0.0.1:8881",
   qwen3Url: "http://127.0.0.1:8882",
+  neuttsMiniUrl: "http://127.0.0.1:8883",
+  hfToken: "",
   voiceVolume: 1.5,
   port: 3000
 };
@@ -199,19 +204,24 @@ function getConfig() {
 
 const recentLogs = [];
 let nextLogId = 1;
-try {
-  if (!fs.existsSync(RESOURCES_DIR)) fs.mkdirSync(RESOURCES_DIR, { recursive: true });
-  fs.appendFileSync(LOG_FILE, `\n=== Sessão iniciada em ${new Date().toLocaleString("pt-BR")} ===\n`, "utf-8");
-} catch (e) {}
+const IS_TEST_ENV = Boolean(process.env.NODE_TEST_CONTEXT);
+if (!IS_TEST_ENV) {
+  try {
+    if (!fs.existsSync(RESOURCES_DIR)) fs.mkdirSync(RESOURCES_DIR, { recursive: true });
+    fs.appendFileSync(LOG_FILE, `\n=== Sessão iniciada em ${new Date().toLocaleString("pt-BR")} ===\n`, "utf-8");
+  } catch (e) {}
+}
 
 function addLog(type, message) {
   const timestamp = new Date().toLocaleTimeString("pt-BR");
   const entry = { id: nextLogId++, timestamp, type, message: String(message ?? "") };
   const line = `[${timestamp}] [${type}] ${entry.message}`;
   recentLogs.unshift(entry);
-  try {
-    fs.appendFileSync(LOG_FILE, line + "\n", "utf-8");
-  } catch (e) {}
+  if (!IS_TEST_ENV) {
+    try {
+      fs.appendFileSync(LOG_FILE, line + "\n", "utf-8");
+    } catch (e) {}
+  }
   console.log(line);
 }
 

@@ -77,6 +77,23 @@ const TTS_MODELS = {
       "Motor de voz ativo: Qwen3-TTS 0.6B (Portugues nativo).\n" +
       "Use pontuacao natural (..., !, ?) para expressao; NAO use tags entre colchetes como [laugh] ou [sigh]."
   },
+  "neutts-mini": {
+    id: "neutts-mini",
+    label: "NeuTTS Mini 1 (Local — CPU Leve, Multilíngue PT-BR)",
+    description: "Neuphonic NeuTTS Mini 1 (~80 MB) rodando localmente em CPU, 9 idiomas oficiais (en, fr, de, es, pt, it, ko, zh, ja — ja usa dicionario de 107 MB baixado automaticamente) e seed sempre aleatoria. O codigo de idioma NAO muda o sotaque (pt, pt-BR e pt-PT geram audio identico): o sotaque vem da voz (beatriz/rafael foram gravadas em pt_br).",
+    defaultUrl: "http://127.0.0.1:8883",
+    supportsGpu: false,
+    autoSetup: true,
+    configGpuKey: null,
+    languages: ["pt", "en-us", "en-gb", "es", "fr", "de", "it", "ja", "ko", "zh"],
+    tags: [
+      { tag: "...", description: "Hesitacao / respiracao natural" },
+      { tag: "!", description: "Enfase / urgencia" }
+    ],
+    llmTagInstructions:
+      "Motor de voz ativo: NeuTTS Mini 1 (Portugues nativo).\n" +
+      "Use pontuacao natural (..., !, ?) para expressao; NAO use tags entre colchetes como [laugh] ou [sigh]."
+  },
   gemini: {
     id: "gemini",
     label: "Google Gemini TTS (Nuvem)",

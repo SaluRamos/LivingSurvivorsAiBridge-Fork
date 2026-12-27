@@ -9,7 +9,7 @@ module.exports = {
   supportsVision: true,
   supportsGpu: false,
 
-  async complete({ config, systemPrompt, userPrompt, temperature = 0.85, maxTokens = 750, expectJson = false }) {
+  async complete({ config, systemPrompt, userPrompt, temperature = 0.85, maxTokens = 750, timeoutMs = 20000, expectJson = false }) {
     if (!config.geminiKey) throw new Error("Chave Gemini não configurada.");
     let lastErr = null;
     for (const model of GEMINI_TEXT_MODELS) {
@@ -25,7 +25,7 @@ module.exports = {
             contents: [{ role: "user", parts: [{ text: userPrompt }] }],
             generationConfig: genCfg
           }),
-          signal: AbortSignal.timeout(20000)
+          signal: AbortSignal.timeout(timeoutMs)
         });
         if (!res.ok) {
           const errTxt = (await res.text()).slice(0, 180);

@@ -131,7 +131,8 @@ Todo código novo ou refatorado neste projeto deve seguir os princípios **SOLID
 ## 9. Convenções de Validação & Git
 - Após editar arquivos JS: rodar `node --check <arquivo>`.
 - Após editar arquivos Python: rodar `python -m py_compile <arquivo>`.
-- Rodar testes automatizados: `npm test` (`node --test tests/*.test.js`).
+- Após editar arquivos Lua: rodar `luac -p <arquivo>` (usando `Lua 5.1.5` em `C:\Program Files (x86)\Lua\5.1\luac.exe`).
+- Rodar testes automatizados: `npm test` (`node --test --test-force-exit tests/*.test.js`), que inclui validação de sintaxe de todos os `.lua` do `LivingSurvivorsAI-Fork` (`tests/lua-syntax.test.js`).
 - Nunca commitar chaves pessoais, dados locais ou ambientes pesados (`resources/config.json`, `resources/generated-survivors.json`, `resources/character-memories.json`, `resources/pz-map-*.json`, `*-tts/.venv/`, `kokoro-tts/models/`, `*.onnx`, `*.bin`, `*.gguf`).
 
 ---
@@ -159,4 +160,4 @@ Caminho ativo carregado pelo Project Zomboid Build 42: `C:\Users\SaluC\Zomboid\m
 ### Protocolo IPC (arquivos em `mod_storage/livingsurvivorsai/`, `mod_storage/livingsurvivorsai_dev/` e `Lua/`)
 - **Bridge → Jogo:** `living_npc_roster.json` (lista compacta de NPCs com `id`, `fullname`, `gender`, `age`, `profession`, `town`, `street`, `x`, `y`, `z`, `freq`, `freqText`, `trust`, `friendship`, `romance`) e `living_ai_response.json` (`reply`, `action`, `trustDelta`, `friendshipDelta`, `romanceDelta`, `mood`, etc.).
 - **Jogo → Bridge:** `living_heartbeat.json` (`ts`, `inGame`), `living_ai_request.json` (fala/voz + `survivor` com os 3 status `0..1` + `history` + `questContext`) e `living_voice_cmd.json` (`START_RECORD` / `CANCEL_RECORD` / `STOP_AUDIO`).
-- **Limitação conhecida no Windows:** ao editar Lua, o `node --check` não se aplica e `luac` pode não estar instalado — validar a execução diretamente ao carregar o mod no Project Zomboid Build 42.
+- **Validação local no Windows:** `luac` (Lua `5.1.5`, mesma base do Kahlua do PZ) está instalado em `C:\Program Files (x86)\Lua\5.1\luac.exe`. Sempre rodar `luac -p <arquivo>` ou `npm test` (`tests/lua-syntax.test.js`) após editar arquivos Lua; erros de API Java do PZ (como assinaturas incompatíveis no B42) ainda precisam ser validados ao carregar o mod no jogo.

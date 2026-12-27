@@ -1,10 +1,9 @@
 /**
  * Living Survivors AI - audio-io.js
- * Captura nativa multi-microfone simultanea (Windows winmm.dll waveIn 16kHz 16-bit Mono),
- * pre-amplificacao automatica de microfone baixo (DC-cut + High-Pass 90Hz + Auto-Gain),
- * reproducao assincrona de arquivos .wav (System.Media.SoundPlayer) e
- * fallback local de voz feminina PT-BR (System.Speech Maria Desktop),
- * sem exigir instalacao de ffmpeg, Python ou modulos C++ externos.
+ * Captura nativa Windows winmm.dll waveIn (16kHz 16-bit Mono) com:
+ *   - Escuta contínua por atividade de voz (VAD) + corte automático após 3s de silêncio;
+ *   - Pausa automática durante reprodução TTS para não captar a voz do próprio NPC;
+ *   - Gravação manual start/stop, reprodução WAV (SoundPlayer) e síntese SAPI local.
  */
 
 const { spawn } = require("child_process");
@@ -20,6 +19,7 @@ Add-Type -AssemblyName System.Speech
 $csharp = @"
 using System;
 using System.IO;
+using System.Text;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 
@@ -77,17 +77,45 @@ public static class WinAudioRecorder {
     private static IntPtr[] dataPtrs = null;
     private static MemoryStream pcmStream = null;
     private static volatile bool isRecording = false;
+    private static volatile bool vadMode = false;
+    private static volatile bool vadPaused = false;
     private static volatile int maxPeak = 0;
     private static string targetWavPath = "";
+    private static string vadOutputDir = "";
+    private static int vadSilenceTargetMs = 3000;
+    private static int vadSeq = 0;
+    private static bool vadInSpeech = false;
+    private static int vadSpeechChunks = 0;
+    private static int vadConsecutiveAbove = 0;
+    private static int vadSilenceAccumMs = 0;
+    private static int vadTotalAccumMs = 0;
+    private static int vadUtterancePeak = 0;
+    private static double vadNoiseRms = 90.0;
+    private static Queue<byte[]> vadPreRoll = new Queue<byte[]>();
+    private static MemoryStream vadStream = null;
+
     private static string activeDeviceName = "Padrao do Windows";
     private static WaveInProc callbackKeepAlive = null;
     private static readonly object syncLock = new object();
+    private static readonly object stdoutLock = new object();
 
     private const uint WAVE_MAPPER = 0xFFFFFFFF;
     private const uint CALLBACK_FUNCTION = 0x00030000;
     private const uint WIM_DATA = 0x3C0;
-    private const int BUF_COUNT = 6;
+    private const int BUF_COUNT = 8;
     private const int BUF_BYTES = 6400; // 200ms @ 16kHz 16-bit mono
+
+    public static void WriteStdout(string jsonLine) {
+        lock (stdoutLock) {
+            Console.Out.WriteLine(jsonLine);
+            Console.Out.Flush();
+        }
+    }
+
+    private static string EscapeJson(string s) {
+        if (string.IsNullOrEmpty(s)) return "";
+        return s.Replace("\\\\", "\\\\\\\\").Replace("\\"", "\\\\\\"").Replace("\\r", "").Replace("\\n", " ");
+    }
 
     public static string GetDeviceName(uint devId) {
         if (devId == WAVE_MAPPER) return "Windows Default Mapper";
@@ -111,20 +139,170 @@ public static class WinAudioRecorder {
         return string.Join(" | ", names.ToArray());
     }
 
+    private static void WriteWavFile(string outPath, byte[] pcmBytes) {
+        using (FileStream fs = new FileStream(outPath, FileMode.Create, FileAccess.Write))
+        using (BinaryWriter bw = new BinaryWriter(fs)) {
+            int dataLen = pcmBytes.Length;
+            bw.Write(Encoding.ASCII.GetBytes("RIFF"));
+            bw.Write(36 + dataLen);
+            bw.Write(Encoding.ASCII.GetBytes("WAVEfmt "));
+            bw.Write(16);
+            bw.Write((ushort)1);
+            bw.Write((ushort)1);
+            bw.Write((uint)16000);
+            bw.Write((uint)32000);
+            bw.Write((ushort)2);
+            bw.Write((ushort)16);
+            bw.Write(Encoding.ASCII.GetBytes("data"));
+            bw.Write(dataLen);
+            bw.Write(pcmBytes);
+        }
+    }
+
+    private static void ResetVadUtteranceState() {
+        vadInSpeech = false;
+        vadSpeechChunks = 0;
+        vadConsecutiveAbove = 0;
+        vadSilenceAccumMs = 0;
+        vadTotalAccumMs = 0;
+        vadUtterancePeak = 0;
+        vadPreRoll.Clear();
+        if (vadStream != null) {
+            vadStream.Dispose();
+            vadStream = null;
+        }
+    }
+
+    private static void ProcessVadChunk(byte[] chunk) {
+        if (vadPaused || chunk == null || chunk.Length < 4) {
+            if (vadInSpeech || vadPreRoll.Count > 0) {
+                ResetVadUtteranceState();
+            }
+            return;
+        }
+
+        int chunkPeak = 0;
+        long sumSq = 0;
+        int sampleCount = chunk.Length / 2;
+        for (int i = 0; i + 1 < chunk.Length; i += 2) {
+            short s = (short)(chunk[i] | (chunk[i + 1] << 8));
+            int abs = s == short.MinValue ? 32767 : Math.Abs((int)s);
+            if (abs > chunkPeak) chunkPeak = abs;
+            sumSq += (long)abs * (long)abs;
+        }
+        double chunkRms = sampleCount > 0 ? Math.Sqrt((double)sumSq / sampleCount) : 0.0;
+        int chunkMs = Math.Max(20, (chunk.Length * 1000) / 32000);
+
+        double rmsThreshold = Math.Max(190.0, vadNoiseRms * 2.6);
+        double peakThreshold = Math.Max(600.0, vadNoiseRms * 4.5);
+        bool isSpeechChunk = (chunkRms >= rmsThreshold && chunkPeak >= peakThreshold);
+
+        if (!vadInSpeech) {
+            if (!isSpeechChunk) {
+                vadConsecutiveAbove = 0;
+                vadNoiseRms = Math.Max(45.0, Math.Min(420.0, vadNoiseRms * 0.94 + chunkRms * 0.06));
+                vadPreRoll.Enqueue(chunk);
+                while (vadPreRoll.Count > 3) vadPreRoll.Dequeue();
+                return;
+            }
+
+            vadConsecutiveAbove++;
+            bool strongOnset = (chunkRms >= rmsThreshold * 1.35 && chunkPeak >= peakThreshold * 1.25);
+            if (vadConsecutiveAbove < 2 && !strongOnset) {
+                vadPreRoll.Enqueue(chunk);
+                while (vadPreRoll.Count > 3) vadPreRoll.Dequeue();
+                return;
+            }
+
+            vadInSpeech = true;
+            vadSpeechChunks = vadConsecutiveAbove;
+            vadSilenceAccumMs = 0;
+            vadTotalAccumMs = 0;
+            vadUtterancePeak = chunkPeak;
+            vadStream = new MemoryStream();
+            while (vadPreRoll.Count > 0) {
+                byte[] pre = vadPreRoll.Dequeue();
+                vadStream.Write(pre, 0, pre.Length);
+                vadTotalAccumMs += (pre.Length * 1000) / 32000;
+            }
+            vadStream.Write(chunk, 0, chunk.Length);
+            vadTotalAccumMs += chunkMs;
+            WriteStdout("{\\"event\\":\\"vad_speech_start\\",\\"peak\\":" + chunkPeak + "}");
+            return;
+        }
+
+        // Ja estamos gravando uma fala em andamento
+        vadStream.Write(chunk, 0, chunk.Length);
+        vadTotalAccumMs += chunkMs;
+        if (chunkPeak > vadUtterancePeak) vadUtterancePeak = chunkPeak;
+
+        if (isSpeechChunk) {
+            vadSpeechChunks++;
+            vadSilenceAccumMs = 0;
+        } else {
+            vadSilenceAccumMs += chunkMs;
+        }
+
+        // Finaliza ao completar 3s (vadSilenceTargetMs) de silencio apos falar, ou teto de 25s
+        if (vadSilenceAccumMs >= vadSilenceTargetMs || vadTotalAccumMs >= 25000) {
+            int recordedSpeechChunks = vadSpeechChunks;
+            int peak = vadUtterancePeak;
+            int silenceTailToTrimBytes = 0;
+            if (vadSilenceAccumMs > 500) {
+                int trimMs = vadSilenceAccumMs - 500;
+                silenceTailToTrimBytes = (trimMs * 32000) / 1000;
+                silenceTailToTrimBytes -= (silenceTailToTrimBytes % 2);
+            }
+            byte[] rawBytes = vadStream.ToArray();
+            ResetVadUtteranceState();
+
+            // Exige ao menos ~400ms de voz ativa real para evitar cliques isolados de teclado/mouse
+            if (recordedSpeechChunks < 2 || rawBytes.Length < 9600) {
+                return;
+            }
+
+            int finalLen = rawBytes.Length;
+            if (silenceTailToTrimBytes > 0 && finalLen - silenceTailToTrimBytes >= 9600) {
+                finalLen -= silenceTailToTrimBytes;
+            }
+            byte[] finalPcm = rawBytes;
+            if (finalLen < rawBytes.Length) {
+                finalPcm = new byte[finalLen];
+                Buffer.BlockCopy(rawBytes, 0, finalPcm, 0, finalLen);
+            }
+
+            string outFile = Path.Combine(vadOutputDir, "vad_utterance_" + (++vadSeq) + ".wav");
+            try {
+                WriteWavFile(outFile, finalPcm);
+                WriteStdout(
+                    "{\\"event\\":\\"vad_utterance\\",\\"file\\":\\"" + EscapeJson(outFile) +
+                    "\\",\\"bytes\\":" + finalPcm.Length +
+                    ",\\"peak\\":" + peak + "}"
+                );
+            } catch (Exception ex) {
+                WriteStdout("{\\"event\\":\\"vad_error\\",\\"error\\":\\"" + EscapeJson(ex.Message) + "\\"}");
+            }
+        }
+    }
+
     private static void OnWaveIn(IntPtr hwi, uint uMsg, IntPtr dwInstance, IntPtr dwParam1, IntPtr dwParam2) {
         if (uMsg != WIM_DATA || dwParam1 == IntPtr.Zero) return;
         lock (syncLock) {
-            if (pcmStream == null) return;
+            if (!isRecording || hWaveIn == IntPtr.Zero) return;
             WAVEHDR hdr = (WAVEHDR)Marshal.PtrToStructure(dwParam1, typeof(WAVEHDR));
             if (hdr.dwBytesRecorded > 0 && hdr.lpData != IntPtr.Zero) {
                 byte[] chunk = new byte[hdr.dwBytesRecorded];
                 Marshal.Copy(hdr.lpData, chunk, 0, (int)hdr.dwBytesRecorded);
-                pcmStream.Write(chunk, 0, chunk.Length);
 
-                for (int i = 0; i + 1 < chunk.Length; i += 2) {
-                    short s = (short)(chunk[i] | (chunk[i + 1] << 8));
-                    int abs = s == short.MinValue ? 32767 : Math.Abs((int)s);
-                    if (abs > maxPeak) maxPeak = abs;
+                if (vadMode) {
+                    ProcessVadChunk(chunk);
+                } else if (pcmStream != null) {
+                    pcmStream.Write(chunk, 0, chunk.Length);
+                    for (int i = 0; i + 1 < chunk.Length; i += 2) {
+                        short s = (short)(chunk[i] | (chunk[i + 1] << 8));
+                        int abs = s == short.MinValue ? 32767 : Math.Abs((int)s);
+                        if (abs > maxPeak) maxPeak = abs;
+                    }
                 }
             }
             if (isRecording && hWaveIn != IntPtr.Zero) {
@@ -133,64 +311,93 @@ public static class WinAudioRecorder {
         }
     }
 
-    public static string StartRecording(string outPath) {
-        StopRecording();
+    private static string OpenWaveInDevice() {
         int devs = waveInGetNumDevs();
         if (devs <= 0) {
             return "ERR:Nenhum microfone detectado no Windows.";
         }
+        callbackKeepAlive = new WaveInProc(OnWaveIn);
 
+        WAVEFORMATEX fmt = new WAVEFORMATEX();
+        fmt.wFormatTag = 1; // PCM
+        fmt.nChannels = 1;
+        fmt.nSamplesPerSec = 16000;
+        fmt.wBitsPerSample = 16;
+        fmt.nBlockAlign = 2;
+        fmt.nAvgBytesPerSec = 32000;
+        fmt.cbSize = 0;
+
+        activeDeviceName = "Padrao do Windows (WAVE_MAPPER)";
+        int rc = waveInOpen(out hWaveIn, WAVE_MAPPER, ref fmt, callbackKeepAlive, IntPtr.Zero, CALLBACK_FUNCTION);
+        if (rc != 0 || hWaveIn == IntPtr.Zero) {
+            activeDeviceName = GetDeviceName(0);
+            rc = waveInOpen(out hWaveIn, 0, ref fmt, callbackKeepAlive, IntPtr.Zero, CALLBACK_FUNCTION);
+        }
+        if (rc != 0 || hWaveIn == IntPtr.Zero) {
+            hWaveIn = IntPtr.Zero;
+            return "ERR:Falha ao abrir microfone (winmm code " + rc + "). Verifique permissoes de microfone no Windows.";
+        }
+
+        hdrPtrs = new IntPtr[BUF_COUNT];
+        dataPtrs = new IntPtr[BUF_COUNT];
+        int hdrSize = Marshal.SizeOf(typeof(WAVEHDR));
+
+        for (int i = 0; i < BUF_COUNT; i++) {
+            dataPtrs[i] = Marshal.AllocHGlobal(BUF_BYTES);
+            WAVEHDR hdr = new WAVEHDR();
+            hdr.lpData = dataPtrs[i];
+            hdr.dwBufferLength = (uint)BUF_BYTES;
+            hdrPtrs[i] = Marshal.AllocHGlobal(hdrSize);
+            Marshal.StructureToPtr(hdr, hdrPtrs[i], false);
+            waveInPrepareHeader(hWaveIn, hdrPtrs[i], hdrSize);
+            waveInAddBuffer(hWaveIn, hdrPtrs[i], hdrSize);
+        }
+
+        isRecording = true;
+        int st = waveInStart(hWaveIn);
+        if (st != 0) {
+            isRecording = false;
+            return "ERR:Falha ao iniciar captura de audio (code " + st + ").";
+        }
+        return "OK:" + devs;
+    }
+
+    public static string StartVad(string outDir, int silenceMs) {
         lock (syncLock) {
+            if (isRecording && vadMode && hWaveIn != IntPtr.Zero) {
+                vadSilenceTargetMs = silenceMs > 500 ? silenceMs : 3000;
+                return "OK:ALREADY_ACTIVE";
+            }
+        }
+        StopRecording();
+        lock (syncLock) {
+            vadMode = true;
+            vadPaused = false;
+            vadOutputDir = outDir;
+            vadSilenceTargetMs = silenceMs > 500 ? silenceMs : 3000;
+            ResetVadUtteranceState();
+            return OpenWaveInDevice();
+        }
+    }
+
+    public static void SetVadPaused(bool paused) {
+        lock (syncLock) {
+            vadPaused = paused;
+            if (paused) {
+                ResetVadUtteranceState();
+            }
+        }
+    }
+
+    public static string StartRecording(string outPath) {
+        StopRecording();
+        lock (syncLock) {
+            vadMode = false;
+            vadPaused = false;
             targetWavPath = outPath;
             pcmStream = new MemoryStream();
             maxPeak = 0;
-            callbackKeepAlive = new WaveInProc(OnWaveIn);
-
-            WAVEFORMATEX fmt = new WAVEFORMATEX();
-            fmt.wFormatTag = 1; // PCM
-            fmt.nChannels = 1;
-            fmt.nSamplesPerSec = 16000;
-            fmt.wBitsPerSample = 16;
-            fmt.nBlockAlign = 2;
-            fmt.nAvgBytesPerSec = 32000;
-            fmt.cbSize = 0;
-
-            // Usa WAVE_MAPPER (Dispositivo Padrao do Windows - exatamente o mesmo do Gravador de Voz do Windows)
-            activeDeviceName = "Padrao do Windows (WAVE_MAPPER)";
-            int rc = waveInOpen(out hWaveIn, WAVE_MAPPER, ref fmt, callbackKeepAlive, IntPtr.Zero, CALLBACK_FUNCTION);
-            if (rc != 0 || hWaveIn == IntPtr.Zero) {
-                // Se WAVE_MAPPER falhar, tenta o dispositivo 0
-                activeDeviceName = GetDeviceName(0);
-                rc = waveInOpen(out hWaveIn, 0, ref fmt, callbackKeepAlive, IntPtr.Zero, CALLBACK_FUNCTION);
-            }
-
-            if (rc != 0 || hWaveIn == IntPtr.Zero) {
-                hWaveIn = IntPtr.Zero;
-                return "ERR:Falha ao abrir microfone (winmm code " + rc + "). Verifique permissoes de microfone no Windows.";
-            }
-
-            hdrPtrs = new IntPtr[BUF_COUNT];
-            dataPtrs = new IntPtr[BUF_COUNT];
-            int hdrSize = Marshal.SizeOf(typeof(WAVEHDR));
-
-            for (int i = 0; i < BUF_COUNT; i++) {
-                dataPtrs[i] = Marshal.AllocHGlobal(BUF_BYTES);
-                WAVEHDR hdr = new WAVEHDR();
-                hdr.lpData = dataPtrs[i];
-                hdr.dwBufferLength = (uint)BUF_BYTES;
-                hdrPtrs[i] = Marshal.AllocHGlobal(hdrSize);
-                Marshal.StructureToPtr(hdr, hdrPtrs[i], false);
-                waveInPrepareHeader(hWaveIn, hdrPtrs[i], hdrSize);
-                waveInAddBuffer(hWaveIn, hdrPtrs[i], hdrSize);
-            }
-
-            isRecording = true;
-            int st = waveInStart(hWaveIn);
-            if (st != 0) {
-                isRecording = false;
-                return "ERR:Falha ao iniciar captura de audio (code " + st + ").";
-            }
-            return "OK:" + devs;
+            return OpenWaveInDevice();
         }
     }
 
@@ -199,16 +406,18 @@ public static class WinAudioRecorder {
         int peak = 0;
         string outPath = "";
         string devName = activeDeviceName;
+        bool wasVad = false;
 
         lock (syncLock) {
             if (hWaveIn == IntPtr.Zero) {
                 return "IDLE";
             }
+            wasVad = vadMode;
             isRecording = false;
+            vadMode = false;
             outPath = targetWavPath;
         }
 
-        // waveInReset devolve buffers pendentes via callback antes de fechar
         waveInReset(hWaveIn);
 
         lock (syncLock) {
@@ -230,6 +439,8 @@ public static class WinAudioRecorder {
             waveInClose(hWaveIn);
             hWaveIn = IntPtr.Zero;
 
+            ResetVadUtteranceState();
+
             if (pcmStream != null) {
                 pcmBytes = pcmStream.ToArray();
                 pcmStream.Dispose();
@@ -238,26 +449,13 @@ public static class WinAudioRecorder {
             peak = maxPeak;
         }
 
-        if (pcmBytes == null) pcmBytes = new byte[0];
+        if (wasVad) {
+            return "OK:0:0:0:" + devName;
+        }
 
+        if (pcmBytes == null) pcmBytes = new byte[0];
         if (!string.IsNullOrEmpty(outPath)) {
-            using (FileStream fs = new FileStream(outPath, FileMode.Create, FileAccess.Write))
-            using (BinaryWriter bw = new BinaryWriter(fs)) {
-                int dataLen = pcmBytes.Length;
-                bw.Write(System.Text.Encoding.ASCII.GetBytes("RIFF"));
-                bw.Write(36 + dataLen);
-                bw.Write(System.Text.Encoding.ASCII.GetBytes("WAVEfmt "));
-                bw.Write(16);
-                bw.Write((ushort)1);
-                bw.Write((ushort)1);
-                bw.Write((uint)16000);
-                bw.Write((uint)32000);
-                bw.Write((ushort)2);
-                bw.Write((ushort)16);
-                bw.Write(System.Text.Encoding.ASCII.GetBytes("data"));
-                bw.Write(dataLen);
-                bw.Write(pcmBytes);
-            }
+            WriteWavFile(outPath, pcmBytes);
         }
 
         return "OK:" + pcmBytes.Length + ":" + peak + ":0:" + devName;
@@ -278,7 +476,7 @@ try {
     }
 } catch {}
 
-Write-Output '{"id":"init","ok":true,"ready":true}'
+[WinAudioRecorder]::WriteStdout('{"id":"init","ok":true,"ready":true}')
 
 while (($line = [Console]::In.ReadLine()) -ne $null) {
     if ([string]::IsNullOrWhiteSpace($line)) { continue }
@@ -288,16 +486,37 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
         $id = [string]$req.id
         $cmd = [string]$req.cmd
 
-        if ($cmd -eq "start_rec") {
+        if ($cmd -eq "start_vad") {
+            $silMs = if ($null -ne $req.silenceMs) { [int]$req.silenceMs } else { 3000 }
+            $res = [WinAudioRecorder]::StartVad([string]$req.dir, $silMs)
+            if ($res.StartsWith("OK:")) {
+                $resp = @{ id = $id; ok = $true; status = $res } | ConvertTo-Json -Compress
+                [WinAudioRecorder]::WriteStdout($resp)
+            } else {
+                $resp = @{ id = $id; ok = $false; error = $res } | ConvertTo-Json -Compress
+                [WinAudioRecorder]::WriteStdout($resp)
+            }
+        }
+        elseif ($cmd -eq "stop_vad") {
+            $res = [WinAudioRecorder]::StopRecording()
+            $resp = @{ id = $id; ok = $true; status = $res } | ConvertTo-Json -Compress
+            [WinAudioRecorder]::WriteStdout($resp)
+        }
+        elseif ($cmd -eq "pause_vad") {
+            [WinAudioRecorder]::SetVadPaused([bool]$req.paused)
+            $resp = @{ id = $id; ok = $true } | ConvertTo-Json -Compress
+            [WinAudioRecorder]::WriteStdout($resp)
+        }
+        elseif ($cmd -eq "start_rec") {
             $res = [WinAudioRecorder]::StartRecording([string]$req.file)
             if ($res.StartsWith("OK:")) {
                 $parts = $res.Split(":")
                 $opened = [int]$parts[1]
                 $resp = @{ id = $id; ok = $true; opened = $opened; status = $res } | ConvertTo-Json -Compress
-                Write-Output $resp
+                [WinAudioRecorder]::WriteStdout($resp)
             } else {
                 $resp = @{ id = $id; ok = $false; error = $res } | ConvertTo-Json -Compress
-                Write-Output $resp
+                [WinAudioRecorder]::WriteStdout($resp)
             }
         }
         elseif ($cmd -eq "stop_rec") {
@@ -309,10 +528,10 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
                 $rms = [int]$parts[3]
                 $devName = if ($parts.Length -ge 5) { $parts[4] } else { "Padrao" }
                 $resp = @{ id = $id; ok = $true; bytes = $bytes; peak = $peak; rms = $rms; deviceName = $devName } | ConvertTo-Json -Compress
-                Write-Output $resp
+                [WinAudioRecorder]::WriteStdout($resp)
             } else {
                 $resp = @{ id = $id; ok = $false; error = $res } | ConvertTo-Json -Compress
-                Write-Output $resp
+                [WinAudioRecorder]::WriteStdout($resp)
             }
         }
         elseif ($cmd -eq "play_wav") {
@@ -321,12 +540,12 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
             $player.Load()
             $player.Play()
             $resp = @{ id = $id; ok = $true } | ConvertTo-Json -Compress
-            Write-Output $resp
+            [WinAudioRecorder]::WriteStdout($resp)
         }
         elseif ($cmd -eq "stop_play") {
             try { $player.Stop() } catch {}
             $resp = @{ id = $id; ok = $true } | ConvertTo-Json -Compress
-            Write-Output $resp
+            [WinAudioRecorder]::WriteStdout($resp)
         }
         elseif ($cmd -eq "sapi_tts") {
             $outFile = [string]$req.file
@@ -340,27 +559,21 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
             [System.IO.File]::WriteAllBytes($outFile, $ms.ToArray())
             $ms.Dispose()
             $resp = @{ id = $id; ok = $true } | ConvertTo-Json -Compress
-            Write-Output $resp
+            [WinAudioRecorder]::WriteStdout($resp)
         }
         elseif ($cmd -eq "ping") {
             $devs = [WinAudioRecorder]::waveInGetNumDevs()
             $summary = [WinAudioRecorder]::ListDevicesSummary()
             $resp = @{ id = $id; ok = $true; micDevices = $devs; micSummary = $summary } | ConvertTo-Json -Compress
-            Write-Output $resp
+            [WinAudioRecorder]::WriteStdout($resp)
         }
     } catch {
         $errResp = @{ id = $id; ok = $false; error = $_.Exception.Message } | ConvertTo-Json -Compress
-        Write-Output $errResp
+        [WinAudioRecorder]::WriteStdout($errResp)
     }
 }
 `;
 
-/**
- * Normalizador inteligente e limpo de áudio de microfone:
- * - Se o áudio já tem volume normal (pico >= 3500), NÃO mexe em nada (100% natural, sem distorção);
- * - Se o microfone capturou fala um pouco baixa (pico entre 30 e 3500), aplica ganho linear suave (máx 4.5x)
- *   sem filtros destrutivos ou compressão não-linear, mantendo os formantes da voz intactos para a IA!
- */
 function normalizeAudioIfQuiet(rawWavBuf) {
   if (!rawWavBuf || rawWavBuf.length <= 44) {
     return { wavBuffer: rawWavBuf, rawPeak: 0, boostedPeak: 0, appliedGain: 1.0 };
@@ -403,6 +616,22 @@ function normalizeAudioIfQuiet(rawWavBuf) {
   };
 }
 
+function estimateWavDurationMs(filePath) {
+  try {
+    const stat = fs.statSync(filePath);
+    if (!stat || stat.size <= 44) return 0;
+    const fd = fs.openSync(filePath, "r");
+    const hdr = Buffer.alloc(44);
+    fs.readSync(fd, hdr, 0, 44, 0);
+    fs.closeSync(fd);
+    const byteRate = hdr.readUInt32LE(28);
+    if (byteRate > 0) {
+      return Math.round(((stat.size - 44) / byteRate) * 1000);
+    }
+  } catch (e) {}
+  return 0;
+}
+
 const enhanceCapturedMicWav = normalizeAudioIfQuiet;
 
 class WindowsAudioIO {
@@ -419,6 +648,10 @@ class WindowsAudioIO {
     this.workerScriptPath = path.join(this.tempDir, "audio_worker.ps1");
     fs.writeFileSync(this.workerScriptPath, "\uFEFF" + PS_AUDIO_WORKER_SCRIPT, "utf8");
     this.isRecording = false;
+    this.isVadActive = false;
+    this.vadResumeTimer = null;
+    this.onVadSpeechStart = null;
+    this.onVadUtterance = null;
     this.currentCaptureFile = path.join(this.tempDir, "mic_capture.wav");
   }
 
@@ -456,7 +689,21 @@ class WindowsAudioIO {
               this.ready = true;
               clearTimeout(initTimeout);
               resolve();
-            } else if (this.pending.has(String(msg.id))) {
+            } else if (msg.event === "vad_speech_start") {
+              if (typeof this.onVadSpeechStart === "function") {
+                this.onVadSpeechStart(msg);
+              }
+            } else if (msg.event === "vad_utterance") {
+              if (typeof this.onVadUtterance === "function") {
+                const bytes = Number(msg.bytes || 0);
+                this.onVadUtterance({
+                  filePath: msg.file,
+                  bytes,
+                  durationSec: Math.round((bytes / 32000) * 100) / 100,
+                  peak: Number(msg.peak || 0)
+                });
+              }
+            } else if (msg.id !== undefined && this.pending.has(String(msg.id))) {
               const p = this.pending.get(String(msg.id));
               this.pending.delete(String(msg.id));
               clearTimeout(p.timer);
@@ -470,6 +717,7 @@ class WindowsAudioIO {
         this.proc = null;
         this.ready = false;
         this.isRecording = false;
+        this.isVadActive = false;
         for (const [, p] of this.pending) {
           clearTimeout(p.timer);
           p.resolve({ ok: false, error: "Audio worker encerrado." });
@@ -498,7 +746,37 @@ class WindowsAudioIO {
     });
   }
 
+  async startContinuousVad(silenceMs = 3000) {
+    if (this.isVadActive) return { ok: true, alreadyActive: true };
+    const res = await this.sendCommand("start_vad", { dir: this.tempDir, silenceMs }, 6000);
+    if (res.ok) {
+      this.isVadActive = true;
+      this.isRecording = false;
+    }
+    return res;
+  }
+
+  async stopContinuousVad() {
+    if (this.vadResumeTimer) {
+      clearTimeout(this.vadResumeTimer);
+      this.vadResumeTimer = null;
+    }
+    if (!this.isVadActive) return { ok: true };
+    this.isVadActive = false;
+    return this.sendCommand("stop_vad", {}, 5000);
+  }
+
+  async setVadPaused(paused) {
+    if (this.vadResumeTimer) {
+      clearTimeout(this.vadResumeTimer);
+      this.vadResumeTimer = null;
+    }
+    if (!this.isVadActive) return { ok: true };
+    return this.sendCommand("pause_vad", { paused: Boolean(paused) }, 3000);
+  }
+
   async startRecording() {
+    this.isVadActive = false;
     await this.stopPlayback();
     const res = await this.sendCommand("start_rec", { file: this.currentCaptureFile }, 6000);
     if (res.ok) {
@@ -514,7 +792,7 @@ class WindowsAudioIO {
       return res;
     }
     const bytes = Number(res.bytes || 0);
-    const durationSec = bytes / 32000; // 16000 Hz * 2 bytes
+    const durationSec = bytes / 32000;
     return {
       ok: true,
       filePath: this.currentCaptureFile,
@@ -537,10 +815,31 @@ class WindowsAudioIO {
     if (!fs.existsSync(filePath)) {
       return { ok: false, error: "Arquivo WAV nao encontrado." };
     }
-    return this.sendCommand("play_wav", { file: filePath }, 6000);
+    if (this.isVadActive) {
+      await this.setVadPaused(true);
+    }
+    const durationMs = estimateWavDurationMs(filePath);
+    const res = await this.sendCommand("play_wav", { file: filePath }, 6000);
+    if (this.isVadActive) {
+      const resumeDelay = Math.max(600, durationMs + 450);
+      this.vadResumeTimer = setTimeout(() => {
+        this.vadResumeTimer = null;
+        if (this.isVadActive) {
+          this.sendCommand("pause_vad", { paused: false }, 3000).catch(() => {});
+        }
+      }, resumeDelay);
+    }
+    return res;
   }
 
   async stopPlayback() {
+    if (this.vadResumeTimer) {
+      clearTimeout(this.vadResumeTimer);
+      this.vadResumeTimer = null;
+      if (this.isVadActive) {
+        this.sendCommand("pause_vad", { paused: false }, 3000).catch(() => {});
+      }
+    }
     return this.sendCommand("stop_play", {}, 3000);
   }
 
@@ -560,6 +859,7 @@ class WindowsAudioIO {
     return {
       ready: this.ready,
       isRecording: this.isRecording,
+      isVadActive: this.isVadActive,
       micDevices: res.ok ? Number(res.micDevices || 0) : 0,
       micSummary: res.ok ? String(res.micSummary || "") : ""
     };

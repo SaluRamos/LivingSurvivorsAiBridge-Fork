@@ -11,7 +11,7 @@ const { audioIO } = require("./audio-io");
 const lmGpu = require("./lmstudio-gpu");
 const { getConfig, addLog, loadGeneratedCharacters } = require("./config-store");
 const { getCandidateIpcDirs, isGameActive, syncNpcRosterToIpc, startIpcPolling } = require("./ipc-bridge");
-const { startKokoroServerIfInstalled, startChatterboxServerIfSelected, startQwen3ServerIfSelected } = require("./tts-servers");
+const { startKokoroServerIfInstalled, startChatterboxServerIfSelected, startQwen3ServerIfSelected, startNeuTtsMiniServerIfSelected } = require("./tts-servers");
 
 const handleSystemRoutes = require("./routes/system");
 const handleProviderRoutes = require("./routes/providers");
@@ -55,8 +55,17 @@ const server = http.createServer(async (req, res) => {
 
   const url = new URL(req.url, `http://${req.headers.host}`);
 
-  for (const handle of routeHandlers) {
-    if (await handle(req, res, url)) return;
+  try {
+    for (const handle of routeHandlers) {
+      if (await handle(req, res, url)) return;
+    }
+  } catch (err) {
+    addLog("ERRO", `Erro interno na rota ${req.method} ${url.pathname}: ${err?.message || err}`);
+    if (!res.headersSent) {
+      res.writeHead(500, { "Content-Type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify({ ok: false, error: err?.message || "Erro interno no servidor." }));
+    }
+    return;
   }
 
   const asset = STATIC_FILES[url.pathname];
@@ -98,6 +107,7 @@ server.listen(PORT, async () => {
   await startKokoroServerIfInstalled();
   await startChatterboxServerIfSelected();
   await startQwen3ServerIfSelected();
+  await startNeuTtsMiniServerIfSelected();
 
   const cur = getConfig();
   const usesLmStudio = cur.provider === "lmstudio" || cur.characterProvider === "lmstudio";

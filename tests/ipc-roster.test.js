@@ -1,8 +1,16 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 
-const { buildRosterPayload } = require("../sources/ipc-bridge");
+const { buildRosterPayload, getIpcStatus } = require("../sources/ipc-bridge");
 const { Character } = require("../sources/domain/Character");
+
+test("getIpcStatus returns valid IPC state including boolean zomboidProcAlive without ReferenceError", () => {
+  const st = getIpcStatus();
+  assert.equal(typeof st.zomboidDetected, "boolean");
+  assert.equal(typeof st.zomboidProcAlive, "boolean");
+  assert.equal(typeof st.activeIpcDir, "string");
+  assert.ok(Array.isArray(st.watchedIpcDirs));
+});
 
 test("buildRosterPayload converts Character records to compact IPC roster entries", () => {
   const input = [
@@ -47,6 +55,9 @@ test("buildRosterPayload converts Character records to compact IPC roster entrie
   assert.equal(first.trust, 0.72);
   assert.equal(first.friendship, 0.61);
   assert.equal(first.romance, 0.15);
+  assert.ok(typeof first.trustLabel === "string" && first.trustLabel.length > 0);
+  assert.ok(typeof first.friendshipLabel === "string" && first.friendshipLabel.length > 0);
+  assert.ok(typeof first.romanceLabel === "string" && first.romanceLabel.length > 0);
 
   assert.equal(second.id, "gen_minor");
   assert.equal(second.freq, 100300);
@@ -54,4 +65,5 @@ test("buildRosterPayload converts Character records to compact IPC roster entrie
   assert.equal(second.trust, 1.0, "1.05 must clamp to 1.00 (never 0.01)");
   assert.equal(second.friendship, 0.8, "legacy 80 must normalize to 0.80");
   assert.equal(second.romance, 0, "minor romance must stay locked at 0");
+  assert.equal(second.romanceLabel, "", "minor romanceLabel must be empty");
 });

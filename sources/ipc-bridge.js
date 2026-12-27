@@ -1,24 +1,36 @@
 /**
- * Living Survivors AI - ipc-bridge.js
- * Comunicação IPC com Project Zomboid Build 42 (heartbeat, comandos de voz e diálogos).
+ * Living Survivors AI - sources/ipc-bridge.js
+ * Comunicação IPC com Project Zomboid Build 42:
+ *   - Sincronização de roster (living_npc_roster.json) com rótulos dos enums do Bridge;
+ *   - Escuta contínua do microfone (VAD) quando em jogo: ao falar e ficar 3s em silêncio,
+ *     transcreve via STT, envia à LLM ativa do NPC, persiste deltas/memória, envia resposta
+ *     ao jogo (living_ai_response.json) e sintetiza a voz TTS.
  */
 
 const fs = require("fs");
 const path = require("path");
-const { generateDialogue, generateVoiceDialogue, generateSocialDialogue } = require("./ai-providers");
+const { exec } = require("child_process");
+const { generateCharacterChatReply } = require("./character-generator");
+const { transcribeWavBuffer } = require("./stt-engine");
 const { audioIO, enhanceCapturedMicWav } = require("./audio-io");
 const { speakElenaReply } = require("./voice-engine");
-const { getConfig, loadGeneratedCharacters, addLog } = require("./config-store");
+const {
+  getConfig,
+  loadGeneratedCharacters,
+  saveGeneratedCharacters,
+  getCharacterMemory,
+  updateCharacterMemory,
+  addLog
+} = require("./config-store");
 const { Character } = require("./domain/Character");
 
-// Localiza todos os diretorios IPC possiveis do Project Zomboid Build 42:
-// - B42 atual: Zomboid/mod_storage/livingsurvivorsai (Publico) e livingsurvivorsai_dev (ADM/DEV)
-// - B42 legado: Zomboid/Lua
 const IPC_REQ_NAME = "living_ai_request.json";
 const IPC_RES_NAME = "living_ai_response.json";
 const IPC_VOICE_NAME = "living_voice_cmd.json";
+const IPC_STATUS_UPDATE_NAME = "living_status_update.json";
 const IPC_HB_NAME = "living_heartbeat.json";
 const IPC_ROSTER_NAME = "living_npc_roster.json";
+const VAD_SILENCE_MS = 3000;
 
 function getZomboidRootDir() {
   const userProfile = process.env.USERPROFILE || process.env.HOME || "";
@@ -28,7 +40,7 @@ function getZomboidRootDir() {
 function getZomboidLuaDir() {
   const luaDir = path.join(getZomboidRootDir(), "Lua");
   if (!fs.existsSync(luaDir)) {
-    try { fs.mkdirSync(luaDir, { recursive: true }); } catch (e) { }
+    try { fs.mkdirSync(luaDir, { recursive: true }); } catch (e) {}
   }
   return luaDir;
 }
@@ -60,11 +72,9 @@ function getCandidateIpcDirs(forceRefresh = false) {
     }
   };
 
-  // Prioridade 1: Pastas oficiais do mod_storage (Project Zomboid Build 42 atual!)
   addDir(path.join(zomboidModStorageDir, "livingsurvivorsai"));
   addDir(path.join(zomboidModStorageDir, "livingsurvivorsai_dev"));
 
-  // Prioridade 2: Qualquer outra subpasta de mod_storage que contenha arquivos living_*
   try {
     if (fs.existsSync(zomboidModStorageDir)) {
       const entries = fs.readdirSync(zomboidModStorageDir, { withFileTypes: true });
@@ -80,17 +90,14 @@ function getCandidateIpcDirs(forceRefresh = false) {
         }
       }
     }
-  } catch (e) { }
+  } catch (e) {}
 
-  // Prioridade 3: Pasta legada Zomboid/Lua (compatibilidade com versoes anteriores da B42)
   addDir(zomboidLuaDir);
-
   if (dirs.length === 0) dirs.push(zomboidLuaDir);
   cachedCandidateDirs = dirs;
   return dirs;
 }
 
-// Leitura e escrita seguras contra travamento simultaneo (EBUSY / EPERM) no Windows
 function safeStatSync(filePath) {
   try {
     return fs.statSync(filePath);
@@ -104,7 +111,7 @@ function safeReadFileSync(filePath, retries = 3) {
     try {
       return fs.readFileSync(filePath, "utf-8");
     } catch (e) {
-      if (e && (e.code === "ENOENT")) return "";
+      if (e && e.code === "ENOENT") return "";
       if (i === retries - 1) return "";
     }
   }
@@ -131,7 +138,7 @@ function setActiveIpcDir(dir) {
   const norm = path.normalize(dir);
   if (norm.toLowerCase() !== String(activeIpcDir || "").toLowerCase()) {
     activeIpcDir = norm;
-    addLog("IPC", `Canal IPC ativo conectado automaticamente: ${activeIpcDir}`);
+    addLog("IPC", `Canal IPC ativo conectado: ${activeIpcDir}`);
   }
 }
 
@@ -144,117 +151,6 @@ function clearFileInAllCandidates(fileName) {
   }
 }
 
-// Buffer de logs recentes para a interface web
-
-// DETECÇÃO DE ATIVIDADE DO PROJECT ZOMBOID (CORTE AUTOMÁTICO DE ÁUDIO)
-// -------------------------------------------------------------
-let lastKnownHeartbeat = 0;
-let lastHeartbeatInGame = false;
-let isZomboidProcAlive = false;
-let isCheckingProc = false;
-let lastProcessCheckTime = 0;
-const { exec } = require("child_process");
-
-function checkZomboidProcessAsync() {
-  const now = Date.now();
-  if (isCheckingProc || now - lastProcessCheckTime < 10000) return;
-  lastProcessCheckTime = now;
-  isCheckingProc = true;
-  try {
-    const cp = exec('tasklist /FI "IMAGENAME eq ProjectZomboid64.exe" /NH', { timeout: 4000 }, (err, stdout) => {
-      isCheckingProc = false;
-      if (!err && stdout) {
-        isZomboidProcAlive = stdout.toLowerCase().includes("projectzomboid64");
-      } else {
-        isZomboidProcAlive = false;
-      }
-    });
-    if (cp) {
-      cp.on("error", () => { isCheckingProc = false; });
-    }
-  } catch (e) {
-    isCheckingProc = false;
-  }
-}
-
-function readZomboidHeartbeat() {
-  const dirs = getCandidateIpcDirs();
-  const now = Date.now();
-  let bestDir = null;
-  let bestMtime = 0;
-  let bestInGame = false;
-
-  for (const dir of dirs) {
-    const hbFile = path.join(dir, IPC_HB_NAME);
-    const stats = safeStatSync(hbFile);
-    if (!stats || stats.mtimeMs <= bestMtime) continue;
-
-    // Janela tolerante de 12s (evita falso-desconectado durante travadinhas ou autosave do PZ!)
-    if (now - stats.mtimeMs < 12000) {
-      const raw = safeReadFileSync(hbFile).trim();
-      if (raw) {
-        try {
-          const hb = JSON.parse(raw);
-          bestMtime = stats.mtimeMs;
-          bestDir = dir;
-          bestInGame = (hb && hb.inGame !== false);
-        } catch (e) { }
-      }
-    }
-  }
-
-  if (bestDir && bestInGame) {
-    setActiveIpcDir(bestDir);
-    lastKnownHeartbeat = bestMtime;
-    lastHeartbeatInGame = true;
-    return true;
-  }
-
-  lastHeartbeatInGame = false;
-  return false;
-}
-
-function isGameActive() {
-  checkZomboidProcessAsync();
-  const hasFreshHeartbeat = readZomboidHeartbeat();
-  if (hasFreshHeartbeat) {
-    return true;
-  }
-  return false;
-}
-
-// Watchdog de 1s: corte de audio se jogador sair do PZ + destravamento automatico de isProcessing
-let gamePreviouslyActive = false;
-let isProcessing = false;
-let processingStartedAt = 0;
-
-setInterval(async () => {
-  const active = isGameActive();
-
-  // Watchdog anti-travamento: se alguma requisicao ficar presa > 40s, destrava a fila automaticamente!
-  if (isProcessing && processingStartedAt > 0 && Date.now() - processingStartedAt > 40000) {
-    addLog("AVISO", "⚠️ Watchdog detectou requisição travada (>40s). Destravando fila IPC automaticamente!");
-    isProcessing = false;
-    processingStartedAt = 0;
-  }
-
-  if (gamePreviouslyActive && !active) {
-    addLog("SISTEMA", "🔌 Project Zomboid fechado/no menu. Áudio e pedidos interrompidos imediatamente.");
-    try { await audioIO.stopPlayback(); } catch (e) { }
-    try { await audioIO.cancelRecording(); } catch (e) { }
-    isProcessing = false;
-    processingStartedAt = 0;
-    clearFileInAllCandidates(IPC_REQ_NAME);
-    clearFileInAllCandidates(IPC_RES_NAME);
-  }
-  gamePreviouslyActive = active;
-}, 1000);
-
-// -------------------------------------------------------------
-// MOTOR DE COMUNICACAO IPC (Project Zomboid <-> Node.js)
-// -------------------------------------------------------------
-
-// Converte objeto em JSON 100% ASCII (\uXXXX para acentos), garantindo leitura perfeita no getFileReader do PZ Windows
 function toAsciiJson(obj) {
   const jsonStr = JSON.stringify(
     obj,
@@ -266,10 +162,310 @@ function toAsciiJson(obj) {
   });
 }
 
-// Limpa eventuais caracteres de substituicao (\uFFFD) vindos de historicos antigos
-function sanitizeInputString(str) {
-  if (typeof str !== "string") return "";
-  return str.replace(/\uFFFD+/g, "").trim();
+function sanitizeForPzFont(str) {
+  return String(str || "")
+    .replace(/[\u201C\u201D]/g, '"')
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/[\u2014\u2013]/g, "-")
+    .replace(/\u2026/g, "...")
+    .replace(/\uFFFD+/g, "")
+    .replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]|\uD83C[\uDF00-\uDFFF]|\uD83D[\uDC00-\uDE4F]/g, "")
+    .trim();
+}
+
+function extractQuickFacts(userMsg, existingFacts = []) {
+  const txt = String(userMsg || "").trim();
+  if (!txt) return [];
+  const lower = txt.toLowerCase();
+  const found = [];
+
+  const nameMatch = txt.match(/(?:meu nome [eé]|me chamo|pode me chamar de|eu sou (?:o|a)?)\s+([A-ZÀ-Ú][a-zà-ú]{1,20}(?:\s+[A-ZÀ-Ú][a-zà-ú]{1,20})?)/i);
+  if (nameMatch && nameMatch[1]) {
+    const cleanName = nameMatch[1].trim();
+    if (!/^(um|uma|de|do|da|aqui|agora|seu|sua)$/i.test(cleanName)) {
+      found.push(`O jogador disse que se chama ${cleanName}.`);
+    }
+  }
+  if (/\b(prometo|juro|te ajudo|vou te ajudar|pode contar comigo|vou voltar)\b/i.test(lower)) {
+    found.push(`O jogador fez uma promessa: "${txt.slice(0, 90)}"`);
+  }
+  if (/\b(toma|te dou|trouxe|dividir|divido)\b.{0,25}\b(comida|agua|água|remedio|remédio|curativo|arma|munição|municao|gasolina)\b/i.test(lower)) {
+    found.push(`O jogador ofereceu/dividiu suprimentos: "${txt.slice(0, 90)}"`);
+  }
+  if (/\b(vou te matar|atirar em voc[eê]|te roubar|cala a boca|idiota|babaca)\b/i.test(lower)) {
+    found.push(`O jogador foi hostil/ameaçador: "${txt.slice(0, 90)}"`);
+  }
+  if (/\b(amo voc[eê]|gosto de voc[eê]|me apaixonei|namora|beijar)\b/i.test(lower)) {
+    found.push(`O jogador demonstrou afeto romântico: "${txt.slice(0, 90)}"`);
+  }
+
+  const existingSet = new Set(existingFacts.map((f) => String(f).toLowerCase()));
+  return found.filter((f) => !existingSet.has(f.toLowerCase()));
+}
+
+let latestHeartbeatData = null;
+let isZomboidProcAlive = false;
+let isCheckingProc = false;
+let lastProcessCheckTime = 0;
+
+function checkZomboidProcessAsync() {
+  const now = Date.now();
+  if (isCheckingProc || now - lastProcessCheckTime < 10000) return;
+  lastProcessCheckTime = now;
+  isCheckingProc = true;
+  try {
+    const cp = exec('tasklist /FI "IMAGENAME eq ProjectZomboid64.exe" /NH', { timeout: 4000 }, (err, stdout) => {
+      isCheckingProc = false;
+      isZomboidProcAlive = Boolean(!err && stdout && stdout.toLowerCase().includes("projectzomboid64"));
+    });
+    if (cp) cp.on("error", () => { isCheckingProc = false; });
+  } catch (e) {
+    isCheckingProc = false;
+  }
+}
+
+function readZomboidHeartbeat() {
+  const dirs = getCandidateIpcDirs();
+  const now = Date.now();
+  let bestDir = null;
+  let bestMtime = 0;
+  let bestHb = null;
+
+  for (const dir of dirs) {
+    const hbFile = path.join(dir, IPC_HB_NAME);
+    const stats = safeStatSync(hbFile);
+    if (!stats || stats.mtimeMs <= bestMtime) continue;
+
+    if (now - stats.mtimeMs < 12000) {
+      const raw = safeReadFileSync(hbFile).trim();
+      if (raw) {
+        try {
+          const hb = JSON.parse(raw);
+          bestMtime = stats.mtimeMs;
+          bestDir = dir;
+          bestHb = hb;
+        } catch (e) {}
+      }
+    }
+  }
+
+  if (bestDir && bestHb && bestHb.inGame !== false) {
+    setActiveIpcDir(bestDir);
+    latestHeartbeatData = bestHb;
+    return true;
+  }
+
+  latestHeartbeatData = null;
+  return false;
+}
+
+function isGameActive() {
+  checkZomboidProcessAsync();
+  return readZomboidHeartbeat();
+}
+
+let gamePreviouslyActive = false;
+let isProcessing = false;
+let processingStartedAt = 0;
+
+function buildRosterPayload(characters) {
+  const list = Array.isArray(characters) ? characters : [];
+  const compact = list
+    .filter((c) => c && c.spawnLocation && Number.isFinite(Number(c.spawnLocation.x)) && Number.isFinite(Number(c.spawnLocation.y)))
+    .map((c, idx) => Character.fromJSON(c).toRosterEntry(idx));
+  return { updatedAt: new Date().toISOString(), npcs: compact };
+}
+
+function syncNpcRosterToIpc(characters) {
+  const payloadObj = buildRosterPayload(characters);
+  const payload = toAsciiJson(payloadObj);
+  const dirs = getCandidateIpcDirs(false);
+  for (const dir of dirs) {
+    try {
+      safeWriteFileSync(path.join(dir, IPC_ROSTER_NAME), payload);
+    } catch (e) {}
+  }
+  return payloadObj.npcs.length;
+}
+
+function resolveTargetCharacterRecord(targetRef) {
+  const list = loadGeneratedCharacters();
+  if (!Array.isArray(list) || list.length === 0) return { list: [], index: -1, record: null };
+
+  if (targetRef && (targetRef.id || targetRef.fullname)) {
+    const refId = String(targetRef.id || "").trim();
+    const refName = String(targetRef.fullname || "").trim().toLowerCase();
+    const idx = list.findIndex((c) =>
+      c && ((refId && c.id === refId) || (refName && String(c.fullname || "").toLowerCase() === refName))
+    );
+    if (idx >= 0) {
+      return { list, index: idx, record: list[idx] };
+    }
+  }
+  return { list, index: 0, record: list[0] };
+}
+
+async function runCharacterDialogueTurn({
+  targetRef,
+  playerText,
+  requestId = null,
+  resDir = null,
+  voiceReplyEnabled = true
+}) {
+  const config = getConfig();
+  const { list, index, record } = resolveTargetCharacterRecord(targetRef);
+  if (!record) {
+    addLog("AVISO", "Nenhum NPC cadastrado em generated-survivors.json para responder.");
+    return null;
+  }
+
+  const charEntity = Character.fromJSON(record);
+  const storedMem = getCharacterMemory(charEntity.id);
+  const history = Array.isArray(storedMem.history) ? storedMem.history.slice(-12) : [];
+  const facts = Array.isArray(storedMem.facts) ? storedMem.facts : [];
+
+  addLog(
+    "PZ",
+    `[VOZ -> ${charEntity.fullname}] [Conf ${charEntity.trust.toFixed(2)} | Amiz ${charEntity.friendship.toFixed(2)}]: "${playerText}"`
+  );
+  addLog("IA", `Processando resposta de ${charEntity.fullname} via [${String(config.provider || "lmstudio").toUpperCase()}]...`);
+
+  const tStart = Date.now();
+  const aiRes = await generateCharacterChatReply(config, charEntity.toJSON(), playerText, history, facts);
+  const llmSec = ((Date.now() - tStart) / 1000).toFixed(2);
+
+  const deltaOutcome = charEntity.applyDeltas(aiRes.deltas || {});
+  const updatedJson = charEntity.toJSON();
+  if (index >= 0 && index < list.length) {
+    list[index] = { ...list[index], trust: updatedJson.trust, friendship: updatedJson.friendship, romance: updatedJson.romance };
+    saveGeneratedCharacters(list);
+    syncNpcRosterToIpc(list);
+  }
+
+  const { trustDelta, friendshipDelta, romanceDelta } = deltaOutcome.deltas;
+  if (trustDelta || friendshipDelta || romanceDelta) {
+    addLog(
+      "IA",
+      `[STATUS ${charEntity.fullname}] Conf ${trustDelta >= 0 ? "+" : ""}${trustDelta.toFixed(2)} -> ${charEntity.trust.toFixed(2)} (${deltaOutcome.trustInfo.label}) | Amiz ${friendshipDelta >= 0 ? "+" : ""}${friendshipDelta.toFixed(2)} -> ${charEntity.friendship.toFixed(2)} (${deltaOutcome.friendshipInfo.label}) | Rom ${romanceDelta >= 0 ? "+" : ""}${romanceDelta.toFixed(2)} -> ${charEntity.romance.toFixed(2)}`
+    );
+  }
+
+  const newFacts = extractQuickFacts(playerText, facts);
+  updateCharacterMemory(charEntity.id, (cur) => {
+    cur.history.push({ role: "user", text: playerText, ts: new Date().toISOString() });
+    cur.history.push({ role: "model", text: aiRes.reply, ts: new Date().toISOString(), deltas: deltaOutcome.deltas });
+    if (cur.history.length > 40) cur.history = cur.history.slice(-40);
+    for (const nf of newFacts) cur.facts.push(nf);
+    if (cur.facts.length > 20) cur.facts = cur.facts.slice(-20);
+    return cur;
+  });
+
+  const cleanReply = sanitizeForPzFont(aiRes.reply || "...");
+  addLog("IA", `[${charEntity.fullname}] (${llmSec}s): "${cleanReply}"`);
+
+  const eventId = requestId || `vad_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+  const responsePayload = {
+    id: eventId,
+    eventId,
+    npcId: charEntity.id,
+    npcName: charEntity.fullname,
+    playerTranscript: sanitizeForPzFont(playerText),
+    reply: cleanReply,
+    trust: charEntity.trust,
+    friendship: charEntity.friendship,
+    romance: charEntity.romance,
+    trustLabel: deltaOutcome.trustInfo.label,
+    friendshipLabel: deltaOutcome.friendshipInfo.label,
+    romanceLabel: deltaOutcome.romanceInfo.disabled ? "" : deltaOutcome.romanceInfo.label,
+    trustDelta,
+    friendshipDelta,
+    romanceDelta,
+    voicePlayed: voiceReplyEnabled,
+    timestamp: Date.now()
+  };
+
+  const outDir = resDir || activeIpcDir;
+  safeWriteFileSync(path.join(outDir, IPC_RES_NAME), toAsciiJson(responsePayload));
+
+  if (voiceReplyEnabled && cleanReply) {
+    try {
+      const ctx = { communicationMode: "FACE_TO_FACE", selectedLanguage: "PT" };
+      const vRes = await speakElenaReply(
+        config,
+        cleanReply,
+        ctx,
+        addLog,
+        {
+          kokoroVoice: record.kokoroVoice || charEntity.kokoroVoice,
+          kokoroLang: record.lang || "pt-br",
+          pitchFactor: record.pitchFactor || charEntity.pitchFactor,
+          kokoroSpeed: record.speed || 1.0
+        },
+        record
+      );
+      if (!isGameActive() && !isZomboidProcAlive) {
+        await audioIO.stopPlayback();
+      } else if (vRes && vRes.ok) {
+        addLog("VOZ", `🔊 Tocando voz de ${charEntity.fullname} (${vRes.durationSec}s | ${vRes.ttsSource})`);
+      }
+    } catch (vErr) {
+      addLog("ERRO", `Falha ao reproduzir voz de ${charEntity.fullname}: ${vErr.message}`);
+    }
+  }
+
+  return responsePayload;
+}
+
+async function handleVadUtterance(utterance) {
+  const wavFile = utterance?.filePath;
+  try {
+    if (!wavFile || !fs.existsSync(wavFile)) return;
+    if (isProcessing || !isGameActive()) return;
+
+    const nearestNpc = latestHeartbeatData?.nearestNpc || null;
+    if (!nearestNpc || !nearestNpc.id) {
+      return;
+    }
+
+    isProcessing = true;
+    processingStartedAt = Date.now();
+    await audioIO.setVadPaused(true);
+
+    const rawWavBuf = fs.readFileSync(wavFile);
+    const normalized = enhanceCapturedMicWav(rawWavBuf);
+    if (normalized.boostedPeak < 30) {
+      return;
+    }
+
+    addLog(
+      "VOZ",
+      `🎙️ Fala concluída após 3s de silêncio (${utterance.durationSec}s | pico=${normalized.rawPeak}). Transcrevendo...`
+    );
+
+    const sttRes = await transcribeWavBuffer(getConfig(), normalized.wavBuffer);
+    const transcript = String(sttRes?.transcript || "").trim();
+    if (!transcript || transcript.length < 2) {
+      addLog("VOZ", "Transcrição vazia/ruído ignorado; retomando escuta contínua.");
+      return;
+    }
+
+    await runCharacterDialogueTurn({
+      targetRef: nearestNpc,
+      playerText: transcript,
+      voiceReplyEnabled: true
+    });
+  } catch (err) {
+    addLog("ERRO", `Erro no fluxo de voz contínua: ${err.message}`);
+  } finally {
+    if (wavFile) {
+      try { fs.unlinkSync(wavFile); } catch (e) {}
+    }
+    isProcessing = false;
+    processingStartedAt = 0;
+    if (audioIO.isVadActive && !audioIO.vadResumeTimer) {
+      audioIO.setVadPaused(false).catch(() => {});
+    }
+  }
 }
 
 function findPendingIpcFile(fileName) {
@@ -286,8 +482,71 @@ function findPendingIpcFile(fileName) {
   return best;
 }
 
-// Processa comandos instantaneos de controle de microfone/audio vindos do PZ (tecla V / botao Falar)
 let isHandlingVoiceCmd = false;
+async function handlePttStopAndSend(cmdData) {
+  if (!audioIO.isRecording) {
+    return;
+  }
+  const recRes = await audioIO.stopRecording();
+  if (!recRes.ok || !recRes.filePath || !fs.existsSync(recRes.filePath)) {
+    addLog("AVISO", `PTT encerrado sem áudio válido: ${recRes.error || "arquivo ausente"}`);
+    return;
+  }
+
+  const rawWavBuf = fs.readFileSync(recRes.filePath);
+  try { fs.unlinkSync(recRes.filePath); } catch (e) {}
+
+  if (Number(recRes.bytes || 0) < 6400) {
+    addLog("VOZ", "🎙️ PTT muito curto (<0.2s) — ignorado.");
+    return;
+  }
+
+  const normalized = enhanceCapturedMicWav(rawWavBuf);
+  if (normalized.boostedPeak < 30) {
+    addLog("VOZ", "🎙️ PTT silencioso (sem sinal de microfone) — ignorado.");
+    return;
+  }
+
+  const targetNpc = (cmdData?.npc && cmdData.npc.id)
+    ? cmdData.npc
+    : (latestHeartbeatData?.nearestNpc || null);
+  if (!targetNpc || !targetNpc.id) {
+    addLog("AVISO", "🎙️ PTT captado, mas nenhum NPC próximo foi detectado.");
+    return;
+  }
+
+  if (isProcessing) {
+    addLog("AVISO", "🎙️ Já existe uma resposta em processamento — aguarde concluir.");
+    return;
+  }
+
+  isProcessing = true;
+  processingStartedAt = Date.now();
+  try {
+    addLog(
+      "VOZ",
+      `🎙️ PTT concluído (${recRes.durationSec}s | pico=${normalized.rawPeak}). Transcrevendo...`
+    );
+    const sttRes = await transcribeWavBuffer(getConfig(), normalized.wavBuffer);
+    const transcript = String(sttRes?.transcript || "").trim();
+    if (!transcript || transcript.length < 2) {
+      addLog("VOZ", "Transcrição vazia/ruído ignorado.");
+      return;
+    }
+
+    await runCharacterDialogueTurn({
+      targetRef: targetNpc,
+      playerText: transcript,
+      voiceReplyEnabled: true
+    });
+  } catch (err) {
+    addLog("ERRO", `Erro no fluxo PTT: ${err.message}`);
+  } finally {
+    isProcessing = false;
+    processingStartedAt = 0;
+  }
+}
+
 async function checkVoiceControlCommands() {
   if (isHandlingVoiceCmd) return;
   const pending = findPendingIpcFile(IPC_VOICE_NAME);
@@ -296,8 +555,6 @@ async function checkVoiceControlCommands() {
   try {
     const raw = safeReadFileSync(pending.filePath).trim();
     if (!raw) return;
-
-    // Ignora comandos muito antigos de sessoes anteriores (> 15s quando o jogo esta fechado)
     if (!isGameActive() && Date.now() - pending.mtimeMs > 15000) {
       safeWriteFileSync(pending.filePath, "");
       return;
@@ -307,29 +564,30 @@ async function checkVoiceControlCommands() {
     isHandlingVoiceCmd = true;
     safeWriteFileSync(pending.filePath, "");
 
-    let cmdData = null;
-    try {
-      cmdData = JSON.parse(raw);
-    } catch (e) {
-      return;
-    }
-
+    const cmdData = JSON.parse(raw);
     const cmd = String(cmdData?.cmd || "").toUpperCase();
-    if (cmd === "START_RECORD") {
-      const recRes = await audioIO.startRecording();
-      if (recRes.ok) {
-        addLog("VOZ", "🎙️ Microfone aberto! Ouvindo transmissão do jogador...");
-      } else {
-        addLog("ERRO", `Falha ao abrir microfone: ${recRes.error || "desconhecido"}`);
-      }
-    } else if (cmd === "CANCEL_RECORD") {
-      await audioIO.cancelRecording();
-      addLog("VOZ", "Gravação de microfone cancelada.");
-    } else if (cmd === "STOP_AUDIO") {
+    if (cmd === "STOP_AUDIO") {
       await audioIO.stopPlayback();
+    } else if (cmd === "START_RECORD") {
+      if (!audioIO.isRecording) {
+        const startRes = await audioIO.startRecording();
+        if (startRes.ok) {
+          const npcName = cmdData?.npc?.fullname || latestHeartbeatData?.nearestNpc?.fullname || "NPC próximo";
+          addLog("VOZ", `🔴 PTT iniciado [V] — gravando para "${npcName}"...`);
+        } else {
+          addLog("ERRO", `Falha ao iniciar gravação PTT: ${startRes.error || "erro"}`);
+        }
+      }
+    } else if (cmd === "STOP_RECORD") {
+      await handlePttStopAndSend(cmdData);
+    } else if (cmd === "CANCEL_RECORD") {
+      if (audioIO.isRecording) {
+        await audioIO.cancelRecording();
+        addLog("VOZ", "PTT cancelado.");
+      }
     }
-  } catch (err) {
-    addLog("ERRO", `Erro no comando de voz: ${err.message}`);
+  } catch (e) {
+    addLog("ERRO", `Erro ao processar comando de voz IPC: ${e.message}`);
   } finally {
     isHandlingVoiceCmd = false;
   }
@@ -337,23 +595,16 @@ async function checkVoiceControlCommands() {
 
 async function checkZomboidRequests() {
   if (isProcessing) return;
-
   const pending = findPendingIpcFile(IPC_REQ_NAME);
   if (!pending) return;
 
   const reqFile = pending.filePath;
-  const resFile = path.join(pending.dir, IPC_RES_NAME);
-
   try {
     let raw = safeReadFileSync(reqFile).trim();
-    if (!raw || raw.length === 0) return;
+    if (!raw) return;
 
     const reqAgeMs = Date.now() - pending.mtimeMs;
-    const gameActiveNow = isGameActive();
-
-    // Se o jogo estiver realmente fechado e a requisicao for velha (> 20s), descarta lixo antigo.
-    // Mas se a requisicao acabou de ser gravada (< 20s), PROCESSA mesmo que o heartbeat tenha dado lag!
-    if (!gameActiveNow && reqAgeMs > 20000) {
+    if (!isGameActive() && reqAgeMs > 20000) {
       safeWriteFileSync(reqFile, "");
       return;
     }
@@ -366,282 +617,116 @@ async function checkZomboidRequests() {
     try {
       requestData = JSON.parse(raw);
     } catch (e) {
-      // PZ pode estar terminando de gravar o arquivo no exato milissegundo: aguarda 60ms e tenta ler novamente!
       await new Promise((r) => setTimeout(r, 60));
       raw = safeReadFileSync(reqFile).trim();
       try {
         requestData = JSON.parse(raw);
       } catch (e2) {
-        if (reqAgeMs > 5000) {
-          safeWriteFileSync(reqFile, "");
-          addLog("AVISO", "Requisição IPC corrompida/incompleta limpa automaticamente.");
-        }
+        if (reqAgeMs > 5000) safeWriteFileSync(reqFile, "");
         return;
       }
     }
 
-    // Limpa a requisicao para nao processar em duplicidade
     safeWriteFileSync(reqFile, "");
+    const playerMsg = String(requestData?.playerMessage || "").trim();
+    if (!playerMsg) return;
 
-    const customList = loadGeneratedCharacters();
-    const rawSurv = requestData.survivor || {};
-    const matchedCustom = customList.find(c =>
-      c && (c.id === rawSurv.id || String(c.fullname || "").toLowerCase() === String(rawSurv.fullname || "").toLowerCase())
-    );
-    const survivor = matchedCustom || customList[0] || { ...rawSurv, fullname: rawSurv.fullname || "Sobrevivente" };
-    const questContext = requestData.questContext || null;
-    const isVoiceInput = requestData.isVoiceInput === true;
-    const voiceReplyEnabled = requestData.voiceReplyEnabled !== false;
-
-    // -----------------------------------------------------------------
-    // CHAMADA PROATIVA NO WALKIE-TALKIE (SEM ESPERA DE LLM)
-    // -----------------------------------------------------------------
-    if (requestData.isProactiveCall === true) {
-      const proactiveText = sanitizeInputString(requestData.proactiveText || "");
-      const sName = survivor.fullname || "Sobrevivente";
-      addLog("PZ", `[RÁDIO | CHAMADA PROATIVA] ${sName} chamando: "${proactiveText}"`);
-
-      const responsePayload = {
-        id: requestData.id,
-        isProactiveCall: true,
-        reply: proactiveText,
-        learnedPlayerName: null,
-        trustDelta: 0,
-        offTopic: false,
-        mood: requestData.mood || "SCARED",
-        parentsDeathAcknowledged: false,
-        action: "NONE",
-        voicePlayed: voiceReplyEnabled,
-        timestamp: Date.now()
-      };
-
-      safeWriteFileSync(resFile, toAsciiJson(responsePayload));
-
-      if (voiceReplyEnabled && proactiveText) {
-        (async () => {
-          try {
-            const vRes = await speakElenaReply(getConfig(), proactiveText, questContext, addLog, {
-              mood: requestData.mood || "SCARED"
-            }, survivor);
-            if (!isGameActive() && !isZomboidProcAlive) {
-              await audioIO.stopPlayback();
-              return;
-            }
-            if (vRes.ok) {
-              addLog("VOZ", `🔊 Tocando chamada proativa de ${sName} (${vRes.durationSec}s | Walkie-Talkie + Bip | ${vRes.ttsSource})`);
-            }
-          } catch (vErr) {
-            addLog("ERRO", `Falha ao reproduzir voz proativa: ${vErr.message}`);
-          }
-        })();
-      }
-      return;
-    }
-
-    // -----------------------------------------------------------------
-    // CONVERSA SOCIAL ESPONTANEA ENTRE DOIS NPCS (ETAPA 3 - SEM AUDIO ANTECIPADO)
-    // -----------------------------------------------------------------
-    if (requestData.isSocialConversation === true) {
-      const nameA = requestData.participantA?.name || "NPC A";
-      const nameB = requestData.participantB?.name || "NPC B";
-      addLog("SOCIAL", `[CONVERSA ENTRE NPCS] Gerando diálogo espontâneo: ${nameA} <-> ${nameB} (${requestData.event?.type || "CALM"})...`);
-
-      const socialRes = await generateSocialDialogue(getConfig(), requestData, addLog);
-      const responsePayload = {
-        id: requestData.id,
-        isSocialConversation: true,
-        ok: socialRes.ok === true,
-        topic: socialRes.topic || "",
-        turns: Array.isArray(socialRes.turns) ? socialRes.turns : [],
-        affinityDelta: Number(socialRes.affinityDelta || 0),
-        tensionDelta: Number(socialRes.tensionDelta || 0),
-        memorySummary: socialRes.memorySummary || "",
-        timestamp: Date.now()
-      };
-
-      safeWriteFileSync(resFile, toAsciiJson(responsePayload));
-      return;
-    }
-
-    const cleanHistory = Array.isArray(requestData.history)
-      ? requestData.history.map((h) => ({
-        ...h,
-        text: sanitizeInputString(h?.text || "")
-      }))
-      : [];
-    const modeTag = questContext?.communicationMode === "RADIO" ? `RÁDIO ${questContext?.frequency || "102.2 MHz"} | ${questContext.stage}` : "PRESENCIAL";
-
-    let aiResult = null;
-    let playerTranscript = "";
-
-    if (isVoiceInput) {
-      const stopRes = await audioIO.stopRecording();
-      if (!stopRes.ok || !stopRes.filePath || !fs.existsSync(stopRes.filePath)) {
-        playerTranscript = "[Falha no microfone]";
-        aiResult = {
-          reply: "*KZZZT*... Não consegui captar seu microfone! Verifique se o microfone está liberado nas permissões do Windows.",
-          trustDelta: 0,
-          action: "NONE"
-        };
-      } else if (stopRes.durationSec < 0.25 || stopRes.peak < 25) {
-        addLog("VOZ", `Áudio sem sinal detectado (${stopRes.durationSec}s, pico=${stopRes.peak}).`);
-        playerTranscript = "[Transmissão sem voz audível]";
-        aiResult = {
-          reply: questContext?.communicationMode === "RADIO"
-            ? "*KZZZT*... Só ouvi chiado na 102.2 MHz! Aperte [V], fale com a Clarice e aperte [V] novamente para enviar o câmbio!"
-            : "Não consegui ouvir sua voz... Verifique se o microfone não está no mudo (mute) físico!",
-          trustDelta: 0,
-          action: "NONE"
-        };
-      } else {
-        const rawWavBuf = fs.readFileSync(stopRes.filePath);
-        const normalized = enhanceCapturedMicWav(rawWavBuf);
-        try {
-          fs.writeFileSync(stopRes.filePath, normalized.wavBuffer);
-        } catch (e) { }
-        addLog(
-          "VOZ",
-          `Áudio capturado (${stopRes.durationSec}s | pico=${normalized.rawPeak}${normalized.appliedGain > 1 ? ` -> normalizado=${normalized.boostedPeak} (${normalized.appliedGain}x)` : ""}). Enviando para audição da IA...`
-        );
-        aiResult = await generateVoiceDialogue(getConfig(), survivor, normalized.wavBuffer, cleanHistory, questContext, addLog);
-        playerTranscript = aiResult.playerTranscript || "[Mensagem de voz]";
-        addLog("PZ", `[${modeTag} | VOZ] Jogador disse: "${playerTranscript}"`);
-      }
-    } else {
-      const playerMsg = sanitizeInputString(requestData.playerMessage || "");
-      addLog("PZ", `[${modeTag}] Para "${survivor.fullname}": "${playerMsg}"`);
-      addLog("IA", `Processando via [${getConfig().provider.toUpperCase()}]...`);
-      aiResult = await generateDialogue(
-        getConfig(),
-        survivor,
-        playerMsg,
-        cleanHistory,
-        questContext
-      );
-    }
-
-    // Prepara texto limpo para o Lua do PZ ler
-    let cleanReply = (aiResult.reply || "...")
-      .replace(/[\u201C\u201D]/g, '"')
-      .replace(/[\u2018\u2019]/g, "'")
-      .replace(/[\u2014\u2013]/g, "-")
-      .replace(/\u2026/g, "...")
-      .replace(/\uFFFD+/g, "");
-
-    // Remove emojis ou simbolos que causam glitches de fonte bitmap no PZ
-    cleanReply = cleanReply.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]|\uD83C[\uDF00-\uDFFF]|\uD83D[\uDC00-\uDE4F]/g, "").trim();
-
-    // Extrai nome do jogador se aprendido pela IA ou dito na mensagem
-    let finalLearnedName = aiResult.learnedPlayerName || null;
-    if (!finalLearnedName) {
-      const textToCheck = isVoiceInput ? playerTranscript : sanitizeInputString(requestData.playerMessage || "");
-      if (textToCheck && typeof textToCheck === "string") {
-        const m = textToCheck.match(/(?:meu nome [ée]|me chamo|pode me chamar de|sou o|sou a)\s+([A-Za-zÀ-ÿ]{2,18})/i);
-        if (m && m[1]) {
-          const candidate = m[1].trim();
-          const lowerCand = candidate.toLowerCase();
-          if (!["um", "uma", "o", "a", "ele", "ela", "nao", "não", "sim", "quem", "zumbi", "monstro"].includes(lowerCand)) {
-            finalLearnedName = candidate.charAt(0).toUpperCase() + candidate.slice(1);
-          }
-        }
-      }
-    }
-    if (finalLearnedName) {
-      addLog("PZ", `[INTERAÇÃO PESSOAL] Clarice aprendeu o nome do jogador: "${finalLearnedName}"`);
-    }
-
-    const responsePayload = {
-      id: requestData.id,
-      playerTranscript: playerTranscript,
-      reply: cleanReply,
-      language: aiResult.language || "PT",
-      learnedPlayerName: finalLearnedName,
-      trustDelta: aiResult.trustDelta,
-      friendshipDelta: Number(aiResult.friendshipDelta || 0),
-      romanceDelta: Number(aiResult.romanceDelta || 0),
-      offTopic: aiResult.offTopic === true,
-      mood: aiResult.mood || "SCARED",
-      disagreed: aiResult.disagreed === true,
-      stressDelta: Number(aiResult.stressDelta || 0),
-      moraleDelta: Number(aiResult.moraleDelta || 0),
-      feelingNote: aiResult.feelingNote || "",
-      parentsDeathAcknowledged: aiResult.parentsDeathAcknowledged === true,
-      action: aiResult.action,
-      voicePlayed: voiceReplyEnabled,
-      timestamp: Date.now()
-    };
-
-    // Envia a resposta de texto e acao IMEDIATAMENTE para a mesma pasta IPC de onde veio o pedido!
-    safeWriteFileSync(resFile, toAsciiJson(responsePayload));
-    addLog("RESPOSTA", `Enviada instantaneamente para o PZ [${aiResult.language || "PT"}]: "${cleanReply}" (Ação: ${aiResult.action}, Confiança: ${aiResult.trustDelta >= 0 ? '+' : ''}${aiResult.trustDelta})`);
-
-    // Sintetiza e reproduz a voz em paralelo (sem travar a fila de requisicoes do jogo!)
-    const sName = survivor.fullname || "Clarice";
-    if (voiceReplyEnabled) {
-      (async () => {
-        try {
-          const vRes = await speakElenaReply(getConfig(), cleanReply, questContext, addLog, aiResult, survivor);
-          if (!isGameActive() && !isZomboidProcAlive) {
-            await audioIO.stopPlayback();
-            return;
-          }
-          if (vRes.ok) {
-            const fxLabel = questContext?.communicationMode === "RADIO" ? "Walkie-Talkie + Bip" : "Voz Presencial Limpa";
-            const moodTag = aiResult.offTopic || aiResult.mood === "ANGRY"
-              ? " | BRAVO/BRAVA"
-              : (aiResult.parentsDeathAcknowledged || aiResult.mood === "HEARTBROKEN" ? " | CHORANDO" : "");
-            addLog("VOZ", `🔊 Tocando voz de ${sName} (${vRes.durationSec}s | ${fxLabel}${moodTag} | ${vRes.ttsSource})`);
-          }
-        } catch (vErr) {
-          addLog("ERRO", `Falha ao reproduzir voz: ${vErr.message}`);
-        }
-      })();
-    }
-
+    await audioIO.setVadPaused(true);
+    await runCharacterDialogueTurn({
+      targetRef: requestData.survivor || latestHeartbeatData?.nearestNpc || null,
+      playerText: playerMsg,
+      requestId: requestData.id || null,
+      resDir: pending.dir,
+      voiceReplyEnabled: requestData.voiceReplyEnabled !== false
+    });
   } catch (err) {
-    addLog("ERRO", `Falha ao processar requisicao: ${err.message}`);
+    addLog("ERRO", `Falha ao processar requisição IPC: ${err.message}`);
   } finally {
     isProcessing = false;
     processingStartedAt = 0;
+    if (audioIO.isVadActive && !audioIO.vadResumeTimer) {
+      audioIO.setVadPaused(false).catch(() => {});
+    }
   }
+}
+
+async function tickWatchdogAndVad() {
+  const active = isGameActive();
+
+  if (isProcessing && processingStartedAt > 0 && Date.now() - processingStartedAt > 95000) {
+    addLog("AVISO", "Watchdog detectou requisição longa (>95s). Destravando fila IPC.");
+    isProcessing = false;
+    processingStartedAt = 0;
+    if (audioIO.isVadActive) {
+      audioIO.setVadPaused(false).catch(() => {});
+    }
+  }
+
+  if (active && !gamePreviouslyActive) {
+    addLog("VOZ", "🎙️ Modo Push-to-Talk ativo: segure [V] no jogo para gravar o microfone e solte para enviar.");
+  } else if (gamePreviouslyActive && !active) {
+    addLog("SISTEMA", "🔌 Project Zomboid fora de partida. Microfone e áudio encerrados.");
+    try { await audioIO.cancelRecording(); } catch (e) {}
+    try { await audioIO.stopContinuousVad(); } catch (e) {}
+    try { await audioIO.stopPlayback(); } catch (e) {}
+    isProcessing = false;
+    processingStartedAt = 0;
+    clearFileInAllCandidates(IPC_REQ_NAME);
+    clearFileInAllCandidates(IPC_RES_NAME);
+  }
+
+  gamePreviouslyActive = active;
 }
 
 let ipcPollingStarted = false;
 
+let isHandlingStatusUpdate = false;
+function checkStatusUpdatesFromGame() {
+  if (isHandlingStatusUpdate) return;
+  const pending = findPendingIpcFile(IPC_STATUS_UPDATE_NAME);
+  if (!pending) return;
+
+  try {
+    const raw = safeReadFileSync(pending.filePath).trim();
+    if (!raw) return;
+    isHandlingStatusUpdate = true;
+    safeWriteFileSync(pending.filePath, "");
+
+    const data = JSON.parse(raw);
+    const npcId = String(data?.npcId || "").trim();
+    if (!npcId) return;
+
+    const list = loadGeneratedCharacters();
+    const ch = list.find(c => c.id === npcId);
+    if (!ch) return;
+
+    if (typeof data.trust === "number") {
+      ch.trust = getTrustLevelInfo(data.trust).score;
+    }
+    if (typeof data.friendship === "number") {
+      ch.friendship = getFriendshipLevelInfo(data.friendship).score;
+    }
+    if (typeof data.romance === "number") {
+      ch.romance = getRomanceLevelInfo(data.romance, ch.age).score;
+    }
+    saveGeneratedCharacters(list);
+    syncNpcRosterToIpc(list);
+    addLog("IPC", `Status de ${ch.fullname} atualizado pelo jogo (Conf ${ch.trust.toFixed(2)} | Amiz ${ch.friendship.toFixed(2)} | Rom ${ch.romance.toFixed(2)}).`);
+  } catch (e) {
+    addLog("ERRO", `Falha ao sincronizar status vindo do jogo: ${e.message}`);
+  } finally {
+    isHandlingStatusUpdate = false;
+  }
+}
+
 function startIpcPolling() {
   if (ipcPollingStarted) return;
   ipcPollingStarted = true;
-  // Polling IPC rapido: 90ms para comandos de microfone e 200ms para requisicoes de dialogo
-  setInterval(checkVoiceControlCommands, 90);
+
+  setInterval(tickWatchdogAndVad, 1000);
+  setInterval(checkVoiceControlCommands, 50);
+  setInterval(checkStatusUpdatesFromGame, 200);
   setInterval(checkZomboidRequests, 200);
-}
-
-function normalizeUnitScore(val, fallback = 0.5) {
-  let num = Number(val);
-  if (!Number.isFinite(num)) return fallback;
-  // Regra critica: usar > 2 (nunca > 1) para nao transformar 1.05 em 0.01!
-  if (num > 2) num = num / 100;
-  return Math.max(0, Math.min(1, Number(num.toFixed(2))));
-}
-
-function buildRosterPayload(characters) {
-  const list = Array.isArray(characters) ? characters : [];
-  const compact = list
-    .filter(c => c && c.spawnLocation && Number.isFinite(Number(c.spawnLocation.x)) && Number.isFinite(Number(c.spawnLocation.y)))
-    .map((c, idx) => Character.fromJSON(c).toRosterEntry(idx));
-  return { updatedAt: new Date().toISOString(), npcs: compact };
-}
-
-function syncNpcRosterToIpc(characters) {
-  const payloadObj = buildRosterPayload(characters);
-  const payload = JSON.stringify(payloadObj);
-  const dirs = getCandidateIpcDirs(false);
-  for (const dir of dirs) {
-    try {
-      safeWriteFileSync(path.join(dir, IPC_ROSTER_NAME), payload);
-    } catch (e) {}
-  }
-  return payloadObj.npcs.length;
 }
 
 function getIpcStatus() {
@@ -650,7 +735,9 @@ function getIpcStatus() {
     zomboidProcAlive: isZomboidProcAlive,
     activeIpcDir,
     watchedIpcDirs: getCandidateIpcDirs(),
-    isProcessing
+    isProcessing,
+    vadActive: audioIO.isVadActive,
+    nearestNpc: latestHeartbeatData?.nearestNpc || null
   };
 }
 

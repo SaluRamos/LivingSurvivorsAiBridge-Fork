@@ -7,7 +7,13 @@ const {
   getAllLlmProviders,
   callLlmComplete
 } = require("../sources/providers/llm/registry");
+const {
+  stripThinkBlocks,
+  extractJsonObject,
+  extractJsonStringField
+} = require("../sources/providers/llm/utils");
 const { generateDialogue } = require("../sources/ai-providers");
+const { generateCharacterChatReply } = require("../sources/character-generator");
 
 const EXPECTED_LLM_IDS = ["gemini", "groq", "ollama", "lmstudio", "openai"];
 
@@ -234,6 +240,111 @@ test("generateDialogue does NOT silently fall back from Gemini to Groq or offlin
       );
       assert.ok(calledUrls.length > 0);
       assert.ok(calledUrls.every((u) => !u.includes("api.groq.com")), "must never fall back to Groq");
+    }
+  );
+});
+
+test("stripThinkBlocks handles closed, prompt-opened, and truncated think blocks", () => {
+  assert.equal(stripThinkBlocks("<think>pensando</think>{\"reply\":\"Oi\"}"), "{\"reply\":\"Oi\"}");
+  assert.equal(stripThinkBlocks("pensando sem tag inicial</think>\n{\"reply\":\"Oi\"}"), "{\"reply\":\"Oi\"}");
+  assert.equal(stripThinkBlocks("<think>pensamento truncado sem fechar"), "");
+  assert.equal(stripThinkBlocks("{\"reply\":\"Oi\"}<think>lixo"), "{\"reply\":\"Oi\"}");
+});
+
+test("extractJsonObject recovers truncated JSON responses like LM Studio Muse Glimmer", () => {
+  const broken = '```json { "reply": "Não estou muito bem. E você? Ou é só para saber se vou morrer solitária?", "trust';
+  const parsed = extractJsonObject(broken);
+  assert.ok(parsed, "must parse truncated JSON");
+  assert.equal(parsed.reply, "Não estou muito bem. E você? Ou é só para saber se vou morrer solitária?");
+
+  const midReply = '```json\n{\n  "reply": "Calma, tem zumbi na esquina';
+  const parsedMid = extractJsonObject(midReply);
+  assert.ok(parsedMid, "must repair JSON truncated inside reply string");
+  assert.equal(parsedMid.reply, "Calma, tem zumbi na esquina");
+
+  const withThinkAndComma = '<think>analisando</think>\n```json\n{"reply": "Fica atrás de mim.", "trustDelta": 0.04,}\n```';
+  const parsedComma = extractJsonObject(withThinkAndComma);
+  assert.equal(parsedComma.reply, "Fica atrás de mim.");
+  assert.equal(parsedComma.trustDelta, 0.04);
+  assert.equal(extractJsonStringField('{"reply": "Texto sem fechar', ["reply"]), "Texto sem fechar");
+});
+
+test("LM Studio adapter honors manual llmMaxTokens and llmTemperature from config", async () => {
+  let sentBody = null;
+  await withMockFetch(
+    async (url, opts) => {
+      if (String(url).endsWith("/v1/models")) {
+        return { ok: true, async json() { return { data: [{ id: "muse-glimmer-1.5-30b" }] }; } };
+      }
+      sentBody = JSON.parse(opts.body);
+      return {
+        ok: true,
+        async json() {
+          return { choices: [{ message: { content: '{"reply":"Ok"}' } }] };
+        }
+      };
+    },
+    async () => {
+      await callLlmComplete(
+        {
+          provider: "lmstudio",
+          lmstudioUrl: "http://127.0.0.1:1234",
+          lmstudioModel: "auto",
+          llmMaxTokens: 2400,
+          llmTemperature: 0.65,
+          llmTimeoutSec: 90
+        },
+        { systemPrompt: "s", userPrompt: "u", maxTokens: 460, expectJson: true }
+      );
+      assert.equal(sentBody.max_tokens, 2400);
+      assert.equal(sentBody.temperature, 0.65);
+
+      await callLlmComplete(
+        {
+          provider: "lmstudio",
+          lmstudioUrl: "http://127.0.0.1:1234",
+          lmstudioModel: "auto",
+          llmMaxTokens: 600
+        },
+        { systemPrompt: "s", userPrompt: "u", maxTokens: 460, expectJson: true }
+      );
+      assert.equal(sentBody.max_tokens, 600, "manual llmMaxTokens below 1800 must be respected");
+    }
+  );
+});
+
+test("generateCharacterChatReply never leaks raw JSON fence when LM Studio truncates output", async () => {
+  await withMockFetch(
+    async (url) => {
+      if (String(url).endsWith("/v1/models")) {
+        return { ok: true, async json() { return { data: [{ id: "muse-glimmer-1.5-30b" }] }; } };
+      }
+      return {
+        ok: true,
+        async json() {
+          return {
+            choices: [
+              {
+                finish_reason: "length",
+                message: {
+                  content: '<think>Raciocínio longo...</think>```json { "reply": "Não estou muito bem. E você? Ou é só para saber se vou morrer solitária?", "trust'
+                }
+              }
+            ]
+          };
+        }
+      };
+    },
+    async () => {
+      const res = await generateCharacterChatReply(
+        { provider: "lmstudio", lmstudioUrl: "http://127.0.0.1:1234", lmstudioModel: "auto", ttsProvider: "kokoro" },
+        { id: "gen_helena", fullname: "Helena Vianna", age: 29, gender: "female", trust: 0.13, friendship: 0.43, romance: 0 },
+        "Bom dia, como você está?"
+      );
+      assert.equal(res.reply, "Não estou muito bem. E você? Ou é só para saber se vou morrer solitária?");
+      assert.ok(!res.reply.includes("```"));
+      assert.ok(!res.reply.includes('"reply"'));
+      assert.equal(res.deltas.trustDelta, 0);
     }
   );
 });

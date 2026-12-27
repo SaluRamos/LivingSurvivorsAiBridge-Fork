@@ -4,6 +4,12 @@
  */
 
 const { callLlmComplete } = require("./providers/llm/registry");
+const {
+  stripThinkBlocks,
+  stripMarkdownCodeFences,
+  extractJsonObject,
+  extractJsonStringField
+} = require("./providers/llm/utils");
 const { getTrustLevelInfo, getFriendshipLevelInfo, getRomanceLevelInfo, clampStatusDelta } = require("./relationships");
 
 function callActiveLlmRaw(config, systemPrompt, userPrompt, temperature = 0.92, maxTokens = 750, expectJson = false) {
@@ -181,21 +187,14 @@ async function generateRandomCharacter(config, options = {}) {
   let parsed = null;
   let lastParseErr = null;
   for (let attempt = 0; attempt < 2; attempt++) {
-    const raw = await callActiveLlmRaw(config, systemPrompt, userPrompt, attempt === 0 ? 0.88 : 0.65, 950, true);
-    const match = raw.match(/\{[\s\S]*\}/);
-    if (!match) {
+    const raw = await callActiveLlmRaw(config, systemPrompt, userPrompt, attempt === 0 ? 0.88 : 0.65, 1800, true);
+    const obj = extractJsonObject(raw);
+    if (!obj) {
       lastParseErr = new Error("A IA não retornou um JSON válido para o personagem.");
       continue;
     }
-    const cleaned = match[0]
-      .replace(/,\s*([}\]])/g, "$1")
-      .replace(/[\u0000-\u0019]+/g, " ");
-    try {
-      parsed = JSON.parse(cleaned);
-      break;
-    } catch (e) {
-      lastParseErr = e;
-    }
+    parsed = obj;
+    break;
   }
   if (!parsed) {
     throw lastParseErr || new Error("Falha ao interpretar JSON do personagem.");
@@ -363,7 +362,7 @@ AVALIAÇÃO DINÂMICA DOS STATUS (delta de -0.10 a +0.10 por turno; use 0.00 qua
 - "trustDelta": +0.02 a +0.08 por honestidade, ajuda, proteção ou cumprir promessas; -0.02 a -0.10 por mentira, ameaça ou traição.
 - "friendshipDelta": +0.02 a +0.08 por educação, humor, empatia ou conversa agradável; -0.02 a -0.10 por xingamentos, grosseria ou desprezo.${!romanceInfo.disabled ? '\n- "romanceDelta": +0.02 a +0.08 por flerte recíproco/carinho romântico; -0.02 a -0.08 por rejeição fria ou grosseria pesada.' : '\n- "romanceDelta": sempre 0.'}
 
-RESPONDA EXCLUSIVAMENTE EM JSON VÁLIDO:
+RESPONDA EXCLUSIVAMENTE EM JSON VÁLIDO (sem blocos markdown \`\`\`json ou texto fora do JSON):
 {
   "reply": "Apenas a fala direta",
   "trustDelta": 0.00,
@@ -379,21 +378,27 @@ RESPONDA EXCLUSIVAMENTE EM JSON VÁLIDO:
 
   const userPrompt = `${histText}Jogador disse agora: ${message}\nResponda em JSON como ${name}:`;
 
-  const raw = await callActiveLlmRaw(config, systemPrompt, userPrompt, 0.82, 460, true);
+  const raw = await callActiveLlmRaw(config, systemPrompt, userPrompt, 0.82, 900, true);
   let parsedReply = "";
   let trustDelta = 0;
   let friendshipDelta = 0;
   let romanceDelta = 0;
-  try {
-    const cleanJson = String(raw || "").replace(/```json\s*/gi, "").replace(/```\s*$/g, "").trim();
-    const match = cleanJson.match(/\{[\s\S]*\}/);
-    const obj = JSON.parse(match ? match[0] : cleanJson);
+  const obj = extractJsonObject(raw);
+  if (obj) {
     parsedReply = obj.reply || obj.fala || obj.message || "";
     trustDelta = clampStatusDelta(obj.trustDelta);
     friendshipDelta = clampStatusDelta(obj.friendshipDelta);
     romanceDelta = romanceInfo.disabled ? 0 : clampStatusDelta(obj.romanceDelta);
-  } catch (e) {
-    parsedReply = String(raw || "").replace(new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*:\\s*`, "i"), "");
+  } else {
+    const recoveredField = extractJsonStringField(raw, ["reply", "fala", "message"]);
+    if (recoveredField) {
+      parsedReply = recoveredField;
+    } else {
+      const cleanedFallback = stripMarkdownCodeFences(stripThinkBlocks(raw));
+      if (!cleanedFallback.startsWith("{")) {
+        parsedReply = cleanedFallback;
+      }
+    }
   }
   const reply = stripStageDirections(
     String(parsedReply || "").replace(new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*:\\s*`, "i"), "")
