@@ -25,6 +25,7 @@ const {
 const { getTrustLevelInfo, getFriendshipLevelInfo, getRomanceLevelInfo } = require("./relationships");
 const { getRelationshipEnumsCatalog } = require("./domain/relationship-enums");
 const { Character } = require("./domain/Character");
+const { resolveVoiceTargetCharacter } = require("./domain/npc-routing");
 
 const IPC_REQ_NAME = "living_ai_request.json";
 const IPC_RES_NAME = "living_ai_response.json";
@@ -366,11 +367,26 @@ async function runCharacterDialogueTurn({
   const llmSec = ((Date.now() - tStart) / 1000).toFixed(2);
 
   const deltaOutcome = charEntity.applyDeltas(aiRes.deltas || {});
+  const nextNickname = aiRes.nickname ? Character.sanitizeNickname(aiRes.nickname) : "";
+  const nicknameChanged = Boolean(nextNickname && nextNickname !== (charEntity.nickname || ""));
+  if (nicknameChanged) {
+    charEntity.setNickname(nextNickname);
+  }
   const updatedJson = charEntity.toJSON();
   if (index >= 0 && index < list.length) {
-    list[index] = { ...list[index], trust: updatedJson.trust, friendship: updatedJson.friendship, romance: updatedJson.romance };
+    list[index] = {
+      ...list[index],
+      trust: updatedJson.trust,
+      friendship: updatedJson.friendship,
+      romance: updatedJson.romance,
+      nickname: updatedJson.nickname
+    };
     saveGeneratedCharacters(list);
     syncNpcRosterToIpc(list);
+  }
+
+  if (nicknameChanged) {
+    addLog("IA", `[APELIDO ${charEntity.fullname} -> "${charEntity.nickname}"]`);
   }
 
   const { trustDelta, friendshipDelta, romanceDelta } = deltaOutcome.deltas;
@@ -400,6 +416,7 @@ async function runCharacterDialogueTurn({
     eventId,
     npcId: charEntity.id,
     npcName: charEntity.fullname,
+    nickname: sanitizeForPzFont(charEntity.nickname || ""),
     playerTranscript: sanitizeForPzFont(playerText),
     reply: cleanReply,
     trust: charEntity.trust,
@@ -480,8 +497,16 @@ async function handleVadUtterance(utterance) {
       return;
     }
 
+    const characters = loadGeneratedCharacters();
+    const routing = resolveVoiceTargetCharacter({
+      characters,
+      transcript,
+      heartbeatNearestNpc: nearestNpc
+    });
+    const resolvedTarget = routing.record || nearestNpc;
+
     await runCharacterDialogueTurn({
-      targetRef: nearestNpc,
+      targetRef: resolvedTarget,
       playerText: transcript,
       voiceReplyEnabled: true
     });
@@ -538,11 +563,12 @@ async function handlePttStopAndSend(cmdData) {
     return;
   }
 
+  const characters = loadGeneratedCharacters();
   const targetNpc = (cmdData?.npc && cmdData.npc.id)
     ? cmdData.npc
     : (latestHeartbeatData?.nearestNpc || null);
-  if (!targetNpc || !targetNpc.id) {
-    addLog("AVISO", "🎙️ PTT captado, mas nenhum NPC próximo foi detectado.");
+  if ((!Array.isArray(characters) || characters.length === 0) && (!targetNpc || !targetNpc.id)) {
+    addLog("AVISO", "🎙️ PTT captado, mas nenhum NPC cadastrado ou próximo foi detectado.");
     return;
   }
 
@@ -565,8 +591,28 @@ async function handlePttStopAndSend(cmdData) {
       return;
     }
 
+    const routing = resolveVoiceTargetCharacter({
+      characters,
+      transcript,
+      cmdData,
+      heartbeatNearestNpc: latestHeartbeatData?.nearestNpc || null
+    });
+
+    if (!routing.record) {
+      addLog("AVISO", `🎙️ PTT "${transcript}" ignorado: nenhum NPC próximo ou citado pelo nome/apelido.`);
+      return;
+    }
+
+    if (routing.routeReason === "visual_target_direct") {
+      addLog("VOZ", `🎯 PTT direto (1ª pessoa) -> ${routing.record.fullname}`);
+    } else if (routing.routeReason === "transcript_name_match") {
+      addLog("VOZ", `🔎 PTT direcionado por nome/apelido ("${routing.matchedToken}" [${routing.matchedBy}]) -> ${routing.record.fullname}`);
+    } else {
+      addLog("VOZ", `📍 PTT direcionado ao NPC mais próximo -> ${routing.record.fullname}`);
+    }
+
     await runCharacterDialogueTurn({
-      targetRef: targetNpc,
+      targetRef: routing.record,
       playerText: transcript,
       voiceReplyEnabled: true
     });
@@ -603,8 +649,15 @@ async function checkVoiceControlCommands() {
       if (!audioIO.isRecording) {
         const startRes = await audioIO.startRecording();
         if (startRes.ok) {
-          const npcName = cmdData?.npc?.fullname || latestHeartbeatData?.nearestNpc?.fullname || "NPC próximo";
-          addLog("VOZ", `🔴 PTT iniciado [V] — gravando para "${npcName}"...`);
+          const isVisual = cmdData?.visualTargeted === true || cmdData?.npc?.visualTargeted === true;
+          const npcName = cmdData?.npc?.fullname || latestHeartbeatData?.nearestNpc?.fullname || "";
+          if (isVisual && npcName) {
+            addLog("VOZ", `🔴 PTT iniciado [V] (alvo visual 1ª pessoa: "${npcName}") — gravando...`);
+          } else if (npcName) {
+            addLog("VOZ", `🔴 PTT iniciado [V] livre (próximo: "${npcName}") — fale o nome/apelido do NPC se quiser direcionar...`);
+          } else {
+            addLog("VOZ", `🔴 PTT iniciado [V] livre — fale o nome ou apelido de um NPC para direcionar...`);
+          }
         } else {
           addLog("ERRO", `Falha ao iniciar gravação PTT: ${startRes.error || "erro"}`);
         }

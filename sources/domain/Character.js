@@ -24,10 +24,19 @@ function normalizeUnitScore(val, fallback = 0.5) {
 }
 
 class Character {
+  static sanitizeNickname(raw) {
+    if (raw === null || raw === undefined) return "";
+    let clean = String(raw).replace(/[\r\n\t]+/g, " ").replace(/\s{2,}/g, " ").trim();
+    clean = clean.replace(/^["'`«»]+|["'`«»]+$/g, "").trim();
+    if (!clean || /^(null|undefined|nenhum|nenhuma|none|sem apelido)$/i.test(clean)) return "";
+    return clean.slice(0, 32).trim();
+  }
+
   constructor(data = {}) {
     const rawId = data.id && String(data.id).trim();
     this.id = rawId || `gen_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
     this.fullname = String(data.fullname || "").trim() || "Sobrevivente Sem Nome";
+    this.nickname = Character.sanitizeNickname(data.nickname);
     this.age = Math.max(5, Math.min(90, Math.round(Number(data.age) || 30)));
     this.gender = String(data.gender || "").toLowerCase().startsWith("f") ? "female" : "male";
     this.profession = String(data.profession || "Sobrevivente").trim();
@@ -112,6 +121,11 @@ class Character {
     return this.getRomanceInfo();
   }
 
+  setNickname(value) {
+    this.nickname = Character.sanitizeNickname(value);
+    return this.nickname;
+  }
+
   applyDeltas({ trustDelta = 0, friendshipDelta = 0, romanceDelta = 0 } = {}) {
     const td = clampStatusDelta(trustDelta);
     const fd = clampStatusDelta(friendshipDelta);
@@ -141,6 +155,7 @@ class Character {
     return {
       id: this.id,
       fullname: this.fullname,
+      nickname: this.nickname || "",
       gender: this.gender,
       age: this.age,
       profession: this.profession,
@@ -164,6 +179,7 @@ class Character {
     return {
       id: this.id,
       fullname: this.fullname,
+      nickname: this.nickname || "",
       age: this.age,
       gender: this.gender,
       profession: this.profession,

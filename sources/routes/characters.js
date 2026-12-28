@@ -4,6 +4,7 @@
  */
 
 const { getTrustLevelInfo, getFriendshipLevelInfo, getRomanceLevelInfo, buildRandomCharacterPrompt, generateRandomCharacter, generateRandomPhraseForNpc, generateCharacterChatReply } = require("../ai-providers");
+const { Character } = require("../domain/Character");
 const { getRelationshipEnumsCatalog } = require("../domain/relationship-enums");
 const { speakElenaReply } = require("../voice-engine");
 const lmGpu = require("../lmstudio-gpu");
@@ -137,9 +138,13 @@ module.exports = async function handleCharacterRoutes(req, res, url) {
         const name = String(payload.fullname || "").trim() || "Sobrevivente Sem Nome";
         const desc = String(payload.description || payload.personality?.backstory || "").trim();
         const id = payload.id && String(payload.id).trim() ? String(payload.id).trim() : `gen_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+        const existingIdx = list.findIndex(c => c.id === id);
+        const existingNick = existingIdx >= 0 ? Character.sanitizeNickname(list[existingIdx].nickname) : "";
+        const nextNick = payload.nickname !== undefined ? Character.sanitizeNickname(payload.nickname) : existingNick;
         const entry = {
           id,
           fullname: name,
+          nickname: nextNick,
           age: Math.max(12, Math.min(90, Math.round(Number(payload.age) || 30))),
           gender: String(payload.gender || "").toLowerCase().startsWith("f") ? "female" : "male",
           profession: String(payload.profession || "Sobrevivente").trim(),
@@ -171,9 +176,12 @@ module.exports = async function handleCharacterRoutes(req, res, url) {
           state: payload.state || { currentOrder: "Aguardando" },
           createdAt: payload.createdAt || new Date().toISOString()
         };
-        const existingIdx = list.findIndex(c => c.id === id);
-        if (existingIdx >= 0) list[existingIdx] = entry;
-        else list.unshift(entry);
+        const saved = {
+          ...entry,
+          createdAt: payload.createdAt || new Date().toISOString()
+        };
+        if (existingIdx >= 0) list[existingIdx] = saved;
+        else list.unshift(saved);
         saveGeneratedCharacters(list.slice(0, 100));
         addLog("IA", `NPC salvo na lista: ${entry.fullname} (${entry.kokoroVoice}, pitch ${entry.pitchFactor}x)`);
         res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
@@ -405,12 +413,20 @@ module.exports = async function handleCharacterRoutes(req, res, url) {
         const newTrustInfo = getTrustLevelInfo(trustInfo.score + (deltas.trustDelta || 0));
         const newFriendshipInfo = getFriendshipLevelInfo(friendshipInfo.score + (deltas.friendshipDelta || 0));
         const newRomanceInfo = getRomanceLevelInfo(romanceInfo.score + (deltas.romanceDelta || 0), character.age);
-        if (deltas.trustDelta || deltas.friendshipDelta || deltas.romanceDelta) {
+        const nextNickname = aiRes.nickname ? Character.sanitizeNickname(aiRes.nickname) : "";
+        const nicknameChanged = Boolean(nextNickname && nextNickname !== (character.nickname || ""));
+        if (deltas.trustDelta || deltas.friendshipDelta || deltas.romanceDelta || nicknameChanged) {
           character.trust = newTrustInfo.score;
           character.friendship = newFriendshipInfo.score;
           character.romance = newRomanceInfo.score;
+          if (nicknameChanged) {
+            character.nickname = nextNickname;
+            addLog("IA", `[APELIDO ${character.fullname} -> "${character.nickname}"]`);
+          }
           saveGeneratedCharacters(list);
-          addLog("IA", `[STATUS ${character.fullname}] Conf ${deltas.trustDelta >= 0 ? "+" : ""}${deltas.trustDelta.toFixed(2)} -> ${newTrustInfo.score.toFixed(2)} | Amiz ${deltas.friendshipDelta >= 0 ? "+" : ""}${deltas.friendshipDelta.toFixed(2)} -> ${newFriendshipInfo.score.toFixed(2)} | Rom ${deltas.romanceDelta >= 0 ? "+" : ""}${deltas.romanceDelta.toFixed(2)} -> ${newRomanceInfo.score.toFixed(2)}`);
+          if (deltas.trustDelta || deltas.friendshipDelta || deltas.romanceDelta) {
+            addLog("IA", `[STATUS ${character.fullname}] Conf ${deltas.trustDelta >= 0 ? "+" : ""}${deltas.trustDelta.toFixed(2)} -> ${newTrustInfo.score.toFixed(2)} | Amiz ${deltas.friendshipDelta >= 0 ? "+" : ""}${deltas.friendshipDelta.toFixed(2)} -> ${newFriendshipInfo.score.toFixed(2)} | Rom ${deltas.romanceDelta >= 0 ? "+" : ""}${deltas.romanceDelta.toFixed(2)} -> ${newRomanceInfo.score.toFixed(2)}`);
+          }
         }
         addLog("IA", `[${character.fullname}] (${(llmMs / 1000).toFixed(2)}s): "${aiRes.reply}"`);
         let voiceRes = null;
@@ -436,6 +452,7 @@ module.exports = async function handleCharacterRoutes(req, res, url) {
         res.end(JSON.stringify({
           ok: true,
           reply: aiRes.reply,
+          nickname: character.nickname || "",
           action: aiRes.action,
           trustLevel: newTrustInfo,
           friendshipLevel: newFriendshipInfo,

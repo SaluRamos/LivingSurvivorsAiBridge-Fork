@@ -10,6 +10,7 @@ const {
   extractJsonObject,
   extractJsonStringField
 } = require("./providers/llm/utils");
+const { Character } = require("./domain/Character");
 const { getTrustLevelInfo, getFriendshipLevelInfo, getRomanceLevelInfo, clampStatusDelta } = require("./relationships");
 
 function callActiveLlmRaw(config, systemPrompt, userPrompt, temperature = 0.92, maxTokens = 750, expectJson = false) {
@@ -304,6 +305,7 @@ Crie uma frase nova e diferente que esse personagem diria agora respeitando exat
 
 async function generateCharacterChatReply(config, character, message, history = [], longTermFacts = []) {
   const name = character?.fullname || "Sobrevivente";
+  const currentNickname = Character.sanitizeNickname(character?.nickname);
   const age = character?.age || 30;
   const genderLabel = String(character?.gender || "").toLowerCase().startsWith("f") ? "Feminino" : "Masculino";
   const profession = character?.profession || "Sobrevivente";
@@ -334,7 +336,7 @@ async function generateCharacterChatReply(config, character, message, history = 
 
   const systemPrompt = `Você interpreta ${name}, um sobrevivente REAL no apocalipse zumbi de Project Zomboid (Knox Country, Kentucky, 1993).
 Ficha do personagem (MANTENHA-SE 100% FIEL A ELA — nunca invente ser outra pessoa ou criança):
-- Nome: ${name} | Sexo: ${genderLabel} | Idade: ${age} anos
+- Nome: ${name}${currentNickname ? ` | Apelido (nickname): ${currentNickname}` : " | Apelido (nickname): Nenhum definido"} | Sexo: ${genderLabel} | Idade: ${age} anos
 - Profissão antes do surto: ${profession}
 - Personalidade: ${trait}
 - Localização atual: ${loc}
@@ -356,6 +358,7 @@ Regras da conversa:
 - NÃO repita frases anteriores nem dê o mesmo discurso novamente. Mantenha uma conversa fluida e real.
 - Seja conciso (1 a 3 frases curtas).
 - No campo "reply", coloque APENAS a fala direta dita em voz alta. PROIBIDO incluir descrições de ações, sentimentos, gestos ou tom de voz entre parênteses (...) ou asteriscos *...*.
+- APELIDO (NICKNAME): Você tem permissão para definir ou atualizar o seu próprio "nickname" caso o jogador peça, sugira ou dê um apelido para você na conversa (por exemplo: "vou te chamar de Doc", "seu apelido agora é X", "pode ser Chico?"). Quando isso acontecer, preencha o campo JSON "nickname" com o novo apelido curto (apenas o apelido, sem aspas) E confirme verbalmente dentro da própria fala em "reply" que você aceitou/definiu o apelido. Caso o jogador NÃO esteja definindo/mudando seu apelido agora, retorne "nickname": null.
 ${ttsTagHint}
 
 AVALIAÇÃO DINÂMICA DOS STATUS (delta de -0.10 a +0.10 por turno; use 0.00 quando neutro):
@@ -365,6 +368,7 @@ AVALIAÇÃO DINÂMICA DOS STATUS (delta de -0.10 a +0.10 por turno; use 0.00 qua
 RESPONDA EXCLUSIVAMENTE EM JSON VÁLIDO (sem blocos markdown \`\`\`json ou texto fora do JSON):
 {
   "reply": "Apenas a fala direta",
+  "nickname": null,
   "trustDelta": 0.00,
   "friendshipDelta": 0.00,
   "romanceDelta": 0.00
@@ -380,17 +384,24 @@ RESPONDA EXCLUSIVAMENTE EM JSON VÁLIDO (sem blocos markdown \`\`\`json ou texto
 
   const raw = await callActiveLlmRaw(config, systemPrompt, userPrompt, 0.82, 900, true);
   let parsedReply = "";
+  let parsedNickname = "";
   let trustDelta = 0;
   let friendshipDelta = 0;
   let romanceDelta = 0;
   const obj = extractJsonObject(raw);
   if (obj) {
     parsedReply = obj.reply || obj.fala || obj.message || "";
+    const rawNick = obj.nickname !== undefined ? obj.nickname : obj.apelido;
+    parsedNickname = Character.sanitizeNickname(rawNick);
     trustDelta = clampStatusDelta(obj.trustDelta);
     friendshipDelta = clampStatusDelta(obj.friendshipDelta);
     romanceDelta = romanceInfo.disabled ? 0 : clampStatusDelta(obj.romanceDelta);
   } else {
     const recoveredField = extractJsonStringField(raw, ["reply", "fala", "message"]);
+    const recoveredNick = extractJsonStringField(raw, ["nickname", "apelido"]);
+    if (recoveredNick) {
+      parsedNickname = Character.sanitizeNickname(recoveredNick);
+    }
     if (recoveredField) {
       parsedReply = recoveredField;
     } else {
@@ -406,6 +417,7 @@ RESPONDA EXCLUSIVAMENTE EM JSON VÁLIDO (sem blocos markdown \`\`\`json ou texto
   if (!reply) throw new Error("A IA retornou uma resposta vazia.");
   return {
     reply,
+    nickname: parsedNickname || null,
     action: trustInfo.answersCalls ? "NONE" : "REFUSE",
     trustLevel: trustInfo,
     friendshipLevel: friendshipInfo,
