@@ -180,6 +180,19 @@ def _decode_audio_to_16k_float32(audio_bytes: bytes) -> np.ndarray:
     return (pcm_s16.astype(np.float32) / 32768.0).astype(np.float32)
 
 
+def _parse_bool_flag(raw_val, default=True):
+    if raw_val is None:
+        return default
+    if isinstance(raw_val, bool):
+        return raw_val
+    norm = str(raw_val).strip().lower()
+    if norm in ("0", "false", "no", "off"):
+        return False
+    if norm in ("1", "true", "yes", "on"):
+        return True
+    return default
+
+
 def _parse_transcription_request(content_type: str, body: bytes):
     ct_lower = str(content_type or "").lower()
     if "application/json" in ct_lower:
@@ -187,13 +200,15 @@ def _parse_transcription_request(content_type: str, body: bytes):
         audio_b64 = str(payload.get("audioBase64") or "")
         audio_bytes = base64.b64decode(audio_b64) if audio_b64 else b""
         lang = str(payload.get("language") or "pt").strip() or "pt"
-        return audio_bytes, lang
+        use_vad = _parse_bool_flag(payload.get("vadFilter", payload.get("vad_filter")), True)
+        return audio_bytes, lang, use_vad
 
     if "multipart/form-data" in ct_lower:
         header_bytes = f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode("latin-1")
         msg = BytesParser(policy=default_email_policy).parsebytes(header_bytes + body)
         audio_bytes = b""
         lang = "pt"
+        use_vad = True
         for part in msg.iter_parts():
             name = part.get_param("name", header="content-disposition")
             if name == "file":
@@ -206,9 +221,13 @@ def _parse_transcription_request(content_type: str, body: bytes):
                     val = payload.decode("utf-8", errors="ignore").strip()
                     if val:
                         lang = val
-        return audio_bytes, lang
+            elif name in ("vad_filter", "vadFilter"):
+                payload = part.get_payload(decode=True)
+                if payload is not None:
+                    use_vad = _parse_bool_flag(payload.decode("utf-8", errors="ignore"), True)
+        return audio_bytes, lang, use_vad
 
-    return body, "pt"
+    return body, "pt", True
 
 
 class WhisperHandler(http.server.BaseHTTPRequestHandler):
@@ -233,6 +252,7 @@ class WhisperHandler(http.server.BaseHTTPRequestHandler):
                     "model": MODEL_NAME,
                     "device": ACTIVE_DEVICE,
                     "computeType": ACTIVE_COMPUTE_TYPE,
+                    "vadFilter": True,
                 },
             )
             return
@@ -254,7 +274,7 @@ class WhisperHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(400, {"ok": False, "error": "Corpo da requisição vazio ou grande demais."})
                 return
             body = self.rfile.read(content_len)
-            audio_bytes, lang = _parse_transcription_request(self.headers.get("Content-Type", ""), body)
+            audio_bytes, lang, use_vad = _parse_transcription_request(self.headers.get("Content-Type", ""), body)
             if not audio_bytes or len(audio_bytes) < 100:
                 self._send_json(400, {"ok": False, "error": "Arquivo de áudio vazio ou inválido."})
                 return
@@ -268,13 +288,22 @@ class WhisperHandler(http.server.BaseHTTPRequestHandler):
                 segments, info = MODEL.transcribe(
                     audio_f32,
                     language=lang,
-                    beam_size=1,
-                    vad_filter=False,
+                    beam_size=3,
+                    vad_filter=use_vad,
+                    vad_parameters={
+                        "threshold": 0.42,
+                        "min_speech_duration_ms": 120,
+                        "min_silence_duration_ms": 350,
+                        "speech_pad_ms": 220,
+                    },
+                    no_speech_threshold=0.60,
+                    log_prob_threshold=-1.0,
+                    compression_ratio_threshold=2.2,
                     condition_on_previous_text=False,
                 )
                 parts = []
                 for seg in segments:
-                    if getattr(seg, "no_speech_prob", 0.0) > 0.78:
+                    if getattr(seg, "no_speech_prob", 0.0) > 0.72:
                         continue
                     txt = str(getattr(seg, "text", "") or "").strip()
                     if txt:

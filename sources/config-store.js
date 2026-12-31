@@ -23,6 +23,7 @@ let config = {
   sttLocalUrl: "http://127.0.0.1:8000/v1/audio/transcriptions",
   sttLocalModel: "small",
   sttGpu: "auto",
+  sttVoiceIsolation: "standard",
   groqKey: "",
   openaiKey: "",
   ollamaUrl: "http://127.0.0.1:11434",
@@ -47,11 +48,60 @@ let config = {
   port: 3000
 };
 
+function normalizeJsonBackstory(rawBackstory, charData = {}) {
+  const text = String(rawBackstory || "");
+  const trimmed = text.trim();
+  if (!trimmed.startsWith("{")) return text;
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const town = charData.spawnLocation?.baseTown || charData.spawnLocation?.town || "Knox County";
+      const complete = {
+        ...parsed,
+        fullname: charData.fullname || String(parsed.fullname || "").trim() || "Sobrevivente Desconhecido",
+        gender: charData.gender || (String(parsed.gender || "").toLowerCase().startsWith("f") ? "female" : "male"),
+        age: Number.isFinite(Number(charData.age)) ? Math.round(Number(charData.age)) : (Number(parsed.age) || 30),
+        profession: charData.profession || String(parsed.profession || "").trim() || "Sobrevivente",
+        trait: charData.personality?.trait || String(parsed.trait || parsed.personality?.trait || "").trim() || "Sobrevivente pragmático",
+        backstory: String(parsed.backstory || parsed.personality?.backstory || "").trim() || `Sobreviveu aos primeiros dias em ${town}.`,
+        values: charData.psychology?.values || String(parsed.values || parsed.psychology?.values || "").trim() || "Valoriza lealdade e sobrevivência."
+      };
+      return JSON.stringify(complete, null, 2);
+    }
+  } catch (e) {}
+  return text;
+}
+
+function stripLegacyCharacterFields(char) {
+  if (!char || typeof char !== "object") return char;
+  const clean = { ...char };
+  delete clean.appearance;
+  delete clean.quirk;
+  delete clean.radioEffect;
+
+  const cleanValues = String(clean.psychology?.values || "Sobrevivência em Knox County.").trim();
+  clean.psychology = { values: cleanValues };
+
+  if (clean.personality && typeof clean.personality === "object") {
+    const cleanTrait = String(clean.personality.trait || "").trim() || "Sobrevivente pragmático";
+    const cleanBackstory = normalizeJsonBackstory(clean.personality.backstory, {
+      ...clean,
+      personality: { ...clean.personality, trait: cleanTrait },
+      psychology: clean.psychology
+    });
+    clean.personality = {
+      trait: cleanTrait,
+      backstory: cleanBackstory
+    };
+  }
+  return clean;
+}
+
 function loadGeneratedCharacters() {
   try {
     if (fs.existsSync(GENERATED_CHARS_FILE)) {
       const data = JSON.parse(fs.readFileSync(GENERATED_CHARS_FILE, "utf8"));
-      if (Array.isArray(data)) return data;
+      if (Array.isArray(data)) return data.map(stripLegacyCharacterFields);
     }
   } catch (e) {}
   return [];
@@ -59,7 +109,8 @@ function loadGeneratedCharacters() {
 
 function saveGeneratedCharacters(list) {
   try {
-    fs.writeFileSync(GENERATED_CHARS_FILE, JSON.stringify(list, null, 2), "utf8");
+    const sanitized = Array.isArray(list) ? list.map(stripLegacyCharacterFields) : [];
+    fs.writeFileSync(GENERATED_CHARS_FILE, JSON.stringify(sanitized, null, 2), "utf8");
   } catch (e) {}
 }
 
@@ -247,6 +298,8 @@ module.exports = {
   saveConfig,
   loadGeneratedCharacters,
   saveGeneratedCharacters,
+  stripLegacyCharacterFields,
+  normalizeJsonBackstory,
   loadCharacterMemories,
   saveCharacterMemories,
   getCharacterMemory,

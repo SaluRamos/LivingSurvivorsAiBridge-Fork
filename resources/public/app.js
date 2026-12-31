@@ -4,6 +4,7 @@ let currentProvider = "gemini";
     let ttsModelsCatalog = [];
     let savedSttProvider = "local";
     let savedSttLocalUrl = "http://127.0.0.1:8000/v1/audio/transcriptions";
+    let savedSttVoiceIsolation = "standard";
     let configLoaded = false;
     let configRetryTimer = null;
 
@@ -39,8 +40,6 @@ let currentProvider = "gemini";
       if (engineEl) engineEl.textContent = shortName;
       const titleEl = document.getElementById('npcCreatorTtsName');
       if (titleEl) titleEl.textContent = shortName;
-      const savedLbl = document.getElementById('savedNpcTtsName');
-      if (savedLbl) savedLbl.textContent = shortName;
     }
 
     function selectTtsProvider(id) {
@@ -189,10 +188,13 @@ let currentProvider = "gemini";
       stream: null,
       audioContext: null,
       sourceNode: null,
+      highPassNode: null,
+      lowPassNode: null,
       processorNode: null,
       silentGainNode: null,
       workletBlobUrl: null,
       resampler: null,
+      speechBandFilter: null,
       noiseFloor: 0.003,
       onsetStreak: 0,
       isSpeaking: false,
@@ -226,10 +228,46 @@ let currentProvider = "gemini";
       return 'Local — Whisper (' + (localUrl || 'http://127.0.0.1:8000/v1/audio/transcriptions') + ')';
     }
 
+    function getVoiceIsolationLabel(mode) {
+      const m = String(mode || 'standard').toLowerCase();
+      if (m === 'off') return 'Desativado';
+      if (m === 'aggressive') return 'Forte';
+      return 'Padrão';
+    }
+
     function updateSttActiveMethodLabel() {
       const el = document.getElementById('sttActiveMethodLabel');
       if (!el) return;
-      el.textContent = 'Método STT ativo: ' + getSttMethodDescription(savedSttProvider, savedSttLocalUrl);
+      el.textContent = 'Método STT ativo: ' + getSttMethodDescription(savedSttProvider, savedSttLocalUrl) +
+        ' · Isolamento de voz: ' + getVoiceIsolationLabel(savedSttVoiceIsolation);
+    }
+
+    function applyLiveBrowserAudioFilters() {
+      const mode = String(savedSttVoiceIsolation || 'standard').toLowerCase();
+      if (sttLiveState.highPassNode) {
+        sttLiveState.highPassNode.frequency.value = mode === 'off' ? 10 : (mode === 'aggressive' ? 115 : 95);
+      }
+      if (sttLiveState.lowPassNode) {
+        sttLiveState.lowPassNode.frequency.value = mode === 'off' ? 20000 : (mode === 'aggressive' ? 6800 : 7200);
+      }
+    }
+
+    async function onQuickIsolationChange(mode) {
+      const norm = ['off', 'standard', 'aggressive'].includes(String(mode)) ? String(mode) : 'standard';
+      savedSttVoiceIsolation = norm;
+      const mainSel = document.getElementById('sttVoiceIsolation');
+      if (mainSel) mainSel.value = norm;
+      const quickSel = document.getElementById('sttIsolationQuickSelect');
+      if (quickSel) quickSel.value = norm;
+      updateSttActiveMethodLabel();
+      applyLiveBrowserAudioFilters();
+      try {
+        await fetch('/api/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sttVoiceIsolation: norm })
+        });
+      } catch (e) {}
     }
 
     function setSttBanner(message, isError = false) {
@@ -439,7 +477,9 @@ let currentProvider = "gemini";
       const pcm16k = sttLiveState.resampler.push(rawFloat32);
       if (!pcm16k || pcm16k.length === 0) return;
 
-      const rms = window.SttLiveUtils.computeRms(pcm16k);
+      const rms = (savedSttVoiceIsolation !== 'off' && sttLiveState.speechBandFilter)
+        ? sttLiveState.speechBandFilter.computeBandRms(pcm16k)
+        : window.SttLiveUtils.computeRms(pcm16k);
       sttLiveState.meterLevel = Math.min(1, Math.max(sttLiveState.meterLevel * 0.6, Math.min(1, rms * 11)));
       const threshold = Math.max(0.007, Math.min(0.035, sttLiveState.noiseFloor * 2.6));
       const now = performance.now();
@@ -550,6 +590,12 @@ let currentProvider = "gemini";
         await audioContext.resume();
 
         const sourceNode = audioContext.createMediaStreamSource(stream);
+        const highPassNode = audioContext.createBiquadFilter();
+        highPassNode.type = 'highpass';
+        highPassNode.Q.value = 0.7071;
+        const lowPassNode = audioContext.createBiquadFilter();
+        lowPassNode.type = 'lowpass';
+        lowPassNode.Q.value = 0.7071;
         const silentGainNode = audioContext.createGain();
         silentGainNode.gain.value = 0;
 
@@ -580,17 +626,23 @@ let currentProvider = "gemini";
           };
         }
 
-        sourceNode.connect(processorNode);
+        sourceNode.connect(highPassNode);
+        highPassNode.connect(lowPassNode);
+        lowPassNode.connect(processorNode);
         processorNode.connect(silentGainNode);
         silentGainNode.connect(audioContext.destination);
 
         sttLiveState.stream = stream;
         sttLiveState.audioContext = audioContext;
         sttLiveState.sourceNode = sourceNode;
+        sttLiveState.highPassNode = highPassNode;
+        sttLiveState.lowPassNode = lowPassNode;
         sttLiveState.processorNode = processorNode;
         sttLiveState.silentGainNode = silentGainNode;
         sttLiveState.workletBlobUrl = workletBlobUrl;
         sttLiveState.resampler = window.SttLiveUtils.createStreamResampler(audioContext.sampleRate, 16000);
+        sttLiveState.speechBandFilter = window.SttLiveUtils.createSpeechBandFilter(16000);
+        applyLiveBrowserAudioFilters();
         sttLiveState.noiseFloor = 0.003;
         sttLiveState.onsetStreak = 0;
         sttLiveState.isSpeaking = false;
@@ -649,6 +701,8 @@ let currentProvider = "gemini";
       sttLiveState.meterLevel = 0;
 
       try { sttLiveState.sourceNode?.disconnect(); } catch (e) {}
+      try { sttLiveState.highPassNode?.disconnect(); } catch (e) {}
+      try { sttLiveState.lowPassNode?.disconnect(); } catch (e) {}
       try {
         if (sttLiveState.processorNode) {
           if (sttLiveState.processorNode.port) sttLiveState.processorNode.port.onmessage = null;
@@ -658,8 +712,11 @@ let currentProvider = "gemini";
       } catch (e) {}
       try { sttLiveState.silentGainNode?.disconnect(); } catch (e) {}
       sttLiveState.sourceNode = null;
+      sttLiveState.highPassNode = null;
+      sttLiveState.lowPassNode = null;
       sttLiveState.processorNode = null;
       sttLiveState.silentGainNode = null;
+      sttLiveState.speechBandFilter = null;
 
       if (sttLiveState.workletBlobUrl) {
         try { URL.revokeObjectURL(sttLiveState.workletBlobUrl); } catch (e) {}
@@ -777,6 +834,11 @@ let currentProvider = "gemini";
           savedSttLocalUrl = data.sttLocalUrl;
           if (document.getElementById('sttLocalUrl')) document.getElementById('sttLocalUrl').value = data.sttLocalUrl;
         }
+        savedSttVoiceIsolation = ['off', 'standard', 'aggressive'].includes(data.sttVoiceIsolation)
+          ? data.sttVoiceIsolation
+          : 'standard';
+        if (document.getElementById('sttVoiceIsolation')) document.getElementById('sttVoiceIsolation').value = savedSttVoiceIsolation;
+        if (document.getElementById('sttIsolationQuickSelect')) document.getElementById('sttIsolationQuickSelect').value = savedSttVoiceIsolation;
         updateSttActiveMethodLabel();
         if (data.groqKey) document.getElementById('groqKey').value = data.groqKey;
         if (data.ollamaUrl) document.getElementById('ollamaUrl').value = data.ollamaUrl;
@@ -960,6 +1022,7 @@ let currentProvider = "gemini";
         geminiModel: document.getElementById('geminiModel')?.value || 'gemini-2.5-flash-lite',
         sttProvider: document.getElementById('sttProvider')?.value || 'local',
         sttLocalUrl: document.getElementById('sttLocalUrl')?.value.trim() || 'http://127.0.0.1:8000/v1/audio/transcriptions',
+        sttVoiceIsolation: document.getElementById('sttVoiceIsolation')?.value || savedSttVoiceIsolation || 'standard',
         groqKey: document.getElementById('groqKey').value.trim(),
         ollamaUrl: document.getElementById('ollamaUrl').value.trim(),
         ollamaModel: document.getElementById('ollamaModel').value.trim(),
@@ -990,7 +1053,12 @@ let currentProvider = "gemini";
         if (res.ok) {
           savedSttProvider = payload.sttProvider;
           savedSttLocalUrl = payload.sttLocalUrl;
+          savedSttVoiceIsolation = payload.sttVoiceIsolation;
+          if (document.getElementById('sttIsolationQuickSelect')) {
+            document.getElementById('sttIsolationQuickSelect').value = savedSttVoiceIsolation;
+          }
           updateSttActiveMethodLabel();
+          applyLiveBrowserAudioFilters();
           await loadConfig();
         }
         showAlert(data.message || 'Configuração salva!', false);
@@ -1289,6 +1357,37 @@ let currentProvider = "gemini";
     let generatedChars = [];
     let selectedGenCharId = null;
     let currentDraftMeta = null;
+    let npcPromptPreviewTimer = null;
+
+    function getDraftFullnameSeed() {
+      const el = document.getElementById('npcNameInput');
+      if (!el || el.dataset.autoGenerated === 'true') return '';
+      return el.value.trim();
+    }
+
+    function onNpcNameInput() {
+      const el = document.getElementById('npcNameInput');
+      if (el) delete el.dataset.autoGenerated;
+      clearTimeout(npcPromptPreviewTimer);
+      npcPromptPreviewTimer = setTimeout(() => {
+        refreshNpcPromptPreview();
+      }, 220);
+    }
+
+    function getDraftDescriptionSeed() {
+      const el = document.getElementById('npcDescInput');
+      if (!el || el.dataset.autoGenerated === 'true') return '';
+      return el.value.trim();
+    }
+
+    function onNpcDescInput() {
+      const el = document.getElementById('npcDescInput');
+      if (el) delete el.dataset.autoGenerated;
+      clearTimeout(npcPromptPreviewTimer);
+      npcPromptPreviewTimer = setTimeout(() => {
+        refreshNpcPromptPreview();
+      }, 220);
+    }
 
     async function refreshNpcPromptPreview() {
       const box = document.getElementById('npcPromptPreview');
@@ -1296,7 +1395,9 @@ let currentProvider = "gemini";
       const city = document.getElementById('genCity')?.value || 'random';
       const gender = document.getElementById('genGender')?.value || 'random';
       const ageRange = document.getElementById('genAgeRange')?.value || 'random';
-      const personality = document.getElementById('genPersonality')?.value || 'random';
+      const profession = document.getElementById('genProfession')?.value || 'random';
+      const fullname = getDraftFullnameSeed();
+      const description = getDraftDescriptionSeed();
       const fixedLocation = (pzMapMarker && currentDraftMeta?.spawnLocation && currentDraftMeta.spawnLocation.x === pzMapMarker.x && currentDraftMeta.spawnLocation.y === pzMapMarker.y)
         ? currentDraftMeta.spawnLocation
         : null;
@@ -1304,7 +1405,7 @@ let currentProvider = "gemini";
         const res = await fetch('/api/characters/preview-prompt', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ city, gender, ageRange, personality, z: pzMapZ, fixedLocation })
+          body: JSON.stringify({ city, gender, ageRange, profession, fullname, description, z: pzMapZ, fixedLocation })
         });
         const data = await res.json();
         if (data.ok && data.fullPrompt) {
@@ -1318,15 +1419,20 @@ let currentProvider = "gemini";
       const city = document.getElementById('genCity')?.value || 'random';
       const gender = document.getElementById('genGender')?.value || 'random';
       const ageRange = document.getElementById('genAgeRange')?.value || 'random';
-      const personality = document.getElementById('genPersonality')?.value || 'random';
+      const profession = document.getElementById('genProfession')?.value || 'random';
+      const fullname = getDraftFullnameSeed();
+      const hadUserName = Boolean(fullname);
+      const description = getDraftDescriptionSeed();
       if (btn) { btn.disabled = true; btn.textContent = 'Gerando...'; }
       const thinking = document.getElementById('genThinkingEnabled')?.checked === true;
-      showAlert('Gerando personagem aleatório + background com a IA...', false);
+      showAlert(description
+        ? 'Gerando personagem com base na sua descrição usando a IA...'
+        : 'Gerando personagem aleatório + background com a IA...', false);
       try {
         const res = await fetch('/api/characters/generate-draft', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ city, gender, ageRange, personality, z: pzMapZ, thinking })
+          body: JSON.stringify({ city, gender, ageRange, profession, fullname, description, z: pzMapZ, thinking })
         });
         const data = await res.json();
         if (!data.ok || !data.character) {
@@ -1339,11 +1445,19 @@ let currentProvider = "gemini";
           const pBox = document.getElementById('npcPromptPreview');
           if (pBox) pBox.value = c.promptSent;
         }
-        document.getElementById('npcNameInput').value = c.fullname || '';
-        document.getElementById('npcDescInput').value = c.llmJson
-          ? JSON.stringify(c.llmJson, null, 2)
-          : (c.personality?.backstory || '');
-        document.getElementById('draftGreetingText').value = c.greeting || '';
+        const nameEl = document.getElementById('npcNameInput');
+        if (nameEl) {
+          nameEl.value = c.fullname || '';
+          if (hadUserName) delete nameEl.dataset.autoGenerated;
+          else nameEl.dataset.autoGenerated = 'true';
+        }
+        const descEl = document.getElementById('npcDescInput');
+        if (descEl) {
+          descEl.value = c.llmJson
+            ? JSON.stringify(c.llmJson, null, 2)
+            : (c.personality?.backstory || '');
+          descEl.dataset.autoGenerated = 'true';
+        }
         if (c.spawnLocation && Number.isFinite(c.spawnLocation.x)) {
           setMapMarker(c.spawnLocation.x, c.spawnLocation.y, false, c.spawnLocation.z ?? 0);
           focusMapOn(c.spawnLocation.x, c.spawnLocation.y, 2.4);
@@ -1353,43 +1467,6 @@ let currentProvider = "gemini";
         showAlert('Erro ao gerar rascunho: ' + e.message, true);
       } finally {
         if (btn) { btn.disabled = false; btn.textContent = 'Aleatório'; }
-      }
-    }
-
-    async function generateRandomPhrase() {
-      const btn = document.getElementById('btnRandomPhrase');
-      const name = document.getElementById('npcNameInput')?.value.trim() || 'Sobrevivente';
-      const description = document.getElementById('npcDescInput')?.value.trim() || '';
-      if (btn) { btn.disabled = true; btn.textContent = 'Gerando frase...'; }
-      const selectedChar = generatedChars.find(x => x.id === selectedGenCharId);
-      const lang = selectedChar?.lang || 'pt-br';
-      const mode = selectedChar?.radioEffect ? 'RADIO' : 'FACE_TO_FACE';
-      const trust = selectedChar && typeof selectedChar.trust === 'number'
-        ? (selectedChar.trust > 1 ? selectedChar.trust / 100 : selectedChar.trust)
-        : 0.5;
-      try {
-        const res = await fetch('/api/characters/random-phrase', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ name, description, lang, mode, trust })
-        });
-        const data = await res.json();
-        if (data.ok && data.phrase) {
-          const greetingInput = document.getElementById('draftGreetingText');
-          if (greetingInput) greetingInput.value = data.phrase;
-          if (selectedChar) {
-            selectedChar.greeting = data.phrase;
-            const testInput = document.getElementById('npcVoiceTestText');
-            if (testInput) testInput.value = data.phrase;
-          }
-          showAlert(selectedChar ? 'Frase pronta para testar nas opções da conversa.' : 'Saudação gerada para o rascunho.', false);
-        } else {
-          showAlert('Erro ao gerar frase: ' + (data.error || 'falha'), true);
-        }
-      } catch (e) {
-        showAlert('Erro ao gerar frase: ' + e.message, true);
-      } finally {
-        if (btn) { btn.disabled = false; btn.textContent = 'Nova Frase Aleatória'; }
       }
     }
 
@@ -1404,11 +1481,9 @@ let currentProvider = "gemini";
         ...base,
         fullname: name,
         description: document.getElementById('npcDescInput')?.value.trim() || '',
-        greeting: document.getElementById('draftGreetingText')?.value.trim() || base.greeting || '',
+        greeting: base.greeting || '',
         kokoroVoice: base.kokoroVoice || 'pf_dora',
         lang: base.lang || 'pt-br',
-        mode: base.mode || 'FACE_TO_FACE',
-        radioEffect: base.radioEffect === true || base.mode === 'RADIO',
         pitchFactor: Number(base.pitchFactor) || 1.0,
         speed: Number(base.speed) || 1.0
       };
@@ -1662,7 +1737,6 @@ let currentProvider = "gemini";
         box.innerHTML = '<div style="color:var(--text-muted); font-size:0.9rem;">Clique em <strong>Gerar Novo NPC</strong> para criar um personagem completo com a IA conectada.</div>';
         return;
       }
-      const psy = c.psychology || {};
       const trustInfo = getNpcTrustInfo(c.trust);
       c.trust = trustInfo.score;
       const friendshipInfo = getNpcFriendshipInfo(c.friendship);
@@ -1696,20 +1770,43 @@ let currentProvider = "gemini";
         : '';
       box.innerHTML =
         '<div style="display:flex; justify-content:space-between; align-items:flex-start; gap:10px; margin-bottom:10px;">'
-        + '<div><div style="font-size:1.1rem; font-weight:700;">' + escHtml(c.fullname) + ' · ' + c.age + ' anos (' + (c.gender === 'female' ? 'Fem' : 'Masc') + ')</div>'
-        + '<div style="font-size:0.84rem; color:#38bdf8;">' + escHtml(c.profession) + ' — ' + escHtml(c.personality?.trait || '') + '</div></div>'
+        + '<div><div class="npc-name-header-row">'
+        + '<span id="npcDetailNameSlot"><span id="npcDetailNameText">' + escHtml(c.fullname) + '</span></span>'
+        + '<button type="button" id="btnNpcNameEditToggle" class="npc-name-icon-btn" data-editing="false" onclick="toggleNpcFieldEdit(\'name\')" title="Editar nome" aria-label="Editar nome">'
+        + '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>'
+        + '</button>'
+        + '<span>·</span>'
+        + '<span id="npcDetailAgeSlot"><span id="npcDetailAgeText">' + c.age + ' anos</span></span>'
+        + '<button type="button" id="btnNpcAgeEditToggle" class="npc-name-icon-btn" data-editing="false" onclick="toggleNpcFieldEdit(\'age\')" title="Editar idade" aria-label="Editar idade">'
+        + '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>'
+        + '</button>'
+        + '<span>·</span>'
+        + '<span id="npcDetailGenderSlot"><span id="npcDetailGenderText">(' + (c.gender === 'female' ? 'Fem' : 'Masc') + ')</span></span>'
+        + '<button type="button" id="btnNpcGenderEditToggle" class="npc-name-icon-btn" data-editing="false" onclick="toggleNpcFieldEdit(\'gender\')" title="Editar sexo" aria-label="Editar sexo">'
+        + '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>'
+        + '</button>'
+        + '</div>'
+        + '<div style="font-size:0.84rem; color:#38bdf8;">' + escHtml(c.profession) + (c.personality?.trait ? ' — ' + escHtml(c.personality.trait) : '') + '</div></div>'
         + '<div style="display:flex; gap:6px;">'
         + '<button type="button" class="btn btn-secondary" style="padding:6px 10px; font-size:0.8rem;" onclick="speakGeneratedGreeting()">Testar voz atual</button>'
         + '<button type="button" class="btn btn-secondary" style="padding:6px 10px; font-size:0.8rem; color:#f87171;" onclick="deleteGeneratedNpc(\'' + c.id + '\')">Excluir</button>'
         + '</div></div>'
         + locHtml
-        + '<div style="font-size:0.86rem; line-height:1.45; margin-bottom:8px;"><strong>Backstory:</strong> ' + escHtml(c.personality?.backstory || '') + '</div>'
+        + '<div style="font-size:0.86rem; line-height:1.45; margin-bottom:8px;">'
+        + '<div style="display:flex; align-items:center; gap:6px; margin-bottom:4px;">'
+        + '<strong>Backstory:</strong>'
+        + '<button type="button" id="btnNpcBackstoryEditToggle" class="npc-name-icon-btn" data-editing="false" onclick="toggleNpcFieldEdit(\'backstory\')" title="Editar backstory" aria-label="Editar backstory">'
+        + NPC_PENCIL_ICON_SVG
+        + '</button>'
+        + '</div>'
+        + '<div id="npcDetailBackstorySlot"><span id="npcDetailBackstoryText" style="white-space:pre-wrap;">' + escHtml(c.personality?.backstory || '') + '</span></div>'
+        + '</div>'
         + rels
-        + '<div style="font-size:0.83rem; color:var(--text-muted); margin-bottom:6px;"><strong>Valores:</strong> ' + escHtml(psy.values || '') + '</div>'
-        + '<div style="font-size:0.83rem; color:var(--text-muted); margin-bottom:6px;"><strong>Aparência:</strong> ' + escHtml(c.appearance || '') + ' · <strong>Mania:</strong> ' + escHtml(c.quirk || '') + '</div>'
-        + '<div style="font-size:0.8rem; color:#34d399; margin-bottom:10px;">Voz do TTS (<span id="savedNpcTtsName">' + escHtml(getSelectedTtsShortName(currentTtsProvider)) + '</span>): <code>' + escHtml(c.kokoroVoice) + '</code> (pitch ' + c.pitchFactor + 'x) · Teimosia ' + (psy.stubbornness ?? 50) + ' | Empatia ' + (psy.empathy ?? 50) + ' | Coragem ' + (psy.courage ?? 50) + '</div>'
-        + '<div style="font-size:0.85rem; background:rgba(0,0,0,0.28); padding:8px 10px; border-radius:8px; margin-bottom:10px; font-style:italic;">"' + escHtml(c.greeting || '') + '"</div>'
+        + (c.greeting ? '<div style="font-size:0.85rem; background:rgba(0,0,0,0.28); padding:8px 10px; border-radius:8px; margin-bottom:10px; font-style:italic;">"' + escHtml(c.greeting) + '"</div>' : '')
         + buildConversationVoiceOptionsHtml(c)
+        + '<details style="margin:10px 0; background:rgba(15,23,42,0.62); border:1px solid rgba(56,189,248,0.2); border-radius:8px; padding:8px 10px;">'
+        + '<summary style="cursor:pointer; font-size:0.82rem; color:#7dd3fc; user-select:none;">Relacionamento (Confiança, Amizade' + (isAdult ? ', Romance' : '') + ')</summary>'
+        + '<div style="margin-top:10px;">'
         + '<div style="background:rgba(15,23,42,0.55); border:1px solid rgba(255,255,255,0.08); border-radius:8px; padding:8px 10px; margin-bottom:10px;">'
         + '<div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:5px;">'
         + '<span id="npcTrustLabel" style="font-size:0.8rem; color:' + trustInfo.color + ';">Confiança: <strong>' + trustInfo.score.toFixed(2) + '</strong> — Nível ' + trustInfo.level + '/20 (<strong>' + trustInfo.enumName + '</strong>) &bull; ' + (trustInfo.answersCalls ? 'Atende chamados' : 'Recusa chamados') + '</span>'
@@ -1719,6 +1816,8 @@ let currentProvider = "gemini";
         + '</div>'
         + friendshipSliderHtml
         + romanceSliderHtml
+        + '</div>'
+        + '</details>'
         + '<div class="npc-voice-controls">'
         + '<button type="button" id="btnNpcMicToggle" class="npc-mic-toggle" aria-label="Ativar microfone" aria-pressed="' + (micEnabled ? 'true' : 'false') + '" title="Ativar microfone" onclick="toggleNpcMic()">'
         + '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3Z"/><path d="M19 11a7 7 0 0 1-14 0M12 18v4m-4 0h8"/></svg>'
@@ -1739,6 +1838,209 @@ let currentProvider = "gemini";
         + '<textarea id="npcChatPromptPreview" rows="12" readonly placeholder="Envie uma mensagem para visualizar exatamente o prompt (incluindo nível de confiança) enviado à LLM..." style="width:100%; margin-top:8px; padding:8px; border-radius:6px; background:rgba(2,6,23,0.85); color:#94a3b8; border:1px solid rgba(255,255,255,0.08); font-family:monospace; font-size:11px; line-height:1.4; resize:vertical;"></textarea>'
         + '</details>';
       renderNpcChatHistory(c);
+    }
+
+    const NPC_PENCIL_ICON_SVG = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>';
+    const NPC_CHECK_ICON_SVG = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>';
+
+    const NPC_EDITABLE_FIELDS = {
+      name: {
+        slotId: 'npcDetailNameSlot',
+        btnId: 'btnNpcNameEditToggle',
+        inputId: 'npcDetailNameInput',
+        textId: 'npcDetailNameText',
+        editTitle: 'Editar nome',
+        saveTitle: 'Salvar nome',
+        getDisplay: (c) => c.fullname || '',
+        createControl: (c) => {
+          const input = document.createElement('input');
+          input.type = 'text';
+          input.className = 'npc-name-edit-input';
+          input.maxLength = 120;
+          input.value = c.fullname || '';
+          input.setAttribute('aria-label', 'Novo nome do NPC');
+          return input;
+        },
+        readPayload: (el) => {
+          const val = el.value.trim();
+          if (!val) return { error: 'O nome do NPC não pode ficar em branco.' };
+          return { payload: { fullname: val }, label: 'Nome do NPC atualizado para "' + val + '"!' };
+        }
+      },
+      age: {
+        slotId: 'npcDetailAgeSlot',
+        btnId: 'btnNpcAgeEditToggle',
+        inputId: 'npcDetailAgeInput',
+        textId: 'npcDetailAgeText',
+        editTitle: 'Editar idade',
+        saveTitle: 'Salvar idade',
+        getDisplay: (c) => (Number(c.age) || 30) + ' anos',
+        createControl: (c) => {
+          const input = document.createElement('input');
+          input.type = 'number';
+          input.className = 'npc-age-edit-input';
+          input.min = '5';
+          input.max = '90';
+          input.value = String(Number(c.age) || 30);
+          input.setAttribute('aria-label', 'Nova idade do NPC');
+          return input;
+        },
+        readPayload: (el) => {
+          const n = Number(el.value);
+          if (!Number.isFinite(n) || n < 5 || n > 90) {
+            return { error: 'Informe uma idade válida entre 5 e 90 anos.' };
+          }
+          const age = Math.round(n);
+          return { payload: { age }, label: 'Idade do NPC atualizada para ' + age + ' anos!' };
+        }
+      },
+      gender: {
+        slotId: 'npcDetailGenderSlot',
+        btnId: 'btnNpcGenderEditToggle',
+        inputId: 'npcDetailGenderInput',
+        textId: 'npcDetailGenderText',
+        editTitle: 'Editar sexo',
+        saveTitle: 'Salvar sexo',
+        getDisplay: (c) => '(' + (c.gender === 'female' ? 'Fem' : 'Masc') + ')',
+        createControl: (c) => {
+          const sel = document.createElement('select');
+          sel.className = 'npc-gender-edit-select';
+          sel.setAttribute('aria-label', 'Novo sexo do NPC');
+          sel.innerHTML = '<option value="male">Masculino</option><option value="female">Feminino</option>';
+          sel.value = c.gender === 'female' ? 'female' : 'male';
+          return sel;
+        },
+        readPayload: (el) => {
+          const gender = el.value === 'female' ? 'female' : 'male';
+          return { payload: { gender }, label: 'Sexo do NPC atualizado para ' + (gender === 'female' ? 'Feminino' : 'Masculino') + '!' };
+        }
+      },
+      backstory: {
+        slotId: 'npcDetailBackstorySlot',
+        btnId: 'btnNpcBackstoryEditToggle',
+        inputId: 'npcDetailBackstoryInput',
+        textId: 'npcDetailBackstoryText',
+        multiline: true,
+        editTitle: 'Editar backstory',
+        saveTitle: 'Salvar backstory',
+        getDisplay: (c) => c.personality?.backstory || '',
+        createControl: (c) => {
+          const ta = document.createElement('textarea');
+          ta.className = 'npc-backstory-edit-input';
+          ta.rows = 5;
+          ta.value = c.personality?.backstory || '';
+          ta.setAttribute('aria-label', 'Novo backstory do NPC');
+          return ta;
+        },
+        readPayload: (el) => {
+          const val = el.value.trim();
+          if (!val) return { error: 'O backstory do NPC não pode ficar em branco.' };
+          return { payload: { backstory: val }, label: 'Backstory do NPC atualizado!' };
+        }
+      }
+    };
+
+    function setNpcFieldDisplayMode(fieldKey, c) {
+      const cfg = NPC_EDITABLE_FIELDS[fieldKey];
+      if (!cfg) return;
+      const slot = document.getElementById(cfg.slotId);
+      const btn = document.getElementById(cfg.btnId);
+      if (slot) {
+        const span = document.createElement('span');
+        span.id = cfg.textId;
+        if (cfg.multiline) span.style.whiteSpace = 'pre-wrap';
+        span.textContent = c ? cfg.getDisplay(c) : '';
+        slot.innerHTML = '';
+        slot.appendChild(span);
+      }
+      if (btn) {
+        btn.dataset.editing = 'false';
+        btn.disabled = false;
+        btn.className = 'npc-name-icon-btn';
+        btn.title = cfg.editTitle;
+        btn.setAttribute('aria-label', cfg.editTitle);
+        btn.innerHTML = NPC_PENCIL_ICON_SVG;
+      }
+    }
+
+    function toggleNpcNameEdit() {
+      return toggleNpcFieldEdit('name');
+    }
+
+    function toggleNpcFieldEdit(fieldKey) {
+      const cfg = NPC_EDITABLE_FIELDS[fieldKey];
+      const c = generatedChars.find(x => x.id === selectedGenCharId);
+      if (!cfg || !c) return;
+      const btn = document.getElementById(cfg.btnId);
+      const slot = document.getElementById(cfg.slotId);
+      if (!btn || !slot) return;
+
+      if (btn.dataset.editing === 'true') {
+        saveEditedNpcField(fieldKey);
+        return;
+      }
+
+      const control = cfg.createControl(c);
+      control.id = cfg.inputId;
+      control.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter' && (!cfg.multiline || event.ctrlKey || event.metaKey)) {
+          event.preventDefault();
+          saveEditedNpcField(fieldKey);
+        } else if (event.key === 'Escape') {
+          event.preventDefault();
+          setNpcFieldDisplayMode(fieldKey, c);
+        }
+      });
+      slot.innerHTML = '';
+      slot.appendChild(control);
+
+      btn.dataset.editing = 'true';
+      btn.className = 'npc-name-icon-btn is-saving';
+      btn.title = cfg.saveTitle;
+      btn.setAttribute('aria-label', cfg.saveTitle);
+      btn.innerHTML = NPC_CHECK_ICON_SVG;
+
+      control.focus();
+      if (!cfg.multiline && typeof control.select === 'function') control.select();
+    }
+
+    async function saveEditedNpcField(fieldKey) {
+      const cfg = NPC_EDITABLE_FIELDS[fieldKey];
+      const c = generatedChars.find(x => x.id === selectedGenCharId);
+      const control = cfg ? document.getElementById(cfg.inputId) : null;
+      const btn = cfg ? document.getElementById(cfg.btnId) : null;
+      if (!cfg || !c || !control) return;
+
+      const parsed = cfg.readPayload(control);
+      if (parsed.error) {
+        showAlert(parsed.error, true);
+        control.focus();
+        return;
+      }
+
+      if (btn) btn.disabled = true;
+      try {
+        const res = await fetch('/api/characters/profile', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ characterId: c.id, ...parsed.payload })
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          throw new Error(data.error || 'falha ao salvar alterações');
+        }
+        if (Array.isArray(data.characters)) {
+          generatedChars = data.characters;
+        } else if (data.character) {
+          Object.assign(c, data.character);
+        }
+        renderCharacterList();
+        renderSelectedCharacter();
+        showAlert(parsed.label, false);
+      } catch (e) {
+        if (btn) btn.disabled = false;
+        showAlert('Erro ao atualizar NPC: ' + e.message, true);
+      }
     }
 
     async function loadMapTowns() {
@@ -1791,6 +2093,12 @@ let currentProvider = "gemini";
       return testSelectedNpcVoice();
     }
 
+    let npcSoundRadioEffect = false;
+
+    function onNpcRadioEffectToggle(checked) {
+      npcSoundRadioEffect = Boolean(checked);
+    }
+
     function buildConversationVoiceOptionsHtml(c) {
       const voiceOptions = [...voiceCatalog.voices];
       const selectedVoice = String(c.kokoroVoice || (voiceCatalog.provider === 'neutts-mini' ? 'beatriz' : 'pf_dora'));
@@ -1802,7 +2110,6 @@ let currentProvider = "gemini";
       const languages = [...voiceCatalog.languages];
       if (savedLang && !languages.includes(savedLang)) languages.unshift(savedLang);
       if (languages.length === 0) languages.push('pt-br');
-      const radioChecked = c.radioEffect === true || (c.radioEffect === undefined && c.mode === 'RADIO');
       const voiceOptionsHtml = voiceOptions.map(v => '<option value="' + escHtml(v.id) + '"' + (v.id === selectedVoice ? ' selected' : '') + '>' + escHtml(v.label) + '</option>').join('');
       const languageOptionsHtml = languages.map(code => '<option value="' + escHtml(code) + '"' + (code === savedLang ? ' selected' : '') + '>' + escHtml(formatTtsLanguageLabel(code)) + '</option>').join('');
       const greeting = String(c.greeting || '').trim() || ('Olá, eu sou ' + String(c.fullname || 'sobrevivente') + '.');
@@ -1815,8 +2122,8 @@ let currentProvider = "gemini";
         + '<select id="npcConversationLang" onchange="saveNpcVoiceOptions()" style="width:100%; margin-top:4px; padding:8px; border-radius:7px; background:rgba(15,23,42,0.9); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">' + languageOptionsHtml + '</select></div>'
         + '</div>'
         + '<label style="display:flex; align-items:center; gap:8px; margin-top:10px; font-size:0.8rem; color:#cbd5e1; cursor:pointer;">'
-        + '<input id="npcRadioEffect" type="checkbox"' + (radioChecked ? ' checked' : '') + ' onchange="saveNpcVoiceOptions()" style="accent-color:#38bdf8; width:16px; height:16px;" />'
-        + '<span>Aplicar efeito de rádio (walkie-talkie)</span></label>'
+        + '<input id="npcRadioEffect" type="checkbox"' + (npcSoundRadioEffect ? ' checked' : '') + ' onchange="onNpcRadioEffectToggle(this.checked)" style="accent-color:#38bdf8; width:16px; height:16px;" />'
+        + '<span>Aplicar efeito de rádio ao áudio (walkie-talkie)</span></label>'
         + '<label for="npcVoiceTestText" style="display:block; margin-top:10px; font-size:0.78rem;">Frase para testar esta voz</label>'
         + '<textarea id="npcVoiceTestText" rows="2" style="width:100%; margin-top:4px; padding:8px; border-radius:7px; background:rgba(2,6,23,0.75); color:#f8fafc; border:1px solid rgba(255,255,255,0.12); font:inherit; resize:vertical;">' + escHtml(greeting) + '</textarea>'
         + '<button type="button" class="btn btn-secondary" onclick="testSelectedNpcVoice()" style="margin-top:8px; padding:7px 11px; font-size:0.8rem;">Testar voz escolhida</button>'
@@ -1830,7 +2137,7 @@ let currentProvider = "gemini";
       return {
         voice: voiceSelect?.value || c.kokoroVoice || 'pf_dora',
         lang: langSelect?.value || c.lang || 'pt-br',
-        radioEffect: radioCheckbox ? radioCheckbox.checked : (c.radioEffect === true),
+        applyRadioSound: radioCheckbox ? radioCheckbox.checked : npcSoundRadioEffect,
         pitch: Number(c.pitchFactor) || 1.0,
         speed: Number(c.speed) || 1.0
       };
@@ -1842,13 +2149,17 @@ let currentProvider = "gemini";
       const prefs = readSelectedNpcVoicePrefs(c);
       c.kokoroVoice = prefs.voice;
       c.lang = prefs.lang;
-      c.radioEffect = prefs.radioEffect;
-      c.mode = prefs.radioEffect ? 'RADIO' : 'FACE_TO_FACE';
       try {
         const res = await fetch('/api/characters/voice', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ characterId: c.id, ...prefs })
+          body: JSON.stringify({
+            characterId: c.id,
+            voice: prefs.voice,
+            lang: prefs.lang,
+            pitch: prefs.pitch,
+            speed: prefs.speed
+          })
         });
         const data = await res.json();
         if (!data.ok) throw new Error(data.error || 'não foi possível salvar as opções de voz');
@@ -1865,14 +2176,18 @@ let currentProvider = "gemini";
       const testText = document.getElementById('npcVoiceTestText')?.value.trim() || c.greeting || ('Olá, eu sou ' + c.fullname + '.');
       c.kokoroVoice = prefs.voice;
       c.lang = prefs.lang;
-      c.radioEffect = prefs.radioEffect;
-      c.mode = prefs.radioEffect ? 'RADIO' : 'FACE_TO_FACE';
       showAlert('Testando voz de ' + c.fullname + ' com ' + prefs.voice + '...', false);
       try {
         await fetch('/api/characters/voice', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ characterId: c.id, ...prefs })
+          body: JSON.stringify({
+            characterId: c.id,
+            voice: prefs.voice,
+            lang: prefs.lang,
+            pitch: prefs.pitch,
+            speed: prefs.speed
+          })
         });
         const res = await fetch('/api/test-voice', {
           method: 'POST',
@@ -1881,7 +2196,7 @@ let currentProvider = "gemini";
             text: testText,
             voice: prefs.voice,
             lang: prefs.lang,
-            mode: prefs.radioEffect ? 'RADIO' : 'FACE_TO_FACE',
+            mode: prefs.applyRadioSound ? 'RADIO' : 'FACE_TO_FACE',
             pitch: prefs.pitch,
             speed: prefs.speed
           })
@@ -2109,7 +2424,13 @@ let currentProvider = "gemini";
       await micAudioContext.resume();
       micAnalyser = micAudioContext.createAnalyser();
       micAnalyser.fftSize = 1024;
-      micAudioContext.createMediaStreamSource(micStream).connect(micAnalyser);
+      const npcSource = micAudioContext.createMediaStreamSource(micStream);
+      const npcHpFilter = micAudioContext.createBiquadFilter();
+      npcHpFilter.type = 'highpass';
+      npcHpFilter.frequency.value = 95;
+      npcHpFilter.Q.value = 0.7071;
+      npcSource.connect(npcHpFilter);
+      npcHpFilter.connect(micAnalyser);
       micNoiseFloor = 0.004;
       isMicListening = true;
       updateNpcMicButton();
@@ -2286,7 +2607,17 @@ let currentProvider = "gemini";
         const res = await fetch('/api/characters/chat', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ characterId: c.id, message: msg, history: historySnapshot, speak: npcTtsEnabled, trust: trustVal, friendship: friendshipVal, romance: romanceVal, sttMs: sttMs })
+          body: JSON.stringify({
+            characterId: c.id,
+            message: msg,
+            history: historySnapshot,
+            speak: npcTtsEnabled,
+            radioEffect: document.getElementById('npcRadioEffect')?.checked ?? npcSoundRadioEffect,
+            trust: trustVal,
+            friendship: friendshipVal,
+            romance: romanceVal,
+            sttMs: sttMs
+          })
         });
         const data = await res.json();
         resumeNpcMicAfterResponse(data);

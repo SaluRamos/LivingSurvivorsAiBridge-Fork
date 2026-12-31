@@ -178,7 +178,12 @@ async function drainVoicePlaybackQueue() {
   try {
     while (voicePlaybackQueue.length > 0) {
       const item = voicePlaybackQueue.shift();
-      if (!item || !item.wavPath || !fs.existsSync(item.wavPath)) continue;
+      if (!item || !item.wavPath || !fs.existsSync(item.wavPath)) {
+        if (item && typeof item.resolveStart === "function") {
+          item.resolveStart(Date.now());
+        }
+        continue;
+      }
 
       if (item.onLog && item.wasQueued) {
         item.onLog("VOZ", `Reproduzindo proxima fala da fila: ${item.label} (${item.durationSec}s)...`);
@@ -189,6 +194,10 @@ async function drainVoicePlaybackQueue() {
       } catch (e) {
         if (item.onLog) {
           item.onLog("VOZ", `Aviso ao tocar audio da fila: ${e.message}`);
+        }
+      } finally {
+        if (typeof item.resolveStart === "function") {
+          item.resolveStart(Date.now());
         }
       }
 
@@ -215,9 +224,13 @@ function enqueueVoicePlayback(wavPath, durationSec, label, onLog) {
   if (wasQueued && onLog) {
     onLog("VOZ", `Fala em andamento! Enfileirando '${label}' (${durationSec}s) para tocar assim que a atual terminar.`);
   }
-  voicePlaybackQueue.push({ wavPath, durationSec, label, onLog, wasQueued });
+  let resolveStart = null;
+  const playbackStarted = new Promise((resolve) => {
+    resolveStart = resolve;
+  });
+  voicePlaybackQueue.push({ wavPath, durationSec, label, onLog, wasQueued, resolveStart });
   drainVoicePlaybackQueue();
-  return { queued: wasQueued, playbackDelayMs };
+  return { queued: wasQueued, playbackDelayMs, playbackStarted };
 }
 
 function isEnglishText(text) {
@@ -1026,6 +1039,7 @@ async function speakElenaReply(config, replyText, questContext, onLog, aiMeta = 
     durationSec,
     queued: playback.queued,
     playbackDelayMs: playback.playbackDelayMs,
+    playbackStarted: playback.playbackStarted,
     wavPath: outWavPath
   };
 }

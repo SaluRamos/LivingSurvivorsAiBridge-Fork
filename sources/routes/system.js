@@ -10,6 +10,7 @@ const lmGpu = require("../lmstudio-gpu");
 const { getConfig, saveConfig, recentLogs, addLog } = require("../config-store");
 const { getIpcStatus } = require("../ipc-bridge");
 const { transcribeWavBuffer } = require("../stt-engine");
+const { normalizeIsolationMode } = require("../voice-isolation");
 const {
   startKokoroServerIfInstalled,
   startChatterboxServerIfSelected,
@@ -70,6 +71,9 @@ function sanitizeConfigUpdates(rawUpdates, currentConfig = {}) {
   }
   if (updates.sttLocalUrl !== undefined) {
     updates.sttLocalUrl = String(updates.sttLocalUrl || "http://127.0.0.1:8000/v1/audio/transcriptions").trim();
+  }
+  if (updates.sttVoiceIsolation !== undefined) {
+    updates.sttVoiceIsolation = normalizeIsolationMode(updates.sttVoiceIsolation);
   }
 
   const hfTokenChanged = typeof updates.hfToken === "string" && updates.hfToken !== (currentConfig.hfToken || "");
@@ -199,7 +203,12 @@ async function handleSystemRoutes(req, res, url) {
         }
         const result = await transcribeWavBuffer(getConfig(), wavBuffer);
         res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
-        res.end(JSON.stringify({ ok: true, transcript: result.transcript || "", provider: result.provider }));
+        res.end(JSON.stringify({
+          ok: true,
+          transcript: result.transcript || "",
+          provider: result.provider,
+          voiceIsolation: result.voiceIsolation || null
+        }));
       } catch (err) {
         addLog("ERRO", `Falha na transcrição do microfone do painel: ${err.message}`);
         res.writeHead(503, { "Content-Type": "application/json; charset=utf-8" });

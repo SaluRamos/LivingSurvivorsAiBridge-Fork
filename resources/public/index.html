@@ -27,7 +27,7 @@
 
   <nav style="display:flex; gap:10px; padding:14px 32px 0; max-width:1400px; width:100%; margin:0 auto;">
     <button type="button" id="tabBtnMain" class="btn btn-primary" style="flex:0 0 auto; padding:10px 20px;" onclick="switchTab('main')">Principal (IA &amp; Monitor)</button>
-    <button type="button" id="tabBtnVoices" class="btn btn-secondary" style="flex:0 0 auto; padding:10px 20px;" onclick="switchTab('voices')">Vozes &amp; Gerador de NPCs</button>
+    <button type="button" id="tabBtnVoices" class="btn btn-secondary" style="flex:0 0 auto; padding:10px 20px;" onclick="switchTab('voices')">NPC's</button>
     <button type="button" id="tabBtnStt" class="btn btn-secondary" style="flex:0 0 auto; padding:10px 20px;" onclick="switchTab('stt')">Testar Transcripter</button>
   </nav>
 
@@ -132,7 +132,13 @@
         </select>
         <label for="sttLocalUrl" style="margin-top:10px;">Endpoint local compatível com OpenAI:</label>
         <input type="text" id="sttLocalUrl" value="http://127.0.0.1:8000/v1/audio/transcriptions" />
-        <small style="display:block; margin-top:5px; color:#94a3b8;">Somente o método selecionado será usado. Para uso local, inicie um servidor Whisper compatível. O áudio fica na máquina quando a opção local é selecionada. Groq, OpenAI e Gemini enviam o áudio à nuvem.</small>
+        <label for="sttVoiceIsolation" style="margin-top:10px;">Isolamento de voz (redução de som ambiente):</label>
+        <select id="sttVoiceIsolation" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
+          <option value="standard">Padrão — Isola voz e remove ruído ambiente (recomendado)</option>
+          <option value="aggressive">Forte — Para ambientes barulhentos (ventilador, TV, teclado)</option>
+          <option value="off">Desativado — Áudio bruto do microfone</option>
+        </select>
+        <small style="display:block; margin-top:5px; color:#94a3b8;">Somente o método selecionado será usado. Para uso local, inicie um servidor Whisper compatível. O isolamento de voz limpa ruídos de fundo antes da transcrição. Groq, OpenAI e Gemini enviam o áudio à nuvem.</small>
       </div>
 
       <!-- Parâmetros da IA (LLM) -->
@@ -242,7 +248,7 @@
       <div style="display:grid; grid-template-columns: 1.6fr 1fr; gap:12px; margin-bottom:12px;">
         <div>
           <label for="npcNameInput">Nome do Personagem:</label>
-          <input type="text" id="npcNameInput" placeholder="Ex: Marcos Silva..." />
+          <input type="text" id="npcNameInput" oninput="onNpcNameInput()" placeholder="Ex: Marcos Silva..." />
         </div>
         <div>
           <label for="genCity">Cidade de Spawn (<span id="mapResTotal">5843</span> casas):</label>
@@ -275,19 +281,34 @@
           </select>
         </div>
         <div>
-          <label for="genPersonality">Personalidade:</label>
-          <select id="genPersonality" onchange="refreshNpcPromptPreview()" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
+          <label for="genProfession">Profissão (Aleatório):</label>
+          <select id="genProfession" onchange="refreshNpcPromptPreview()" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
             <option value="random" selected>Aleatório</option>
-            <option value="Corajoso e protetor">Corajoso e protetor</option>
-            <option value="Cauteloso e desconfiado">Cauteloso e desconfiado</option>
-            <option value="Sarcástico e pragmático">Sarcástico e pragmático</option>
-            <option value="Empático e calmo">Empático e calmo</option>
-            <option value="Teimoso e impulsivo">Teimoso e impulsivo</option>
-            <option value="Analítico e organizado">Analítico e organizado</option>
-            <option value="Assustado e ansioso">Assustado e ansioso</option>
-            <option value="Carismático e otimista">Carismático e otimista</option>
-            <option value="Solitário e frio">Solitário e frio</option>
-            <option value="Irônico e bem-humorado">Irônico e bem-humorado</option>
+            <option value="Alfaiate">Alfaiate</option>
+            <option value="Bombeiro">Bombeiro</option>
+            <option value="Carpinteiro">Carpinteiro</option>
+            <option value="Chapista">Chapista</option>
+            <option value="Chef">Chef</option>
+            <option value="Desempregado">Desempregado (Profissão Personalizada)</option>
+            <option value="Eletricista">Eletricista</option>
+            <option value="Enfermeiro">Enfermeiro</option>
+            <option value="Engenheiro">Engenheiro</option>
+            <option value="Fazendeiro">Fazendeiro</option>
+            <option value="Ferreiro">Ferreiro</option>
+            <option value="Guarda Florestal">Guarda Florestal</option>
+            <option value="Guia de Pesca">Guia de Pesca</option>
+            <option value="Ladrão">Ladrão</option>
+            <option value="Lenhador">Lenhador</option>
+            <option value="Mecânico">Mecânico</option>
+            <option value="Médico">Médico</option>
+            <option value="Pecuarista">Pecuarista</option>
+            <option value="Pedreiro">Pedreiro</option>
+            <option value="Personal Trainer">Personal Trainer</option>
+            <option value="Policial">Policial</option>
+            <option value="Segurança">Segurança</option>
+            <option value="Soldador">Soldador</option>
+            <option value="Técnico">Técnico</option>
+            <option value="Veterano">Veterano</option>
           </select>
         </div>
       </div>
@@ -302,12 +323,7 @@
 
       <div style="margin-bottom:12px;">
         <label for="npcDescInput">Descrição / Background do NPC:</label>
-        <textarea id="npcDescInput" rows="6" placeholder="História, profissão, personalidade, aparência e localização em Knox Country..." style="width:100%; min-height:150px; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14); font-family:inherit; resize:vertical;"></textarea>
-      </div>
-
-      <div style="margin-bottom:12px;">
-        <label for="draftGreetingText">Saudação inicial:</label>
-        <textarea id="draftGreetingText" rows="2" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14); font-family:inherit; resize:vertical;" placeholder="Uma fala inicial opcional para o NPC..."></textarea>
+        <textarea id="npcDescInput" rows="6" oninput="onNpcDescInput()" placeholder="História, profissão, personalidade, aparência, estilo caricato ou base para gerar com 'Aleatório'..." style="width:100%; min-height:150px; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14); font-family:inherit; resize:vertical;"></textarea>
       </div>
 
       <div style="margin-bottom:12px;">
@@ -317,7 +333,6 @@
 
       <div class="btn-row" style="margin-top:14px;">
         <button type="button" class="btn btn-secondary" id="btnRandomNpc" onclick="generateDraftNpc()">Aleatório</button>
-        <button type="button" class="btn btn-secondary" id="btnRandomPhrase" onclick="generateRandomPhrase()">Nova Frase Aleatória</button>
         <button type="button" class="btn btn-secondary" style="border:1px solid rgba(52,211,153,0.45); color:#34d399;" onclick="saveCurrentNpcToList()">Salvar</button>
       </div>
       <div class="alert-banner" id="voiceAlertBox"></div>
@@ -389,10 +404,20 @@
           </div>
           <div id="sttActiveMethodLabel" class="stt-method-sub">Método STT ativo: Local — Whisper</div>
         </div>
-        <div class="stt-meter-wrap" title="Nível do microfone">
-          <span class="stt-meter-label">Nível</span>
-          <div class="stt-meter-track">
-            <div class="stt-meter-fill" id="sttMicMeterFill"></div>
+        <div class="stt-live-controls">
+          <label for="sttIsolationQuickSelect" class="stt-isolation-pill">
+            <span>Isolamento de voz</span>
+            <select id="sttIsolationQuickSelect" onchange="onQuickIsolationChange(this.value)">
+              <option value="standard">Padrão</option>
+              <option value="aggressive">Forte</option>
+              <option value="off">Desativado</option>
+            </select>
+          </label>
+          <div class="stt-meter-wrap" title="Nível do microfone">
+            <span class="stt-meter-label">Nível</span>
+            <div class="stt-meter-track">
+              <div class="stt-meter-fill" id="sttMicMeterFill"></div>
+            </div>
           </div>
         </div>
       </div>

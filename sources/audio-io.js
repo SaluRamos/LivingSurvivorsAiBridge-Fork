@@ -10,6 +10,7 @@ const { spawn } = require("child_process");
 const fs = require("fs");
 const path = require("path");
 const os = require("os");
+const { isolateVoiceFromWav } = require("./voice-isolation");
 
 const PS_AUDIO_WORKER_SCRIPT = `
 [Console]::InputEncoding = [System.Text.Encoding]::UTF8
@@ -632,7 +633,21 @@ function estimateWavDurationMs(filePath) {
   return 0;
 }
 
-const enhanceCapturedMicWav = normalizeAudioIfQuiet;
+function enhanceCapturedMicWav(rawWavBuf, options = {}) {
+  const mode = options.voiceIsolation ?? options.mode ?? "standard";
+  const isolated = isolateVoiceFromWav(rawWavBuf, { mode });
+  if (isolated.isWav) {
+    return isolated;
+  }
+  return {
+    ...normalizeAudioIfQuiet(rawWavBuf),
+    applied: false,
+    isWav: false,
+    mode,
+    hasSpeech: true,
+    noiseReductionDb: 0
+  };
+}
 
 class WindowsAudioIO {
   constructor() {

@@ -46,17 +46,9 @@ class Character {
       trait: String(data.personality?.trait || "Personalizado").trim(),
       backstory: desc || "Sobrevivente criado no editor."
     };
-    this.psychology = data.psychology && typeof data.psychology === "object"
-      ? { ...data.psychology }
-      : {
-          values: "Sobrevivência em Knox County.",
-          stubbornness: 55,
-          empathy: 60,
-          courage: 55,
-          independence: 60
-        };
-    this.appearance = String(data.appearance || "").trim();
-    this.quirk = String(data.quirk || "").trim();
+    this.psychology = {
+      values: String(data.psychology?.values || "Sobrevivência em Knox County.").trim()
+    };
     this.spawnLocation = data.spawnLocation || null;
     this.relationships = Array.isArray(data.relationships) ? [...data.relationships] : [];
 
@@ -185,8 +177,6 @@ class Character {
       profession: this.profession,
       personality: { ...this.personality },
       psychology: { ...this.psychology },
-      appearance: this.appearance,
-      quirk: this.quirk,
       spawnLocation: this.spawnLocation ? { ...this.spawnLocation } : null,
       relationships: [...this.relationships],
       kokoroVoice: this.kokoroVoice,

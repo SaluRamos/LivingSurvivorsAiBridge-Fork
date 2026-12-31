@@ -68,10 +68,6 @@ function buildPsychologySection(questContext, survivor) {
   const morale = ps?.morale ?? 65;
   const fear = ps?.fear ?? 25;
   const energy = ps?.energy ?? 75;
-  const stub = ps?.stubbornness ?? 60;
-  const emp = ps?.empathy ?? 75;
-  const cour = ps?.courage ?? 65;
-  const indep = ps?.independence ?? 65;
   const stance = ps?.stance || "OPINIONATED_ALLY";
   const stanceReason = ps?.stanceReason || "Tem opinião própria e sentimentos humanos reais.";
   const values = ps?.values || "Tem valores próprios e não concorda cegamente com tudo.";
@@ -81,7 +77,6 @@ function buildPsychologySection(questContext, survivor) {
   return `
 PSICOLOGIA HUMANA REAL E AUTONOMIA DE ${sName.toUpperCase()} (NÃO SEJA UM BONECO!):
 - Estado Emocional Agora: Humor="${moodLabel}" | Estresse: ${stress}/100 | Moral: ${morale}/100 | Medo: ${fear}/100 | Energia: ${energy}/100
-- Personalidade Profunda: Teimosia: ${stub}/100 | Empatia: ${emp}/100 | Coragem: ${cour}/100 | Vontade Própria: ${indep}/100
 - Valores e Limites Pessoais: ${values}
 - Sentimentos / Atritos Recentes: ${feelings}
 - Decisões Marcantes do Líder (Lembre e cite naturalmente quando fizer sentido!): ${questContext?.playerDecisionsSummary || "Nenhuma decisão crítica tomada ainda."}

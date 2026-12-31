@@ -385,35 +385,88 @@ function getRuntimeWorldContextForNpc(npcId) {
   return resolveWorldContextForNpc(npcId, null);
 }
 
+function resolvePlayerAudioEndedAt(rawTs, fallbackMs = Date.now()) {
+  const num = Number(rawTs);
+  if (!Number.isFinite(num) || num <= 0) return fallbackMs;
+  const now = Date.now();
+  if (num > now + 5000 || now - num > 5 * 60 * 1000) return fallbackMs;
+  return Math.min(num, now);
+}
+
+function computeResponseLatencyMs(playerAudioEndedAt, npcSpeechStartedAt) {
+  const start = Number(playerAudioEndedAt);
+  const end = Number(npcSpeechStartedAt);
+  if (!Number.isFinite(start) || start <= 0 || !Number.isFinite(end) || end <= 0) {
+    return null;
+  }
+  return Math.max(0, Math.round(end - start));
+}
+
 async function runCharacterDialogueTurn({
   targetRef,
   playerText,
   requestId = null,
   resDir = null,
   voiceReplyEnabled = true,
-  worldContext = null
+  worldContext = null,
+  playerAudioEndedAt = null,
+  deps = null
 }) {
-  const config = getConfig();
-  const { list, index, record } = resolveTargetCharacterRecord(targetRef);
+  const getCfg = deps?.getConfig || getConfig;
+  const loadChars = deps?.loadGeneratedCharacters || loadGeneratedCharacters;
+  const saveChars = deps?.saveGeneratedCharacters || saveGeneratedCharacters;
+  const syncRoster = deps?.syncNpcRosterToIpc || syncNpcRosterToIpc;
+  const getMem = deps?.getCharacterMemory || getCharacterMemory;
+  const updateMem = deps?.updateCharacterMemory || updateCharacterMemory;
+  const genReply = deps?.generateCharacterChatReply || generateCharacterChatReply;
+  const speakReply = deps?.speakElenaReply || speakElenaReply;
+  const writeFile = deps?.safeWriteFileSync || safeWriteFileSync;
+  const stopAudio = deps?.stopPlayback || (() => audioIO.stopPlayback());
+  const logFn = deps?.addLog || addLog;
+
+  const config = getCfg();
+  const list = loadChars();
+  let index = -1;
+  let record = null;
+  if (Array.isArray(list) && list.length > 0) {
+    if (targetRef && (targetRef.id || targetRef.fullname)) {
+      const refId = String(targetRef.id || "").trim();
+      const refName = String(targetRef.fullname || "").trim().toLowerCase();
+      index = list.findIndex((c) =>
+        c && ((refId && c.id === refId) || (refName && String(c.fullname || "").toLowerCase() === refName))
+      );
+      if (index >= 0) {
+        record = list[index];
+      }
+    }
+    if (!record) {
+      index = 0;
+      record = list[0];
+    }
+  }
   if (!record) {
-    addLog("AVISO", "Nenhum NPC cadastrado em generated-survivors.json para responder.");
+    logFn("AVISO", "Nenhum NPC cadastrado em generated-survivors.json para responder.");
     return null;
   }
 
+  const turnAudioEndedAt = Number.isFinite(Number(playerAudioEndedAt)) && Number(playerAudioEndedAt) > 0
+    ? Number(playerAudioEndedAt)
+    : null;
+
   const charEntity = Character.fromJSON(record);
-  const storedMem = getCharacterMemory(charEntity.id);
+  const storedMem = getMem(charEntity.id);
   const history = Array.isArray(storedMem.history) ? storedMem.history.slice(-12) : [];
   const facts = Array.isArray(storedMem.facts) ? storedMem.facts : [];
   const resolvedWorldContext = worldContext || resolveWorldContextForNpc(charEntity.id);
 
-  addLog(
+  logFn(
     "PZ",
     `[VOZ -> ${charEntity.fullname}] [Conf ${charEntity.trust.toFixed(2)} | Amiz ${charEntity.friendship.toFixed(2)}]: "${playerText}"`
   );
-  addLog("IA", `Processando resposta de ${charEntity.fullname} via [${String(config.provider || "lmstudio").toUpperCase()}]...`);
+  logFn("IA", `Processando resposta de ${charEntity.fullname} via [${String(config.provider || "lmstudio").toUpperCase()}]...`);
 
   const tStart = Date.now();
-  const aiRes = await generateCharacterChatReply(
+  const aiRes = await genReply(
     config,
     charEntity.toJSON(),
     playerText,
@@ -438,24 +491,24 @@ async function runCharacterDialogueTurn({
       romance: updatedJson.romance,
       nickname: updatedJson.nickname
     };
-    saveGeneratedCharacters(list);
-    syncNpcRosterToIpc(list);
+    saveChars(list);
+    syncRoster(list);
   }
 
   if (nicknameChanged) {
-    addLog("IA", `[APELIDO ${charEntity.fullname} -> "${charEntity.nickname}"]`);
+    logFn("IA", `[APELIDO ${charEntity.fullname} -> "${charEntity.nickname}"]`);
   }
 
   const { trustDelta, friendshipDelta, romanceDelta } = deltaOutcome.deltas;
   if (trustDelta || friendshipDelta || romanceDelta) {
-    addLog(
+    logFn(
       "IA",
       `[STATUS ${charEntity.fullname}] Conf ${trustDelta >= 0 ? "+" : ""}${trustDelta.toFixed(2)} -> ${charEntity.trust.toFixed(2)} (${deltaOutcome.trustInfo.label}) | Amiz ${friendshipDelta >= 0 ? "+" : ""}${friendshipDelta.toFixed(2)} -> ${charEntity.friendship.toFixed(2)} (${deltaOutcome.friendshipInfo.label}) | Rom ${romanceDelta >= 0 ? "+" : ""}${romanceDelta.toFixed(2)} -> ${charEntity.romance.toFixed(2)}`
     );
   }
 
   const newFacts = extractQuickFacts(playerText, facts);
-  updateCharacterMemory(charEntity.id, (cur) => {
+  updateMem(charEntity.id, (cur) => {
     cur.history.push({ role: "user", text: playerText, ts: new Date().toISOString() });
     cur.history.push({ role: "model", text: aiRes.reply, ts: new Date().toISOString(), deltas: deltaOutcome.deltas });
     if (cur.history.length > 40) cur.history = cur.history.slice(-40);
@@ -465,7 +518,52 @@ async function runCharacterDialogueTurn({
   });
 
   const cleanReply = sanitizeForPzFont(aiRes.reply || "...");
-  addLog("IA", `[${charEntity.fullname}] (${llmSec}s): "${cleanReply}"`);
+  logFn("IA", `[${charEntity.fullname}] (${llmSec}s): "${cleanReply}"`);
+
+  let npcSpeechStartedAt = Date.now();
+  if (voiceReplyEnabled && cleanReply) {
+    try {
+      const savedLang = String(record.lang || "pt-br").toLowerCase();
+      const ctx = {
+        communicationMode: deps?.communicationMode || "FACE_TO_FACE",
+        selectedLanguage: savedLang.startsWith("en") ? "EN" : (savedLang.startsWith("es") ? "ES" : "PT")
+      };
+      const vRes = await speakReply(
+        config,
+        cleanReply,
+        ctx,
+        logFn,
+        {
+          kokoroVoice: record.kokoroVoice || charEntity.kokoroVoice,
+          kokoroLang: record.lang || "pt-br",
+          pitchFactor: record.pitchFactor || charEntity.pitchFactor,
+          kokoroSpeed: record.speed || 1.0
+        },
+        record
+      );
+      if (!deps && !isGameActive() && !isZomboidProcAlive) {
+        await stopAudio();
+        npcSpeechStartedAt = Date.now();
+      } else if (vRes && vRes.ok) {
+        if (vRes.playbackStarted) {
+          npcSpeechStartedAt = await vRes.playbackStarted;
+        } else {
+          npcSpeechStartedAt = Date.now();
+        }
+        logFn("VOZ", `🔊 Tocando voz de ${charEntity.fullname} (${vRes.durationSec}s | ${vRes.ttsSource})`);
+      } else {
+        npcSpeechStartedAt = Date.now();
+      }
+    } catch (vErr) {
+      npcSpeechStartedAt = Date.now();
+      logFn("ERRO", `Falha ao reproduzir voz de ${charEntity.fullname}: ${vErr.message}`);
+    }
+  }
+
+  const responseLatencyMs = computeResponseLatencyMs(turnAudioEndedAt, npcSpeechStartedAt);
+  if (responseLatencyMs !== null) {
+    logFn("VOZ", `⏱️ Latência fim do áudio -> início da fala (${charEntity.fullname}): ${responseLatencyMs}ms`);
+  }
 
   const eventId = requestId || `vad_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
   const responsePayload = {
@@ -486,47 +584,21 @@ async function runCharacterDialogueTurn({
     friendshipDelta,
     romanceDelta,
     voicePlayed: voiceReplyEnabled,
+    playerAudioEndedAt: turnAudioEndedAt,
+    npcSpeechStartedAt,
+    responseLatencyMs,
     timestamp: Date.now()
   };
 
   const outDir = resDir || activeIpcDir;
-  safeWriteFileSync(path.join(outDir, IPC_RES_NAME), toAsciiJson(responsePayload));
-
-  if (voiceReplyEnabled && cleanReply) {
-    try {
-      const savedLang = String(record.lang || "pt-br").toLowerCase();
-      const ctx = {
-        communicationMode: record.radioEffect === true || (record.radioEffect === undefined && record.mode === "RADIO") ? "RADIO" : "FACE_TO_FACE",
-        selectedLanguage: savedLang.startsWith("en") ? "EN" : (savedLang.startsWith("es") ? "ES" : "PT")
-      };
-      const vRes = await speakElenaReply(
-        config,
-        cleanReply,
-        ctx,
-        addLog,
-        {
-          kokoroVoice: record.kokoroVoice || charEntity.kokoroVoice,
-          kokoroLang: record.lang || "pt-br",
-          pitchFactor: record.pitchFactor || charEntity.pitchFactor,
-          kokoroSpeed: record.speed || 1.0
-        },
-        record
-      );
-      if (!isGameActive() && !isZomboidProcAlive) {
-        await audioIO.stopPlayback();
-      } else if (vRes && vRes.ok) {
-        addLog("VOZ", `🔊 Tocando voz de ${charEntity.fullname} (${vRes.durationSec}s | ${vRes.ttsSource})`);
-      }
-    } catch (vErr) {
-      addLog("ERRO", `Falha ao reproduzir voz de ${charEntity.fullname}: ${vErr.message}`);
-    }
-  }
+  writeFile(path.join(outDir, IPC_RES_NAME), toAsciiJson(responsePayload));
 
   return responsePayload;
 }
 
 async function handleVadUtterance(utterance) {
   const wavFile = utterance?.filePath;
+  const playerAudioEndedAt = Date.now();
   try {
     if (!wavFile || !fs.existsSync(wavFile)) return;
     if (isProcessing || !isGameActive()) return;
@@ -540,18 +612,27 @@ async function handleVadUtterance(utterance) {
     processingStartedAt = Date.now();
     await audioIO.setVadPaused(true);
 
+    const curConfig = getConfig();
     const rawWavBuf = fs.readFileSync(wavFile);
-    const normalized = enhanceCapturedMicWav(rawWavBuf);
-    if (normalized.boostedPeak < 30) {
+    const normalized = enhanceCapturedMicWav(rawWavBuf, {
+      voiceIsolation: curConfig.sttVoiceIsolation || "standard"
+    });
+    if (normalized.boostedPeak < 30 || normalized.hasSpeech === false) {
+      addLog("VOZ", "Som ambiente isolado sem fala detectada; retomando escuta contínua.");
       return;
     }
 
+    const isoNote = normalized.applied
+      ? ` | isolado=${normalized.boostedPeak} (-${normalized.noiseReductionDb}dB ruído)`
+      : "";
     addLog(
       "VOZ",
-      `🎙️ Fala concluída após 3s de silêncio (${utterance.durationSec}s | pico=${normalized.rawPeak}). Transcrevendo...`
+      `🎙️ Fala concluída após 3s de silêncio (${utterance.durationSec}s | pico=${normalized.rawPeak}${isoNote}). Transcrevendo...`
     );
 
-    const sttRes = await transcribeWavBuffer(getConfig(), normalized.wavBuffer);
+    const sttRes = await transcribeWavBuffer(curConfig, normalized.wavBuffer, {
+      alreadyIsolated: normalized.applied
+    });
     const transcript = String(sttRes?.transcript || "").trim();
     if (!transcript || transcript.length < 2) {
       addLog("VOZ", "Transcrição vazia/ruído ignorado; retomando escuta contínua.");
@@ -569,7 +650,8 @@ async function handleVadUtterance(utterance) {
     await runCharacterDialogueTurn({
       targetRef: resolvedTarget,
       playerText: transcript,
-      voiceReplyEnabled: true
+      voiceReplyEnabled: true,
+      playerAudioEndedAt
     });
   } catch (err) {
     addLog("ERRO", `Erro no fluxo de voz contínua: ${err.message}`);
@@ -604,6 +686,7 @@ async function handlePttStopAndSend(cmdData) {
   if (!audioIO.isRecording) {
     return;
   }
+  const playerAudioEndedAt = resolvePlayerAudioEndedAt(cmdData?.ts);
   const recRes = await audioIO.stopRecording();
   if (!recRes.ok || !recRes.filePath || !fs.existsSync(recRes.filePath)) {
     addLog("AVISO", `PTT encerrado sem áudio válido: ${recRes.error || "arquivo ausente"}`);
@@ -618,9 +701,12 @@ async function handlePttStopAndSend(cmdData) {
     return;
   }
 
-  const normalized = enhanceCapturedMicWav(rawWavBuf);
-  if (normalized.boostedPeak < 30) {
-    addLog("VOZ", "🎙️ PTT silencioso (sem sinal de microfone) — ignorado.");
+  const curConfig = getConfig();
+  const normalized = enhanceCapturedMicWav(rawWavBuf, {
+    voiceIsolation: curConfig.sttVoiceIsolation || "standard"
+  });
+  if (normalized.boostedPeak < 30 || normalized.hasSpeech === false) {
+    addLog("VOZ", "🎙️ PTT silencioso ou apenas som ambiente — ignorado.");
     return;
   }
 
@@ -641,11 +727,16 @@ async function handlePttStopAndSend(cmdData) {
   isProcessing = true;
   processingStartedAt = Date.now();
   try {
+    const isoNote = normalized.applied
+      ? ` | isolado=${normalized.boostedPeak} (-${normalized.noiseReductionDb}dB ruído)`
+      : "";
     addLog(
       "VOZ",
-      `🎙️ PTT concluído (${recRes.durationSec}s | pico=${normalized.rawPeak}). Transcrevendo...`
+      `🎙️ PTT concluído (${recRes.durationSec}s | pico=${normalized.rawPeak}${isoNote}). Transcrevendo...`
     );
-    const sttRes = await transcribeWavBuffer(getConfig(), normalized.wavBuffer);
+    const sttRes = await transcribeWavBuffer(curConfig, normalized.wavBuffer, {
+      alreadyIsolated: normalized.applied
+    });
     const transcript = String(sttRes?.transcript || "").trim();
     if (!transcript || transcript.length < 2) {
       addLog("VOZ", "Transcrição vazia/ruído ignorado.");
@@ -676,7 +767,8 @@ async function handlePttStopAndSend(cmdData) {
       targetRef: routing.record,
       playerText: transcript,
       voiceReplyEnabled: true,
-      worldContext: resolveWorldContextForNpc(routing.record.id, cmdData)
+      worldContext: resolveWorldContextForNpc(routing.record.id, cmdData),
+      playerAudioEndedAt
     });
   } catch (err) {
     addLog("ERRO", `Erro no fluxo PTT: ${err.message}`);
@@ -779,13 +871,15 @@ async function checkZomboidRequests() {
 
     await audioIO.setVadPaused(true);
     const target = requestData.survivor || latestHeartbeatData?.nearestNpc || null;
+    const playerAudioEndedAt = resolvePlayerAudioEndedAt(requestData?.ts);
     await runCharacterDialogueTurn({
       targetRef: target,
       playerText: playerMsg,
       requestId: requestData.id || null,
       resDir: pending.dir,
       voiceReplyEnabled: requestData.voiceReplyEnabled !== false,
-      worldContext: resolveWorldContextForNpc(target?.id, requestData)
+      worldContext: resolveWorldContextForNpc(target?.id, requestData),
+      playerAudioEndedAt
     });
   } catch (err) {
     addLog("ERRO", `Falha ao processar requisição IPC: ${err.message}`);
@@ -922,5 +1016,8 @@ module.exports = {
   syncNpcRosterToIpc,
   resolveWorldContextForNpc,
   getRuntimeWorldContextForNpc,
+  resolvePlayerAudioEndedAt,
+  computeResponseLatencyMs,
+  runCharacterDialogueTurn,
   startIpcPolling
 };

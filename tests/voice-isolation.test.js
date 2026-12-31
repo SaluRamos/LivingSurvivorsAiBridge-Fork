@@ -1,0 +1,171 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+
+const {
+  normalizeIsolationMode,
+  parseWavPcm16,
+  encodeWavPcm16,
+  isolateVoiceFromWav
+} = require("../sources/voice-isolation");
+const { enhanceCapturedMicWav } = require("../sources/audio-io");
+const { transcribeWavBuffer } = require("../sources/stt-engine");
+const { sanitizeConfigUpdates } = require("../sources/routes/system");
+const sttLive = require("../resources/public/stt-live");
+
+function segmentRms(samples, startSec, endSec, sampleRate = 16000) {
+  const s0 = Math.max(0, Math.floor(startSec * sampleRate));
+  const s1 = Math.min(samples.length, Math.floor(endSec * sampleRate));
+  let sum = 0;
+  for (let i = s0; i < s1; i++) {
+    sum += samples[i] * samples[i];
+  }
+  return Math.sqrt(sum / Math.max(1, s1 - s0));
+}
+
+function createNoisySpeechWav({
+  sampleRate = 16000,
+  durationSec = 2.0,
+  speechStartSec = 0.5,
+  speechEndSec = 1.4,
+  speechAmp = 0.16,
+  humAmp = 0.05,
+  hissAmp = 0.025
+} = {}) {
+  const total = Math.floor(sampleRate * durationSec);
+  const samples = new Float32Array(total);
+  // Gerador pseudoaleatório determinístico para ruído reprodutível
+  let seed = 123456789;
+  const nextRand = () => {
+    seed = (1664525 * seed + 1013904223) >>> 0;
+    return (seed / 0xffffffff) * 2 - 1;
+  };
+
+  for (let i = 0; i < total; i++) {
+    const t = i / sampleRate;
+    const hum = humAmp * Math.sin(2 * Math.PI * 60 * t);
+    const hiss = hissAmp * nextRand();
+    let voice = 0;
+    if (t >= speechStartSec && t <= speechEndSec) {
+      voice =
+        speechAmp * 0.55 * Math.sin(2 * Math.PI * 210 * t) +
+        speechAmp * 0.30 * Math.sin(2 * Math.PI * 630 * t) +
+        speechAmp * 0.15 * Math.sin(2 * Math.PI * 1350 * t);
+    }
+    samples[i] = Math.max(-1, Math.min(1, hum + hiss + voice));
+  }
+  return encodeWavPcm16(samples, sampleRate);
+}
+
+test("normalizeIsolationMode maps modes and booleans cleanly", () => {
+  assert.equal(normalizeIsolationMode(undefined), "standard");
+  assert.equal(normalizeIsolationMode(true), "standard");
+  assert.equal(normalizeIsolationMode("standard"), "standard");
+  assert.equal(normalizeIsolationMode("aggressive"), "aggressive");
+  assert.equal(normalizeIsolationMode("forte"), "aggressive");
+  assert.equal(normalizeIsolationMode("off"), "off");
+  assert.equal(normalizeIsolationMode(false), "off");
+});
+
+test("isolateVoiceFromWav suppresses 60Hz hum and ambient hiss while preserving speech", () => {
+  const noisyWav = createNoisySpeechWav();
+  const rawParsed = parseWavPcm16(noisyWav);
+  const rawNoiseRms = segmentRms(rawParsed.samples, 0.05, 0.35);
+  const rawSpeechRms = segmentRms(rawParsed.samples, 0.6, 1.2);
+
+  const resStandard = isolateVoiceFromWav(noisyWav, { mode: "standard" });
+  assert.equal(resStandard.applied, true);
+  assert.equal(resStandard.isWav, true);
+  assert.equal(resStandard.hasSpeech, true);
+  assert.ok(resStandard.noiseReductionDb >= 8, `Expected >=8dB noise reduction, got ${resStandard.noiseReductionDb}`);
+
+  const cleanParsed = parseWavPcm16(resStandard.wavBuffer);
+  const cleanNoiseRms = segmentRms(cleanParsed.samples, 0.05, 0.30);
+  const cleanSpeechRms = segmentRms(cleanParsed.samples, 0.6, 1.2);
+
+  const rawSnr = rawSpeechRms / Math.max(1e-6, rawNoiseRms);
+  const cleanSnr = cleanSpeechRms / Math.max(1e-6, cleanNoiseRms);
+  assert.ok(cleanSnr > rawSnr * 3, `Expected SNR to improve >=3x (raw=${rawSnr.toFixed(2)}, clean=${cleanSnr.toFixed(2)})`);
+
+  const resAgg = isolateVoiceFromWav(noisyWav, { mode: "aggressive" });
+  const aggParsed = parseWavPcm16(resAgg.wavBuffer);
+  const aggNoiseRms = segmentRms(aggParsed.samples, 0.05, 0.30);
+  assert.ok(aggNoiseRms <= cleanNoiseRms * 1.1);
+});
+
+test("isolateVoiceFromWav suppresses pure sub-bass rumble without amplifying it", () => {
+  const rumbleOnlyWav = createNoisySpeechWav({
+    speechAmp: 0,
+    humAmp: 0.035,
+    hissAmp: 0.004
+  });
+  const res = isolateVoiceFromWav(rumbleOnlyWav, { mode: "standard" });
+  assert.equal(res.applied, true);
+  assert.equal(res.hasSpeech, false);
+  assert.ok(res.boostedPeak < res.rawPeak * 0.4, `Expected rumble peak to drop sharply (${res.rawPeak} -> ${res.boostedPeak})`);
+});
+
+test("enhanceCapturedMicWav and transcribeWavBuffer integrate voice isolation without breaking non-WAV tests", async () => {
+  const noisyWav = createNoisySpeechWav();
+  const micResult = enhanceCapturedMicWav(noisyWav, { voiceIsolation: "standard" });
+  assert.equal(micResult.applied, true);
+  assert.equal(micResult.hasSpeech, true);
+
+  // Áudio apenas com zumbido ambiente é filtrado antes de chamar o provedor STT
+  const rumbleOnlyWav = createNoisySpeechWav({ speechAmp: 0, humAmp: 0.02, hissAmp: 0.002 });
+  const originalFetch = global.fetch;
+  let fetchCalls = 0;
+  global.fetch = async () => {
+    fetchCalls += 1;
+    return { ok: true, async json() { return { text: "não deveria chamar" }; } };
+  };
+  try {
+    const gated = await transcribeWavBuffer(
+      { sttProvider: "local", sttVoiceIsolation: "standard" },
+      rumbleOnlyWav
+    );
+    assert.equal(gated.transcript, "");
+    assert.equal(gated.provider, "voice-isolation-gate");
+    assert.equal(fetchCalls, 0);
+
+    // Áudio com fala real é isolado e enviado ao provedor STT
+    const withSpeech = await transcribeWavBuffer(
+      { sttProvider: "local", sttVoiceIsolation: "standard" },
+      noisyWav
+    );
+    assert.equal(withSpeech.provider, "local-whisper");
+    assert.equal(withSpeech.voiceIsolation.applied, true);
+    assert.equal(fetchCalls, 1);
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
+
+test("stt-live speech-band filter rejects 50Hz ambient rumble relative to 1kHz speech", () => {
+  const filter50 = sttLive.createSpeechBandFilter(16000);
+  const rumble = new Float32Array(1600);
+  for (let i = 0; i < rumble.length; i++) {
+    rumble[i] = 0.2 * Math.sin((2 * Math.PI * 50 * i) / 16000);
+  }
+  const rumbleBandRms = filter50.computeBandRms(rumble);
+
+  const filterVoice = sttLive.createSpeechBandFilter(16000);
+  const voice = new Float32Array(1600);
+  for (let i = 0; i < voice.length; i++) {
+    voice[i] = 0.2 * Math.sin((2 * Math.PI * 1000 * i) / 16000);
+  }
+  const voiceBandRms = filterVoice.computeBandRms(voice);
+
+  assert.ok(voiceBandRms > rumbleBandRms * 5, `Expected 1kHz speech RMS (${voiceBandRms.toFixed(4)}) >> 50Hz rumble RMS (${rumbleBandRms.toFixed(4)})`);
+});
+
+test("sanitizeConfigUpdates validates sttVoiceIsolation and UI exposes isolation controls", () => {
+  assert.equal(sanitizeConfigUpdates({ sttVoiceIsolation: "aggressive" }, {}).updates.sttVoiceIsolation, "aggressive");
+  assert.equal(sanitizeConfigUpdates({ sttVoiceIsolation: "off" }, {}).updates.sttVoiceIsolation, "off");
+  assert.equal(sanitizeConfigUpdates({ sttVoiceIsolation: "invalid" }, {}).updates.sttVoiceIsolation, "standard");
+
+  const html = fs.readFileSync(path.join(__dirname, "..", "resources", "public", "index.html"), "utf8");
+  assert.match(html, /id="sttVoiceIsolation"/);
+  assert.match(html, /id="sttIsolationQuickSelect"/);
+});

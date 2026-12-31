@@ -5,6 +5,7 @@
  */
 
 const { extractGeminiResponseText, stripThinkBlocks } = require("./providers/llm/utils");
+const { isolateVoiceFromWav, normalizeIsolationMode } = require("./voice-isolation");
 
 const GEMINI_STT_MODELS = [
   "gemini-2.5-flash",
@@ -164,9 +165,37 @@ async function transcribeWithGemini(rawGeminiKey, wavBuffer) {
   throw lastErr || new Error("Falha ao transcrever áudio via Gemini STT.");
 }
 
-async function transcribeWavBuffer(config, wavBuffer) {
+async function transcribeWavBuffer(config, wavBuffer, options = {}) {
   if (!wavBuffer || wavBuffer.length <= 1600) {
     return { ok: true, transcript: "", provider: "none" };
+  }
+
+  let workingBuffer = wavBuffer;
+  let isolationInfo = {
+    applied: false,
+    mode: normalizeIsolationMode(config?.sttVoiceIsolation ?? "standard"),
+    noiseReductionDb: 0
+  };
+
+  if (!options.alreadyIsolated && !options.skipVoiceIsolation) {
+    const iso = isolateVoiceFromWav(wavBuffer, { mode: isolationInfo.mode });
+    workingBuffer = iso.wavBuffer;
+    isolationInfo = {
+      applied: iso.applied,
+      mode: iso.mode,
+      hasSpeech: iso.hasSpeech,
+      rawPeak: iso.rawPeak,
+      boostedPeak: iso.boostedPeak,
+      noiseReductionDb: iso.noiseReductionDb
+    };
+    if (iso.applied && iso.isWav && !iso.hasSpeech && iso.boostedPeak < 45) {
+      return {
+        ok: true,
+        transcript: "",
+        provider: "voice-isolation-gate",
+        voiceIsolation: isolationInfo
+      };
+    }
   }
 
   const configuredProvider = String(config?.sttProvider || "local").toLowerCase();
@@ -176,23 +205,23 @@ async function transcribeWavBuffer(config, wavBuffer) {
   const openaiKeys = parseApiKeys(config?.openaiKey);
   const geminiKeys = parseApiKeys(config?.geminiKey);
   if (provider === "local") {
-    const transcript = await transcribeWithLocal(localUrl, wavBuffer);
-    return { ok: true, transcript, provider: "local-whisper" };
+    const transcript = await transcribeWithLocal(localUrl, workingBuffer);
+    return { ok: true, transcript, provider: "local-whisper", voiceIsolation: isolationInfo };
   }
   if (provider === "groq") {
     if (groqKeys.length === 0) throw new Error("Groq STT foi selecionado, mas a chave Groq não está configurada.");
-    const transcript = await transcribeWithGroq(groqKeys[0], wavBuffer);
-    return { ok: true, transcript, provider: "groq-whisper-large-v3-turbo" };
+    const transcript = await transcribeWithGroq(groqKeys[0], workingBuffer);
+    return { ok: true, transcript, provider: "groq-whisper-large-v3-turbo", voiceIsolation: isolationInfo };
   }
   if (provider === "openai") {
     if (openaiKeys.length === 0) throw new Error("OpenAI STT foi selecionado, mas a chave OpenAI não está configurada.");
-    const transcript = await transcribeWithOpenAI(openaiKeys[0], wavBuffer);
-    return { ok: true, transcript, provider: "openai-whisper-1" };
+    const transcript = await transcribeWithOpenAI(openaiKeys[0], workingBuffer);
+    return { ok: true, transcript, provider: "openai-whisper-1", voiceIsolation: isolationInfo };
   }
   if (provider === "gemini") {
     if (geminiKeys.length === 0) throw new Error("Gemini STT foi selecionado, mas a chave Gemini não está configurada.");
-    const transcript = await transcribeWithGemini(config.geminiKey, wavBuffer);
-    return { ok: true, transcript, provider: "gemini-stt" };
+    const transcript = await transcribeWithGemini(config.geminiKey, workingBuffer);
+    return { ok: true, transcript, provider: "gemini-stt", voiceIsolation: isolationInfo };
   }
   throw new Error(`Provedor STT desconhecido: ${provider}`);
 }

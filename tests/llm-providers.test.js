@@ -13,7 +13,7 @@ const {
   extractJsonStringField
 } = require("../sources/providers/llm/utils");
 const { generateDialogue } = require("../sources/ai-providers");
-const { generateCharacterChatReply, generateRandomCharacter } = require("../sources/character-generator");
+const { PZ_B42_PROFESSIONS, buildRandomCharacterPrompt, generateCharacterChatReply, generateRandomCharacter } = require("../sources/character-generator");
 
 const EXPECTED_LLM_IDS = ["gemini", "groq", "ollama", "lmstudio", "openai"];
 
@@ -484,4 +484,377 @@ test("generateCharacterChatReply never leaks raw JSON fence when LM Studio trunc
       assert.equal(res.deltas.trustDelta, 0);
     }
   );
+});
+
+test("buildRandomCharacterPrompt uses description as base for caricatures, respects locks, and removes 3-5 sentence limit", () => {
+  const loc = { x: 1000, y: 1000, z: 0, town: "Muldraugh", baseTown: "Muldraugh", street: "Main Street", type: "Residential" };
+  const builtFree = buildRandomCharacterPrompt({
+    description: "Velho conspiracionista de chapéu de alumínio que acha que zumbis são agentes do governo",
+    gender: "random",
+    ageRange: "random",
+    fixedLocation: loc
+  });
+  assert.equal(builtFree.hasCustomDescription, true);
+  assert.match(builtFree.systemPrompt, /CARICATURA PERMITIDA/i);
+  assert.doesNotMatch(builtFree.systemPrompt, /PESSOAS COMUNS:/);
+  assert.doesNotMatch(builtFree.systemPrompt, /3 a 5 frases/i);
+  assert.match(builtFree.userPrompt, /Velho conspiracionista de chapéu de alumínio/);
+  assert.match(builtFree.systemPrompt, /"fullname":/);
+  assert.match(builtFree.systemPrompt, /"gender":/);
+  assert.match(builtFree.systemPrompt, /"age":/);
+  assert.match(builtFree.systemPrompt, /"trait":/);
+
+  const builtLocked = buildRandomCharacterPrompt({
+    fullname: "Madalena Verdi",
+    description: "Cantora dramática de ópera",
+    gender: "female",
+    ageRange: "25-35",
+    fixedLocation: loc
+  });
+  assert.match(builtLocked.userPrompt, /Nome: Madalena Verdi \(FIXO/);
+  assert.match(builtLocked.userPrompt, /Feminino \(FIXO/);
+  assert.match(builtLocked.userPrompt, /FIXA — não alterar/);
+  assert.doesNotMatch(builtLocked.userPrompt, /- Personalidade:/);
+  assert.doesNotMatch(builtLocked.systemPrompt, /"fullname":/);
+  assert.doesNotMatch(builtLocked.systemPrompt, /"gender":/);
+  assert.doesNotMatch(builtLocked.systemPrompt, /"age":/);
+  assert.match(builtLocked.systemPrompt, /"trait":/);
+
+  const builtDefaultNoName = buildRandomCharacterPrompt({
+    gender: "male",
+    ageRange: "35-50",
+    fixedLocation: loc
+  });
+  assert.match(builtDefaultNoName.systemPrompt, /"fullname":/);
+  assert.doesNotMatch(builtDefaultNoName.systemPrompt, /3 a 5 frases/i);
+  assert.doesNotMatch(builtDefaultNoName.userPrompt, /- Personalidade:/);
+
+  const builtDefaultWithName = buildRandomCharacterPrompt({
+    fullname: "João Ferreira",
+    gender: "male",
+    ageRange: "35-50",
+    fixedLocation: loc
+  });
+  assert.doesNotMatch(builtDefaultWithName.systemPrompt, /"fullname":/);
+  assert.match(builtDefaultWithName.userPrompt, /Nome: João Ferreira \(FIXO/);
+  assert.doesNotMatch(builtDefaultWithName.systemPrompt, /3 a 5 frases/i);
+});
+
+test("generateRandomCharacter uses description and adopts inferred age, gender, and trait when random", async () => {
+  const loc = { x: 1000, y: 1000, z: 0, town: "Rosewood", baseTown: "Rosewood", street: "Oak St", type: "Residential" };
+  await withMockFetch(
+    async (_url, opts) => {
+      const body = JSON.parse(opts.body);
+      const userMsg = body.messages.find(m => m.role === "user")?.content || "";
+      assert.match(userMsg, /Vovó caçadora de monstros/);
+      return {
+        ok: true,
+        async json() {
+          return {
+            message: {
+              content: JSON.stringify({
+                fullname: "Dona Gertrudes 'Bala de Prata' Soares",
+                gender: "female",
+                age: 74,
+                trait: "Excêntrica e destemida",
+                profession: "Ex-atiradora de feira de rodeio",
+                backstory: "Passou décadas acertando latas no interior e recebeu o apocalipse de rifle na varanda.",
+                values: "Nunca abandona seu chapéu de feltro nem deixa um alvo escapar."
+              })
+            }
+          };
+        }
+      };
+    },
+    async () => {
+      const character = await generateRandomCharacter(
+        { provider: "ollama", ollamaUrl: "http://127.0.0.1:11434", ollamaModel: "qwen3" },
+        {
+          description: "Vovó caçadora de monstros excêntrica",
+          gender: "random",
+          ageRange: "random",
+          fixedLocation: loc
+        }
+      );
+      assert.equal(character.fullname, "Dona Gertrudes 'Bala de Prata' Soares");
+      assert.equal(character.gender, "female");
+      assert.equal(character.age, 74);
+      assert.equal(character.personality.trait, "Excêntrica e destemida");
+      assert.equal(character.kokoroVoice, "pf_dora");
+    }
+  );
+});
+
+test("generateRandomCharacter keeps explicit fullname when JSON omits fullname", async () => {
+  const loc = { x: 1000, y: 1000, z: 0, town: "Rosewood", baseTown: "Rosewood", street: "Oak St", type: "Residential" };
+  await withMockFetch(
+    async (_url, opts) => {
+      const body = JSON.parse(opts.body);
+      const sysMsg = body.messages.find(m => m.role === "system")?.content || "";
+      assert.doesNotMatch(sysMsg, /"fullname":/);
+      return {
+        ok: true,
+        async json() {
+          return {
+            message: {
+              content: JSON.stringify({
+                trait: "Focado e metódico",
+                profession: "Carpinteiro",
+                backstory: "Construiu móveis em Rosewood por vinte anos antes da queda.",
+                values: "Protege quem trabalha duro."
+              })
+            }
+          };
+        }
+      };
+    },
+    async () => {
+      const character = await generateRandomCharacter(
+        { provider: "ollama", ollamaUrl: "http://127.0.0.1:11434", ollamaModel: "qwen3" },
+        {
+          fullname: "Marcos Silva",
+          gender: "male",
+          ageRange: "35-50",
+          fixedLocation: loc
+        }
+      );
+      assert.equal(character.fullname, "Marcos Silva");
+      assert.equal(character.profession, "Carpinteiro");
+      assert.equal(character.personality.trait, "Focado e metódico");
+    }
+  );
+});
+
+test("NPC creator UI removes personality dropdown, includes all 25 PZ B42 professions, and provides inline name editing", () => {
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const html = fs.readFileSync(path.join(__dirname, "..", "resources", "public", "index.html"), "utf8");
+  const appJs = fs.readFileSync(path.join(__dirname, "..", "resources", "public", "app.js"), "utf8");
+  const charactersRoute = fs.readFileSync(path.join(__dirname, "..", "sources", "routes", "characters.js"), "utf8");
+
+  assert.doesNotMatch(html, /genPersonality/);
+  assert.doesNotMatch(appJs, /genPersonality/);
+  assert.match(html, /id="genProfession"/);
+  assert.match(appJs, /genProfession/);
+  assert.equal(PZ_B42_PROFESSIONS.length, 25);
+  for (const prof of PZ_B42_PROFESSIONS) {
+    assert.ok(html.includes(`<option value="${prof.value}">`), `missing profession option ${prof.value}`);
+  }
+  assert.match(html, /id="npcNameInput"[^>]*oninput="onNpcNameInput\(\)"/);
+  assert.match(appJs, /getDraftFullnameSeed/);
+  assert.match(appJs, /id="btnNpcNameEditToggle"/);
+  assert.match(appJs, /id="btnNpcAgeEditToggle"/);
+  assert.match(appJs, /id="btnNpcGenderEditToggle"/);
+  assert.match(appJs, /id="btnNpcBackstoryEditToggle"/);
+  assert.match(appJs, /Relacionamento \(Confiança, Amizade/);
+  assert.doesNotMatch(appJs, /Aparência:/);
+  assert.doesNotMatch(appJs, /<strong>Valores:<\/strong>/);
+  assert.doesNotMatch(appJs, /Teimosia|Empatia|Coragem/);
+  assert.match(appJs, /toggleNpcFieldEdit/);
+  assert.match(appJs, /\/api\/characters\/profile/);
+  assert.match(charactersRoute, /\/api\/characters\/profile/);
+});
+
+test("buildRandomCharacterPrompt and generateRandomCharacter honor explicit profession", async () => {
+  const loc = { x: 1000, y: 1000, z: 0, town: "Muldraugh", baseTown: "Muldraugh", street: "Main Street", type: "Residential" };
+  const built = buildRandomCharacterPrompt({
+    profession: "Bombeiro",
+    gender: "male",
+    ageRange: "25-35",
+    fixedLocation: loc
+  });
+  assert.doesNotMatch(built.systemPrompt, /"profession":/);
+  assert.match(built.userPrompt, /Profissão: Bombeiro \(FIXA/);
+
+  await withMockFetch(
+    async (_url, opts) => {
+      const body = JSON.parse(opts.body);
+      const sysMsg = body.messages.find(m => m.role === "system")?.content || "";
+      assert.doesNotMatch(sysMsg, /"profession":/);
+      return {
+        ok: true,
+        async json() {
+          return {
+            message: {
+              content: JSON.stringify({
+                fullname: "Rafael Duarte",
+                trait: "Corajoso e calmo",
+                backstory: "Atendeu incêndios em Muldraugh durante anos.",
+                values: "Nunca deixa ninguém para trás."
+              })
+            }
+          };
+        }
+      };
+    },
+    async () => {
+      const character = await generateRandomCharacter(
+        { provider: "ollama", ollamaUrl: "http://127.0.0.1:11434", ollamaModel: "qwen3" },
+        {
+          profession: "Bombeiro",
+          gender: "male",
+          ageRange: "25-35",
+          fixedLocation: loc
+        }
+      );
+      assert.equal(character.profession, "Bombeiro");
+      assert.equal(character.fullname, "Rafael Duarte");
+    }
+  );
+});
+
+test("POST /api/characters/profile updates fullname, age, and gender, locks minor romance, and syncs JSON backstory", async () => {
+  const { EventEmitter } = require("node:events");
+  const configStore = require("../sources/config-store");
+  const handleCharacterRoutes = require("../sources/routes/characters");
+
+  const originalChars = configStore.loadGeneratedCharacters();
+  const tempId = `test_rename_${Date.now()}`;
+  const seeded = [
+    {
+      id: tempId,
+      fullname: "Arthur 'O Exterminador' Miller",
+      age: 45,
+      gender: "male",
+      romance: 0.7,
+      profession: "Ex-Militar",
+      personality: {
+        trait: "Implacável",
+        backstory: JSON.stringify({
+          fullname: "Arthur 'O Exterminador' Miller",
+          gender: "male",
+          age: 45,
+          profession: "Ex-Militar",
+          backstory: "História teste."
+        }, null, 2)
+      },
+      llmJson: { fullname: "Arthur 'O Exterminador' Miller", gender: "male", age: 45, profession: "Ex-Militar" },
+      kokoroVoice: "rafael",
+      pitchFactor: 1
+    },
+    ...originalChars
+  ];
+
+  async function callProfileRoute(urlPath, bodyObj) {
+    const req = new EventEmitter();
+    req.method = "POST";
+    const resState = { status: 0, body: "" };
+    const res = {
+      writeHead(status) { resState.status = status; },
+      end(chunk) { resState.body += chunk || ""; }
+    };
+    const handled = await handleCharacterRoutes(req, res, new URL(`http://localhost${urlPath}`));
+    assert.equal(handled, true);
+    req.emit("data", JSON.stringify(bodyObj));
+    req.emit("end");
+    return { status: resState.status, data: JSON.parse(resState.body) };
+  }
+
+  try {
+    configStore.saveGeneratedCharacters(seeded);
+
+    const renameRes = await callProfileRoute("/api/characters/name", {
+      characterId: tempId,
+      fullname: "Arnold 'O Exterminador' Miller"
+    });
+    assert.equal(renameRes.status, 200);
+    assert.equal(renameRes.data.character.fullname, "Arnold 'O Exterminador' Miller");
+
+    const profileRes = await callProfileRoute("/api/characters/profile", {
+      characterId: tempId,
+      age: 16,
+      gender: "female"
+    });
+    assert.equal(profileRes.status, 200);
+    assert.equal(profileRes.data.character.age, 16);
+    assert.equal(profileRes.data.character.gender, "female");
+    assert.equal(profileRes.data.character.romance, 0);
+    assert.equal(profileRes.data.character.llmJson.fullname, "Arnold 'O Exterminador' Miller");
+    assert.equal(profileRes.data.character.llmJson.age, 16);
+    assert.equal(profileRes.data.character.llmJson.gender, "female");
+
+    const parsedBackstory = JSON.parse(profileRes.data.character.personality.backstory);
+    assert.equal(parsedBackstory.fullname, "Arnold 'O Exterminador' Miller");
+    assert.equal(parsedBackstory.age, 16);
+    assert.equal(parsedBackstory.gender, "female");
+
+    const backstoryRes = await callProfileRoute("/api/characters/profile", {
+      characterId: tempId,
+      backstory: "Nova história editada manualmente pelo usuário."
+    });
+    assert.equal(backstoryRes.status, 200);
+    assert.equal(backstoryRes.data.character.personality.backstory, "Nova história editada manualmente pelo usuário.");
+
+    const savedOnDisk = configStore.loadGeneratedCharacters().find(c => c.id === tempId);
+    assert.equal(savedOnDisk.radioEffect, undefined);
+    assert.equal(savedOnDisk.appearance, undefined);
+    assert.equal(savedOnDisk.quirk, undefined);
+    assert.equal(savedOnDisk.psychology.stubbornness, undefined);
+    assert.equal(savedOnDisk.psychology.empathy, undefined);
+    assert.equal(savedOnDisk.psychology.courage, undefined);
+    assert.equal(savedOnDisk.psychology.independence, undefined);
+  } finally {
+    configStore.saveGeneratedCharacters(originalChars);
+    require("../sources/ipc-bridge").syncNpcRosterToIpc(originalChars);
+  }
+});
+
+test("generateRandomCharacter fills missing fields into llmJson and configStore strips legacy fields", async () => {
+  const loc = { x: 1000, y: 1000, z: 0, town: "Louisville", baseTown: "Louisville", street: "Ulster St", type: "Residential" };
+  await withMockFetch(
+    async () => ({
+      ok: true,
+      async json() {
+        return {
+          message: {
+            content: JSON.stringify({
+              fullname: "Sara Akemi",
+              gender: "female",
+              age: 26,
+              profession: "Engenheira Eletricista"
+            })
+          }
+        };
+      }
+    }),
+    async () => {
+      const character = await generateRandomCharacter(
+        { provider: "ollama", ollamaUrl: "http://127.0.0.1:11434", ollamaModel: "qwen3" },
+        { gender: "female", ageRange: "25-35", fixedLocation: loc }
+      );
+      assert.equal(character.llmJson.fullname, "Sara Akemi");
+      assert.equal(character.llmJson.gender, "female");
+      assert.equal(character.llmJson.age, character.age);
+      assert.equal(character.llmJson.profession, "Engenheira Eletricista");
+      assert.ok(character.llmJson.trait.length > 0);
+      assert.ok(character.llmJson.backstory.length > 0);
+      assert.ok(character.llmJson.values.length > 0);
+    }
+  );
+
+  const { stripLegacyCharacterFields } = require("../sources/config-store");
+  const cleaned = stripLegacyCharacterFields({
+    id: "x1",
+    fullname: "Teste",
+    age: 30,
+    gender: "male",
+    profession: "Médico",
+    radioEffect: true,
+    appearance: "alto",
+    quirk: "pisca",
+    psychology: { values: "Lealdade", stubbornness: 70, empathy: 80, courage: 60, independence: 50 },
+    personality: { trait: "Calmo", backstory: JSON.stringify({ fullname: "Outro" }) }
+  });
+  assert.equal("radioEffect" in cleaned, false);
+  assert.equal("appearance" in cleaned, false);
+  assert.equal("quirk" in cleaned, false);
+  assert.deepEqual(cleaned.psychology, { values: "Lealdade" });
+  const parsedBs = JSON.parse(cleaned.personality.backstory);
+  assert.equal(parsedBs.fullname, "Teste");
+  assert.equal(parsedBs.gender, "male");
+  assert.equal(parsedBs.age, 30);
+  assert.equal(parsedBs.profession, "Médico");
+  assert.equal(parsedBs.trait, "Calmo");
+  assert.ok(parsedBs.backstory.length > 0);
+  assert.equal(parsedBs.values, "Lealdade");
 });

@@ -30,17 +30,33 @@ const AGE_RANGE_BOUNDS = {
   "65-90": [65, 90]
 };
 
-const PERSONALITY_TRAITS = [
-  "Corajoso e protetor",
-  "Cauteloso e desconfiado",
-  "Sarcástico e pragmático",
-  "Empático e calmo",
-  "Teimoso e impulsivo",
-  "Analítico e organizado",
-  "Assustado e ansioso",
-  "Carismático e otimista",
-  "Solitário e frio",
-  "Irônico e bem-humorado"
+// Todas as 25 profissoes oficiais do Project Zomboid Build 42 (zombie.scripting.objects.CharacterProfession)
+const PZ_B42_PROFESSIONS = [
+  { id: "tailor", label: "Alfaiate", value: "Alfaiate" },
+  { id: "fireofficer", label: "Bombeiro", value: "Bombeiro" },
+  { id: "carpenter", label: "Carpinteiro", value: "Carpinteiro" },
+  { id: "burgerflipper", label: "Chapista", value: "Chapista" },
+  { id: "chef", label: "Chef", value: "Chef" },
+  { id: "unemployed", label: "Desempregado (Profissão Personalizada)", value: "Desempregado" },
+  { id: "electrician", label: "Eletricista", value: "Eletricista" },
+  { id: "nurse", label: "Enfermeiro", value: "Enfermeiro" },
+  { id: "engineer", label: "Engenheiro", value: "Engenheiro" },
+  { id: "farmer", label: "Fazendeiro", value: "Fazendeiro" },
+  { id: "smither", label: "Ferreiro", value: "Ferreiro" },
+  { id: "parkranger", label: "Guarda Florestal", value: "Guarda Florestal" },
+  { id: "fisherman", label: "Guia de Pesca", value: "Guia de Pesca" },
+  { id: "burglar", label: "Ladrão", value: "Ladrão" },
+  { id: "lumberjack", label: "Lenhador", value: "Lenhador" },
+  { id: "mechanics", label: "Mecânico", value: "Mecânico" },
+  { id: "doctor", label: "Médico", value: "Médico" },
+  { id: "rancher", label: "Pecuarista", value: "Pecuarista" },
+  { id: "constructionworker", label: "Pedreiro", value: "Pedreiro" },
+  { id: "fitnessInstructor", label: "Personal Trainer", value: "Personal Trainer" },
+  { id: "policeofficer", label: "Policial", value: "Policial" },
+  { id: "securityguard", label: "Segurança", value: "Segurança" },
+  { id: "metalworker", label: "Soldador", value: "Soldador" },
+  { id: "repairman", label: "Técnico", value: "Técnico" },
+  { id: "veteran", label: "Veterano", value: "Veterano" }
 ];
 
 function randInt(min, max) {
@@ -70,13 +86,23 @@ function pickRandomVoiceFor(gender, age) {
 }
 
 function buildRandomCharacterPrompt(options = {}) {
-  const theme = String(options.theme || "").trim();
+  const rawDescription = String(options.description || options.theme || "").trim();
+  const hasCustomDescription = rawDescription.length > 0
+    && rawDescription.toLowerCase() !== "aleatório"
+    && rawDescription.toLowerCase() !== "aleatorio";
+  const requestedFullname = String(options.fullname || options.name || "").trim();
+  const fullnameExplicit = requestedFullname.length > 0;
+  const requestedProfession = String(options.profession || "random").trim();
+  const professionExplicit = Boolean(
+    requestedProfession
+    && !["random", "aleatório", "aleatorio"].includes(requestedProfession.toLowerCase())
+  );
   const requestedGender = String(options.gender || "random").toLowerCase();
   const requestedAgeRange = String(options.ageRange || "random").trim();
-  const requestedPersonality = String(options.personality || "random").trim();
   const requestedCity = String(options.city || "random").trim();
   const existingChars = Array.isArray(options.existingCharacters) ? options.existingCharacters : [];
 
+  const genderExplicit = requestedGender === "male" || requestedGender === "female";
   const gender = requestedGender === "male"
     ? "male"
     : (requestedGender === "female"
@@ -84,18 +110,8 @@ function buildRandomCharacterPrompt(options = {}) {
       : (Math.random() < 0.5 ? "male" : "female"));
 
   const bounds = AGE_RANGE_BOUNDS[requestedAgeRange] || null;
+  const ageExplicit = Boolean(bounds);
   const age = bounds ? randInt(bounds[0], bounds[1]) : randInt(10, 78);
-
-  const trait = (requestedPersonality && requestedPersonality.toLowerCase() !== "random" && requestedPersonality.toLowerCase() !== "aleatório")
-    ? requestedPersonality
-    : PERSONALITY_TRAITS[Math.floor(Math.random() * PERSONALITY_TRAITS.length)];
-
-  const psychologyStats = {
-    stubbornness: randInt(15, 95),
-    empathy: randInt(15, 95),
-    courage: randInt(15, 95),
-    independence: randInt(15, 95)
-  };
 
   const { kokoroVoice, pitchFactor } = pickRandomVoiceFor(gender, age);
 
@@ -130,51 +146,120 @@ function buildRandomCharacterPrompt(options = {}) {
     : "";
 
   const genderLabel = gender === "female" ? "Feminino" : "Masculino";
-  const themeLine = theme && theme.toLowerCase() !== "aleatório" && theme.toLowerCase() !== "aleatorio"
-    ? `\nTema / Arquétipo desejado: "${theme}".`
-    : "";
-
   const relSchemaLine = includeRelationships
     ? `,\n  "relationships": [\n    { "targetId": "ID de outro NPC existente (opcional)", "targetName": "Nome", "relation": "Como se conhecem ou o que aconteceu entre eles" }\n  ]`
     : "";
 
-  const systemPrompt = `Retorne APENAS um objeto JSON válido em PORTUGUÊS DO BRASIL (sem texto antes ou depois, sem markdown).
-Os atributos fixos do personagem já foram definidos — NÃO altere idade, sexo nem personalidade.
+  let systemPrompt;
+  let userPrompt;
+
+  if (hasCustomDescription) {
+    const ageText = ageExplicit ? `${age} anos` : "compatível com a descrição";
+    const optionalSchemaFields = [
+      !fullnameExplicit ? `  "fullname": "Nome e Sobrenome (ou alcunha) compatíveis com a descrição e estilo do personagem",` : "",
+      !genderExplicit ? `  "gender": "male ou female (coerente com a descrição)",` : "",
+      !ageExplicit ? `  "age": 35,` : "",
+      !professionExplicit ? `  "profession": "Profissão ou ocupação compatível com a descrição e idade (${ageText})",` : "",
+      `  "trait": "Traço de personalidade marcante compatível com a descrição",`
+    ].filter(Boolean).join("\n");
+
+    systemPrompt = `Retorne APENAS um objeto JSON válido em PORTUGUÊS DO BRASIL (sem texto antes ou depois, sem markdown).
+Use a DESCRIÇÃO DO USUÁRIO como base principal e obrigatória para criar este personagem.
+Você DEVE seguir o desejo do usuário fielmente — inclusive criando personagens caricatos, excêntricos, exagerados, cômicos ou dramáticos quando a descrição pedir, sem suavizar nem transformar em uma pessoa genérica.
+
+Diretrizes:
+1. FIDELIDADE À DESCRIÇÃO (PRIORIDADE MÁXIMA): aproveite nome ou apelido (se sugeridos), profissão, manias, excentricidades, humor, arquétipo e todos os elementos pedidos pelo usuário.
+2. CARICATURA PERMITIDA: se o usuário descreveu um personagem caricato ou fora do comum, abrace esse exagero e dê personalidade forte e marcante na ficha.
+3. AMBIENTAÇÃO EM KNOX (1993): situe o personagem na cidade, rua e coordenadas informadas em Knox County (julho de 1993), conectando sua história ao surto sem descaracterizar o conceito pedido pelo usuário.
+4. ATRIBUTOS TRAVADOS: respeite rigorosamente os atributos que vierem marcados como FIXOS; defina os demais em total harmonia com a descrição.
+
+Estrutura obrigatória do JSON:
+{
+${optionalSchemaFields ? `${optionalSchemaFields}\n` : ""}  "backstory": "História específica baseada na descrição do usuário (sem limite de tamanho ou número de frases), explicando quem era antes do surto em ${residence.baseTown}, o que fez no colapso de julho de 1993 e como acabou perto de ${residence.street}.",
+  "values": "Valores, obsessões, medos e limites marcantes coerentes com a descrição."${relSchemaLine}
+}`;
+
+    userPrompt = `Descrição base fornecida pelo usuário (USE COMO BASE PRINCIPAL DO PERSONAGEM):
+"${rawDescription}"
+
+Atributos e localização:
+- Nome: ${fullnameExplicit ? `${requestedFullname} (FIXO — não alterar)` : "Livre (defina no JSON conforme a descrição)"}
+- Sexo: ${genderExplicit ? `${genderLabel} (FIXO — não alterar)` : "Livre (defina no JSON conforme a descrição)"}
+- Idade: ${ageExplicit ? `${age} anos (FIXA — não alterar)` : "Livre (defina um número inteiro no JSON conforme a descrição)"}
+- Profissão: ${professionExplicit ? `${requestedProfession} (FIXA — não alterar)` : "Livre (defina no JSON conforme a descrição)"}
+- Localização: ${locationLine}${peersContext}
+Responda exclusivamente com o JSON do personagem.`;
+  } else {
+    const fullnameSchemaLine = !fullnameExplicit
+      ? `  "fullname": "Nome e Sobrenome realistas compatíveis com sexo e idade",\n`
+      : "";
+    const professionSchemaLine = !professionExplicit
+      ? `  "profession": "Profissão ou ocupação compatível com a idade (${age} anos)",\n`
+      : "";
+    const fixedNameLine = fullnameExplicit
+      ? `- Nome: ${requestedFullname} (FIXO — não alterar)\n`
+      : "";
+    const fixedProfessionLine = professionExplicit
+      ? `- Profissão: ${requestedProfession} (FIXA — não alterar)\n`
+      : "";
+    const lockedLabels = [
+      fullnameExplicit ? "nome" : "",
+      professionExplicit ? "profissão" : "",
+      "idade",
+      "sexo"
+    ].filter(Boolean);
+    const lockedText = lockedLabels.length > 1
+      ? `${lockedLabels.slice(0, -1).join(", ")} nem ${lockedLabels[lockedLabels.length - 1]}`
+      : lockedLabels[0];
+
+    systemPrompt = `Retorne APENAS um objeto JSON válido em PORTUGUÊS DO BRASIL (sem texto antes ou depois, sem markdown).
+Os atributos fixos do personagem já foram definidos — NÃO altere ${lockedText}.
 
 Você cria fichas de pessoas comuns que tentam sobreviver ao colapso da Zona de Exclusão de Knox, no Kentucky, em julho de 1993. Siga estas diretrizes:
 1. REALISMO DE 1993: tecnologia, roupas, cultura e expressões devem ser compatíveis com o início dos anos 1990 ou herdadas dos anos 1980. Não inclua smartphones, internet banda larga ou equipamento tático moderno.
 2. PESSOAS COMUNS: crie alguém com profissão e recursos cotidianos, ao menos uma limitação ou vulnerabilidade e problemas plausíveis de antes do surto, como dívida, divórcio, emprego ruim, trauma, vício ou doença crônica. Não transforme a pessoa em especialista infalível em sobrevivência.
-3. GEOGRAFIA: respeite a cidade, rua e coordenadas informadas. A origem, o trabalho, a demografia, a cultura local e os detalhes da história devem combinar com esse lugar real do mapa de Knox, sem alterar a personalidade já definida.
+3. GEOGRAFIA: respeite a cidade, rua e coordenadas informadas. A origem, o trabalho, a demografia, a cultura local e os detalhes da história devem combinar com esse lugar real do mapa de Knox.
 4. COLAPSO DE KNOX: a pessoa sobreviveu inexplicavelmente à cepa aérea. Entre 4 e 15 de julho de 1993, viu a sociedade desmoronar e acompanhou notícias cada vez mais confusas pelo rádio ou pela televisão, até o silêncio.
 5. COERÊNCIA: conecte passado, personalidade, perdas e abrigo atual em detalhes específicos, sem contradizer os atributos fornecidos.
 
 Estrutura obrigatória do JSON:
 {
-  "fullname": "Nome e Sobrenome realistas compatíveis com sexo e idade",
-  "profession": "Profissão ou ocupação compatível com a idade (${age} anos)",
-  "backstory": "História específica de 3 a 5 frases sobre quem era antes do surto em ${residence.baseTown}, o que perdeu durante o colapso de julho de 1993 e como encontrou abrigo perto de ${residence.street}.",
+${fullnameSchemaLine}  "trait": "Traço de personalidade marcante compatível com o personagem",
+${professionSchemaLine}  "backstory": "História específica (sem limite de tamanho ou número de frases) sobre quem era antes do surto em ${residence.baseTown}, o que perdeu durante o colapso de julho de 1993 e como encontrou abrigo perto de ${residence.street}.",
   "values": "Valores morais, medos profundos e limites do que aceita ou recusa fazer."${relSchemaLine}
 }`;
 
-  const userPrompt = `Dados do sobrevivente:
-- Sexo: ${genderLabel}
+    userPrompt = `Dados do sobrevivente:
+${fixedNameLine}${fixedProfessionLine}- Sexo: ${genderLabel}
 - Idade: ${age} anos
-- Personalidade: ${trait}
-- Localização: ${locationLine}${themeLine}${peersContext}
+- Localização: ${locationLine}${peersContext}
 Responda exclusivamente com o JSON do personagem.`;
+  }
 
   return {
     systemPrompt,
     userPrompt,
     residence,
     otherPeers,
+    requestedFullname,
+    fullnameExplicit,
+    requestedProfession,
+    professionExplicit,
     gender,
     age,
-    trait,
-    psychologyStats,
+    genderExplicit,
+    ageExplicit,
+    hasCustomDescription,
     kokoroVoice,
     pitchFactor
   };
+}
+
+function normalizeParsedGender(rawGender, fallbackGender) {
+  const g = String(rawGender || "").trim().toLowerCase();
+  if (/^(f|fem|feminino|female|mulher|woman)/.test(g)) return "female";
+  if (/^(m|masc|masculino|male|homem|man)/.test(g)) return "male";
+  return fallbackGender;
 }
 
 async function generateRandomCharacter(config, options = {}) {
@@ -183,12 +268,17 @@ async function generateRandomCharacter(config, options = {}) {
     userPrompt: defaultUserPrompt,
     residence,
     otherPeers,
-    gender,
-    age,
-    trait,
-    psychologyStats,
-    kokoroVoice,
-    pitchFactor
+    requestedFullname,
+    fullnameExplicit,
+    requestedProfession,
+    professionExplicit,
+    gender: fallbackGender,
+    age: fallbackAge,
+    genderExplicit,
+    ageExplicit,
+    hasCustomDescription,
+    kokoroVoice: fallbackVoice,
+    pitchFactor: fallbackPitch
   } = buildRandomCharacterPrompt(options);
   const userPrompt = String(options.customUserPrompt || "").trim() || defaultUserPrompt;
 
@@ -208,6 +298,35 @@ async function generateRandomCharacter(config, options = {}) {
     throw lastParseErr || new Error("Falha ao interpretar JSON do personagem.");
   }
 
+  const fullname = fullnameExplicit
+    ? requestedFullname
+    : (String(parsed.fullname || "").trim() || "Sobrevivente Desconhecido");
+
+  const profession = professionExplicit
+    ? requestedProfession
+    : (String(parsed.profession || "").trim() || "Sobrevivente");
+
+  const gender = (hasCustomDescription && !genderExplicit)
+    ? normalizeParsedGender(parsed.gender, fallbackGender)
+    : fallbackGender;
+
+  const parsedAge = Number(parsed.age);
+  const age = (hasCustomDescription && !ageExplicit && Number.isFinite(parsedAge) && parsedAge >= 5 && parsedAge <= 90)
+    ? Math.round(parsedAge)
+    : fallbackAge;
+
+  const resolvedTrait = String(parsed.trait || parsed.personality?.trait || "").trim() || "Sobrevivente pragmático";
+  const resolvedBackstory = String(
+    parsed.backstory || parsed.personality?.backstory || `Sobreviveu aos primeiros dias em ${residence.baseTown}.`
+  ).trim();
+  const resolvedValues = String(
+    parsed.values || parsed.psychology?.values || "Valoriza lealdade e sobrevivência."
+  ).trim();
+
+  const voicePick = (gender !== fallbackGender || age !== fallbackAge)
+    ? pickRandomVoiceFor(gender, age)
+    : { kokoroVoice: fallbackVoice, pitchFactor: fallbackPitch };
+
   const validPeerIds = new Set(otherPeers.map(p => p.id));
   const relationships = Array.isArray(parsed.relationships)
     ? parsed.relationships
@@ -220,24 +339,35 @@ async function generateRandomCharacter(config, options = {}) {
         }))
     : [];
 
+  const completeLlmJson = {
+    ...parsed,
+    fullname,
+    gender,
+    age,
+    profession,
+    trait: resolvedTrait,
+    backstory: resolvedBackstory,
+    values: resolvedValues
+  };
+  if (relationships.length > 0) {
+    completeLlmJson.relationships = relationships;
+  }
+
   const id = `gen_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
   return {
     id,
-    fullname: String(parsed.fullname || "Sobrevivente Desconhecido").trim(),
+    fullname,
     age,
     gender,
-    profession: String(parsed.profession || "Sobrevivente").trim(),
+    profession,
     personality: {
-      trait,
-      backstory: String(parsed.backstory || parsed.personality?.backstory || `Sobreviveu aos primeiros dias em ${residence.baseTown}.`).trim()
+      trait: resolvedTrait,
+      backstory: resolvedBackstory
     },
     psychology: {
-      values: String(parsed.values || parsed.psychology?.values || "Valoriza lealdade e sobrevivência.").trim(),
-      ...psychologyStats
+      values: resolvedValues
     },
-    appearance: "",
-    quirk: "",
-    llmJson: parsed,
+    llmJson: completeLlmJson,
     spawnLocation: {
       town: residence.town,
       baseTown: residence.baseTown,
@@ -248,8 +378,8 @@ async function generateRandomCharacter(config, options = {}) {
       buildingType: residence.type || "Residential"
     },
     relationships,
-    kokoroVoice,
-    pitchFactor: Math.round(pitchFactor * 100) / 100,
+    kokoroVoice: voicePick.kokoroVoice,
+    pitchFactor: Math.round(voicePick.pitchFactor * 100) / 100,
     greeting: String(parsed.greeting || "").trim(),
     needs: { hunger: 30, thirst: 28, fatigue: 35, health: 95 },
     trust: 50,
@@ -318,8 +448,6 @@ async function generateCharacterChatReply(config, character, message, history = 
   const trait = character?.personality?.trait || "";
   const backstory = character?.personality?.backstory || "";
   const values = character?.psychology?.values || "";
-  const appearance = character?.appearance || "";
-  const quirk = character?.quirk || "";
   const trustInfo = getTrustLevelInfo(character?.trust);
   const friendshipInfo = getFriendshipLevelInfo(character?.friendship);
   const romanceInfo = getRomanceLevelInfo(character?.romance, age);
@@ -384,9 +512,7 @@ Sua vida e suas decisões são suas. Tome iniciativa quando houver motivo, avali
 - Personalidade: ${trait}
 - Localização atual: ${loc}${timeContextLine}${inventoryBlock}
 - Backstory: ${backstory}
-- Valores e limites: ${values}
-- Aparência: ${appearance}
-- Mania / jeito de falar: ${quirk}${rels ? `\n- Relações conhecidas: ${rels}` : ""}
+- Valores e limites: ${values}${rels ? `\n- Relações conhecidas: ${rels}` : ""}
 
 STATUS ATUAIS DO RELACIONAMENTO (cada um afeta a fala de forma INDEPENDENTE):
 1) CONFIANÇA (${trustInfo.score.toFixed(2)} / 1.00 — Nível ${trustInfo.level}/20: ${trustInfo.enumName}):
@@ -468,6 +594,7 @@ RESPONDA EXCLUSIVAMENTE EM JSON VÁLIDO (sem blocos markdown \`\`\`json ou texto
   };
 }
 module.exports = {
+  PZ_B42_PROFESSIONS,
   buildRandomCharacterPrompt,
   generateRandomCharacter,
   generateRandomPhraseForNpc,
