@@ -309,7 +309,7 @@ Diga algo novo e natural que você diria agora, coerente com sua vida e com esse
   return cleaned;
 }
 
-async function generateCharacterChatReply(config, character, message, history = [], longTermFacts = []) {
+async function generateCharacterChatReply(config, character, message, history = [], longTermFacts = [], worldContext = null) {
   const name = character?.fullname || "Sobrevivente";
   const currentNickname = Character.sanitizeNickname(character?.nickname);
   const age = character?.age || 30;
@@ -338,6 +338,40 @@ async function generateCharacterChatReply(config, character, message, history = 
   const rels = Array.isArray(character?.relationships) && character.relationships.length > 0
     ? character.relationships.map(r => `${r.targetName}: ${r.relation}`).join("; ")
     : "";
+  let timeContextLine = "";
+  if (worldContext && typeof worldContext.hasWristWatch === "boolean") {
+    const gameTime = String(worldContext.gameTime || "").trim();
+    if (worldContext.hasWristWatch && gameTime) {
+      timeContextLine = `\n- Horário atual (relógio de pulso): ${gameTime}`;
+    } else if (!worldContext.hasWristWatch) {
+      timeContextLine = `\n- Relógio no pulso: não possui (não tem como saber que horas são)`;
+    }
+  }
+  let inventoryBlock = "";
+  if (worldContext && Array.isArray(worldContext.inventory)) {
+    if (worldContext.inventory.length === 0) {
+      inventoryBlock = "\n- Inventário atual: vazio (nenhum item)";
+    } else {
+      const lines = worldContext.inventory.map((it) => {
+        const itemName = String(it?.name || "Item").trim() || "Item";
+        const wNum = Number(it?.weight);
+        const weightStr = Number.isFinite(wNum) ? `${wNum.toFixed(2)} kg` : "0.00 kg";
+        const cNum = Number(it?.condition);
+        const cMax = Number(it?.conditionMax);
+        let condStr = "sem desgaste";
+        if (Number.isFinite(cNum) && Number.isFinite(cMax) && cMax > 0) {
+          const pct = Math.max(0, Math.min(100, Math.round((cNum / cMax) * 100)));
+          condStr = `${cNum}/${cMax} (${pct}%${cNum <= 0 ? " - quebrado" : ""})`;
+        }
+        const tags = [];
+        if (it?.equipped) tags.push("equipado");
+        if (it?.container) tags.push(`dentro de ${it.container}`);
+        const extra = tags.length > 0 ? ` [${tags.join(", ")}]` : "";
+        return `  * ${itemName} — peso: ${weightStr}, condição: ${condStr}${extra}`;
+      });
+      inventoryBlock = `\n- Inventário atual (${worldContext.inventory.length} ${worldContext.inventory.length === 1 ? "item" : "itens"}):\n${lines.join("\n")}`;
+    }
+  }
 
   const { getTtsPromptHint } = require("./tts-models");
   const ttsTagHint = getTtsPromptHint(config?.ttsProvider);
@@ -348,7 +382,7 @@ Sua vida e suas decisões são suas. Tome iniciativa quando houver motivo, avali
 - Nome: ${name}${currentNickname ? ` | Apelido (nickname): ${currentNickname}` : " | Apelido (nickname): Nenhum definido"} | Sexo: ${genderLabel} | Idade: ${age} anos
 - Profissão antes do surto: ${profession}
 - Personalidade: ${trait}
-- Localização atual: ${loc}
+- Localização atual: ${loc}${timeContextLine}${inventoryBlock}
 - Backstory: ${backstory}
 - Valores e limites: ${values}
 - Aparência: ${appearance}

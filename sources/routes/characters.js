@@ -9,7 +9,7 @@ const { getRelationshipEnumsCatalog } = require("../domain/relationship-enums");
 const { speakElenaReply } = require("../voice-engine");
 const lmGpu = require("../lmstudio-gpu");
 const { getConfig, saveConfig, loadGeneratedCharacters, saveGeneratedCharacters: _saveGeneratedCharacters, getCharacterMemory, updateCharacterMemory, addLog } = require("../config-store");
-const { syncNpcRosterToIpc } = require("../ipc-bridge");
+const { syncNpcRosterToIpc, getRuntimeWorldContextForNpc } = require("../ipc-bridge");
 
 function saveGeneratedCharacters(list) {
   _saveGeneratedCharacters(list);
@@ -448,7 +448,8 @@ module.exports = async function handleCharacterRoutes(req, res, url) {
         };
         addLog("PZ", `[SIMULAÇÃO] Para "${character.fullname}" [Conf ${trustInfo.score.toFixed(2)} ${trustInfo.enumName} | Amiz ${friendshipInfo.score.toFixed(2)} ${friendshipInfo.enumName}]: "${msg}"`);
         const tLlmStart = Date.now();
-        const aiRes = await generateCharacterChatReply(config, charWithStats, msg, history, facts);
+        const runtimeWorldCtx = getRuntimeWorldContextForNpc(character.id);
+        const aiRes = await generateCharacterChatReply(config, charWithStats, msg, history, facts, runtimeWorldCtx);
         const llmMs = Date.now() - tLlmStart;
         const deltas = aiRes.deltas || { trustDelta: 0, friendshipDelta: 0, romanceDelta: 0 };
         const newTrustInfo = getTrustLevelInfo(trustInfo.score + (deltas.trustDelta || 0));

@@ -338,12 +338,60 @@ function resolveTargetCharacterRecord(targetRef) {
   return { list, index: 0, record: list[0] };
 }
 
+function resolveWorldContextForNpc(npcId, sourceData = null) {
+  const id = String(npcId || "").trim();
+  const gameTime = String(sourceData?.gameTime || latestHeartbeatData?.gameTime || "").trim();
+
+  let hasWristWatch;
+  if (id && sourceData?.npcWatches && typeof sourceData.npcWatches[id] === "boolean") {
+    hasWristWatch = sourceData.npcWatches[id];
+  } else if (id && sourceData?.npc?.id === id && typeof sourceData.npc.hasWristWatch === "boolean") {
+    hasWristWatch = sourceData.npc.hasWristWatch;
+  } else if (id && sourceData?.survivor?.id === id && typeof sourceData.survivor.hasWristWatch === "boolean") {
+    hasWristWatch = sourceData.survivor.hasWristWatch;
+  } else if (id && latestHeartbeatData?.npcWatches && typeof latestHeartbeatData.npcWatches[id] === "boolean") {
+    hasWristWatch = latestHeartbeatData.npcWatches[id];
+  } else if (id && latestHeartbeatData?.nearestNpc?.id === id && typeof latestHeartbeatData.nearestNpc.hasWristWatch === "boolean") {
+    hasWristWatch = latestHeartbeatData.nearestNpc.hasWristWatch;
+  }
+
+  let inventory = null;
+  if (id && sourceData?.npcInventories && Array.isArray(sourceData.npcInventories[id])) {
+    inventory = sourceData.npcInventories[id];
+  } else if (id && sourceData?.npc?.id === id && Array.isArray(sourceData.npc.inventory)) {
+    inventory = sourceData.npc.inventory;
+  } else if (id && sourceData?.survivor?.id === id && Array.isArray(sourceData.survivor.inventory)) {
+    inventory = sourceData.survivor.inventory;
+  } else if (id && latestHeartbeatData?.npcInventories && Array.isArray(latestHeartbeatData.npcInventories[id])) {
+    inventory = latestHeartbeatData.npcInventories[id];
+  } else if (id && latestHeartbeatData?.nearestNpc?.id === id && Array.isArray(latestHeartbeatData.nearestNpc.inventory)) {
+    inventory = latestHeartbeatData.nearestNpc.inventory;
+  }
+
+  if (typeof hasWristWatch !== "boolean" && !Array.isArray(inventory)) return null;
+  const ctx = {};
+  if (typeof hasWristWatch === "boolean") {
+    ctx.hasWristWatch = hasWristWatch;
+    ctx.gameTime = gameTime;
+  }
+  if (Array.isArray(inventory)) {
+    ctx.inventory = inventory;
+  }
+  return ctx;
+}
+
+function getRuntimeWorldContextForNpc(npcId) {
+  if (!isGameActive()) return null;
+  return resolveWorldContextForNpc(npcId, null);
+}
+
 async function runCharacterDialogueTurn({
   targetRef,
   playerText,
   requestId = null,
   resDir = null,
-  voiceReplyEnabled = true
+  voiceReplyEnabled = true,
+  worldContext = null
 }) {
   const config = getConfig();
   const { list, index, record } = resolveTargetCharacterRecord(targetRef);
@@ -356,6 +404,7 @@ async function runCharacterDialogueTurn({
   const storedMem = getCharacterMemory(charEntity.id);
   const history = Array.isArray(storedMem.history) ? storedMem.history.slice(-12) : [];
   const facts = Array.isArray(storedMem.facts) ? storedMem.facts : [];
+  const resolvedWorldContext = worldContext || resolveWorldContextForNpc(charEntity.id);
 
   addLog(
     "PZ",
@@ -364,7 +413,14 @@ async function runCharacterDialogueTurn({
   addLog("IA", `Processando resposta de ${charEntity.fullname} via [${String(config.provider || "lmstudio").toUpperCase()}]...`);
 
   const tStart = Date.now();
-  const aiRes = await generateCharacterChatReply(config, charEntity.toJSON(), playerText, history, facts);
+  const aiRes = await generateCharacterChatReply(
+    config,
+    charEntity.toJSON(),
+    playerText,
+    history,
+    facts,
+    resolvedWorldContext
+  );
   const llmSec = ((Date.now() - tStart) / 1000).toFixed(2);
 
   const deltaOutcome = charEntity.applyDeltas(aiRes.deltas || {});
@@ -619,7 +675,8 @@ async function handlePttStopAndSend(cmdData) {
     await runCharacterDialogueTurn({
       targetRef: routing.record,
       playerText: transcript,
-      voiceReplyEnabled: true
+      voiceReplyEnabled: true,
+      worldContext: resolveWorldContextForNpc(routing.record.id, cmdData)
     });
   } catch (err) {
     addLog("ERRO", `Erro no fluxo PTT: ${err.message}`);
@@ -721,12 +778,14 @@ async function checkZomboidRequests() {
     if (!playerMsg) return;
 
     await audioIO.setVadPaused(true);
+    const target = requestData.survivor || latestHeartbeatData?.nearestNpc || null;
     await runCharacterDialogueTurn({
-      targetRef: requestData.survivor || latestHeartbeatData?.nearestNpc || null,
+      targetRef: target,
       playerText: playerMsg,
       requestId: requestData.id || null,
       resDir: pending.dir,
-      voiceReplyEnabled: requestData.voiceReplyEnabled !== false
+      voiceReplyEnabled: requestData.voiceReplyEnabled !== false,
+      worldContext: resolveWorldContextForNpc(target?.id, requestData)
     });
   } catch (err) {
     addLog("ERRO", `Falha ao processar requisição IPC: ${err.message}`);
@@ -861,5 +920,7 @@ module.exports = {
   syncRelationshipEnumsToIpc,
   buildRosterPayload,
   syncNpcRosterToIpc,
+  resolveWorldContextForNpc,
+  getRuntimeWorldContextForNpc,
   startIpcPolling
 };

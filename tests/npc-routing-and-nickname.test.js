@@ -212,3 +212,153 @@ test("generateCharacterChatReply parses LLM-assigned nickname alongside spoken c
     }
   );
 });
+
+test("generateCharacterChatReply includes game time only when NPC wears a wristwatch and keeps it as secondary info", async () => {
+  const char = {
+    id: "npc_watch",
+    fullname: "Ana Oliveira",
+    age: 28,
+    gender: "female",
+    profession: "Enfermeira",
+    trust: 0.7,
+    friendship: 0.7,
+    romance: 0.0
+  };
+
+  let capturedPrompts = [];
+  await withMockFetch(
+    async (_url, init) => {
+      const bodyObj = JSON.parse(init.body);
+      capturedPrompts.push(bodyObj.systemInstruction.parts[0].text);
+      return {
+        ok: true,
+        async json() {
+          return {
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        reply: "Tudo certo por aqui.",
+                        nickname: null,
+                        trustDelta: 0,
+                        friendshipDelta: 0,
+                        romanceDelta: 0
+                      })
+                    }
+                  ]
+                }
+              }
+            ]
+          };
+        }
+      };
+    },
+    async () => {
+      await generateCharacterChatReply(
+        { provider: "gemini", geminiKey: "test-key", ttsProvider: "sapi" },
+        char,
+        "Como voce esta?",
+        [],
+        [],
+        { hasWristWatch: true, gameTime: "14:35" }
+      );
+      await generateCharacterChatReply(
+        { provider: "gemini", geminiKey: "test-key", ttsProvider: "sapi" },
+        char,
+        "Como voce esta?",
+        [],
+        [],
+        { hasWristWatch: false, gameTime: "14:35" }
+      );
+      await generateCharacterChatReply(
+        { provider: "gemini", geminiKey: "test-key", ttsProvider: "sapi" },
+        char,
+        "Como voce esta?"
+      );
+    }
+  );
+
+  assert.equal(capturedPrompts.length, 3);
+  assert.match(capturedPrompts[0], /- Horário atual \(relógio de pulso\): 14:35/);
+  assert.doesNotMatch(capturedPrompts[1], /14:35/);
+  assert.match(capturedPrompts[1], /não tem como saber que horas são/i);
+  assert.doesNotMatch(capturedPrompts[2], /relógio de pulso/i);
+});
+
+test("generateCharacterChatReply lists all NPC inventory items with weight and condition", async () => {
+  const char = {
+    id: "npc_inv",
+    fullname: "Carlos Mendes",
+    age: 35,
+    gender: "male",
+    profession: "Bombeiro",
+    trust: 0.7,
+    friendship: 0.7,
+    romance: 0.0
+  };
+
+  let capturedPrompts = [];
+  await withMockFetch(
+    async (_url, init) => {
+      const bodyObj = JSON.parse(init.body);
+      capturedPrompts.push(bodyObj.systemInstruction.parts[0].text);
+      return {
+        ok: true,
+        async json() {
+          return {
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        reply: "Estou carregando meu machado e uma vara de pesca.",
+                        nickname: null,
+                        trustDelta: 0,
+                        friendshipDelta: 0,
+                        romanceDelta: 0
+                      })
+                    }
+                  ]
+                }
+              }
+            ]
+          };
+        }
+      };
+    },
+    async () => {
+      await generateCharacterChatReply(
+        { provider: "gemini", geminiKey: "test-key", ttsProvider: "sapi" },
+        char,
+        "O que voce tem ai?",
+        [],
+        [],
+        {
+          inventory: [
+            { name: "Machado de Bombeiro", weight: 3.0, condition: 8, conditionMax: 10, equipped: true },
+            { name: "Vara de Pesca", weight: 1.25, condition: 5, conditionMax: 10, container: "Mochila" },
+            { name: "Atadura", weight: 0.1 }
+          ]
+        }
+      );
+      await generateCharacterChatReply(
+        { provider: "gemini", geminiKey: "test-key", ttsProvider: "sapi" },
+        char,
+        "O que voce tem ai?",
+        [],
+        [],
+        { inventory: [] }
+      );
+    }
+  );
+
+  assert.equal(capturedPrompts.length, 2);
+  assert.match(capturedPrompts[0], /Inventário atual \(3 itens\):/);
+  assert.match(capturedPrompts[0], /Machado de Bombeiro — peso: 3\.00 kg, condição: 8\/10 \(80%\) \[equipado\]/);
+  assert.match(capturedPrompts[0], /Vara de Pesca — peso: 1\.25 kg, condição: 5\/10 \(50%\) \[dentro de Mochila\]/);
+  assert.match(capturedPrompts[0], /Atadura — peso: 0\.10 kg, condição: sem desgaste/);
+  assert.match(capturedPrompts[1], /Inventário atual: vazio \(nenhum item\)/);
+});
