@@ -9,7 +9,7 @@ module.exports = {
   supportsVision: false,
   supportsGpu: true,
 
-  async complete({ config, systemPrompt, userPrompt, temperature = 0.85, maxTokens = 1800, timeoutMs = 60000, expectJson = false }) {
+  async complete({ config, systemPrompt, userPrompt, temperature = 0.85, maxTokens = 1800, timeoutMs = 60000, expectJson = false, thinking = false }) {
     const baseUrl = String(config.ollamaUrl || "http://127.0.0.1:11434").replace(/\/+$/, "");
     const model = config.ollamaModel || "llama3";
     const body = {
@@ -19,6 +19,7 @@ module.exports = {
         { role: "user", content: userPrompt }
       ],
       stream: false,
+      think: Boolean(thinking),
       options: { temperature, num_predict: maxTokens }
     };
     if (expectJson) body.format = "json";

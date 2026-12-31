@@ -669,6 +669,8 @@ function parseAIResponse(text) {
 }
 
 const GEMINI_TEXT_MODELS = [
+  "gemini-2.5-flash-lite",
+  "gemini-2.5-flash",
   "gemini-3.5-flash-lite",
   "gemini-flash-lite-latest",
   "gemini-3.1-flash-lite",
@@ -679,6 +681,8 @@ const GEMINI_TEXT_MODELS = [
 
 // Modelos para audicao multimodal de microfone (alta precisao e baixissima latencia)
 const GEMINI_VOICE_MODELS = [
+  "gemini-2.5-flash-lite",
+  "gemini-2.5-flash",
   "gemini-3.5-flash-lite",
   "gemini-flash-lite-latest",
   "gemini-3.1-flash-lite",
@@ -689,6 +693,13 @@ const GEMINI_VOICE_MODELS = [
 
 const llmModelCooldownUntil = new Map();
 let geminiKeyRotationIdx = 0;
+
+function getGeminiConversationModels(models, now = Date.now(), preferredModel = "gemini-2.5-flash-lite") {
+  const preferred = models.includes(preferredModel) ? preferredModel : models[0];
+  const ordered = [preferred, ...models.filter(model => model !== preferred)];
+  const available = ordered.filter(model => (llmModelCooldownUntil.get(model) || 0) <= now);
+  return available.length > 0 ? available : ordered;
+}
 
 function parseGeminiKeys(rawKeyStr) {
   if (!rawKeyStr || typeof rawKeyStr !== "string") return [];
@@ -704,10 +715,10 @@ function buildGeminiGenerationConfig(model, temp = 0.68, maxTokens = 1200) {
     maxOutputTokens: maxTokens,
     responseMimeType: "application/json"
   };
-  // Modelos "-lite" (ex: gemini-3.5-flash-lite) rejeitam thinkingConfig com HTTP 400 INVALID_ARGUMENT!
-  const isLite = model.includes("lite");
-  if (!isLite && (model.includes("2.5") || model.includes("3.5") || model.includes("3.6") || model.includes("3.7") || model.includes("3.8"))) {
+  if (/2\.5/.test(model)) {
     cfg.thinkingConfig = { thinkingBudget: 0 };
+  } else if (/3\./.test(model) || /flash-(?:lite-)?latest/.test(model)) {
+    cfg.thinkingConfig = { thinkingLevel: "MINIMAL" };
   }
   return cfg;
 }
@@ -816,8 +827,7 @@ async function callGemini(config, survivor, message, history, questContext) {
   });
   const now = Date.now();
   const deadline = now + Math.max(18000, timeoutMs);
-  const activeModels = GEMINI_TEXT_MODELS.filter((m) => (llmModelCooldownUntil.get(m) || 0) <= now);
-  const modelsToTry = activeModels.length > 0 ? activeModels : GEMINI_TEXT_MODELS;
+  const modelsToTry = getGeminiConversationModels(GEMINI_TEXT_MODELS, now, config.geminiModel);
 
   for (let kIdx = 0; kIdx < keys.length; kIdx++) {
     if (Date.now() >= deadline) break;
@@ -954,6 +964,7 @@ async function callOllama(config, survivor, message, history, questContext) {
     model: model,
     messages: messages,
     stream: false,
+    think: false,
     format: "json",
     options: { temperature, num_predict: maxTokens }
   };
@@ -1008,6 +1019,7 @@ async function callLMStudio(config, survivor, message, history, questContext) {
     max_tokens: maxTokens,
     stream: false
   };
+  if (/qwen/i.test(model)) body.chat_template_kwargs = { enable_thinking: false };
 
   const res = await fetch(url, {
     method: "POST",
@@ -1293,8 +1305,7 @@ Formato JSON obrigatório:
 
   const now = Date.now();
     const deadline = now + 25000;
-    const activeVoiceModels = GEMINI_VOICE_MODELS.filter((m) => (llmModelCooldownUntil.get(m) || 0) <= now);
-    const modelsToTry = activeVoiceModels.length > 0 ? activeVoiceModels : GEMINI_VOICE_MODELS;
+    const modelsToTry = getGeminiConversationModels(GEMINI_VOICE_MODELS, now, config.geminiModel);
 
     for (let kIdx = 0; kIdx < keys.length; kIdx++) {
       if (Date.now() >= deadline) break;
@@ -1544,8 +1555,7 @@ REGRAS ESTRITAS:
   }
 
   const now = Date.now();
-  const activeModels = GEMINI_TEXT_MODELS.filter((m) => (llmModelCooldownUntil.get(m) || 0) <= now);
-  const modelsToTry = (activeModels.length > 0 ? activeModels : GEMINI_TEXT_MODELS).slice(0, 2);
+  const modelsToTry = getGeminiConversationModels(GEMINI_TEXT_MODELS, now, config.geminiModel);
 
   for (let kIdx = 0; kIdx < Math.min(keys.length, 2); kIdx++) {
     const apiKey = keys[(geminiKeyRotationIdx + kIdx) % keys.length];

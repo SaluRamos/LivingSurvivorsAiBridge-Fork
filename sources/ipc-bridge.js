@@ -195,24 +195,25 @@ function extractQuickFacts(userMsg, existingFacts = []) {
   if (nameMatch && nameMatch[1]) {
     const cleanName = nameMatch[1].trim();
     if (!/^(um|uma|de|do|da|aqui|agora|seu|sua)$/i.test(cleanName)) {
-      found.push(`O jogador disse que se chama ${cleanName}.`);
+      found.push(`A pessoa em contato disse que se chama ${cleanName}.`);
     }
   }
   if (/\b(prometo|juro|te ajudo|vou te ajudar|pode contar comigo|vou voltar)\b/i.test(lower)) {
-    found.push(`O jogador fez uma promessa: "${txt.slice(0, 90)}"`);
+    found.push(`A pessoa em contato fez uma promessa: "${txt.slice(0, 90)}"`);
   }
   if (/\b(toma|te dou|trouxe|dividir|divido)\b.{0,25}\b(comida|agua|água|remedio|remédio|curativo|arma|munição|municao|gasolina)\b/i.test(lower)) {
-    found.push(`O jogador ofereceu/dividiu suprimentos: "${txt.slice(0, 90)}"`);
+    found.push(`A pessoa em contato ofereceu/dividiu suprimentos: "${txt.slice(0, 90)}"`);
   }
   if (/\b(vou te matar|atirar em voc[eê]|te roubar|cala a boca|idiota|babaca)\b/i.test(lower)) {
-    found.push(`O jogador foi hostil/ameaçador: "${txt.slice(0, 90)}"`);
+    found.push(`A pessoa em contato foi hostil/ameaçadora: "${txt.slice(0, 90)}"`);
   }
   if (/\b(amo voc[eê]|gosto de voc[eê]|me apaixonei|namora|beijar)\b/i.test(lower)) {
-    found.push(`O jogador demonstrou afeto romântico: "${txt.slice(0, 90)}"`);
+    found.push(`A pessoa em contato demonstrou afeto romântico: "${txt.slice(0, 90)}"`);
   }
 
-  const existingSet = new Set(existingFacts.map((f) => String(f).toLowerCase()));
-  return found.filter((f) => !existingSet.has(f.toLowerCase()));
+  const normalizeFact = (fact) => String(fact).replace(/^O jogador\b/i, "A pessoa em contato").toLowerCase();
+  const existingSet = new Set(existingFacts.map(normalizeFact));
+  return found.filter((f) => !existingSet.has(normalizeFact(f)));
 }
 
 let latestHeartbeatData = null;
@@ -437,7 +438,11 @@ async function runCharacterDialogueTurn({
 
   if (voiceReplyEnabled && cleanReply) {
     try {
-      const ctx = { communicationMode: "FACE_TO_FACE", selectedLanguage: "PT" };
+      const savedLang = String(record.lang || "pt-br").toLowerCase();
+      const ctx = {
+        communicationMode: record.radioEffect === true || (record.radioEffect === undefined && record.mode === "RADIO") ? "RADIO" : "FACE_TO_FACE",
+        selectedLanguage: savedLang.startsWith("en") ? "EN" : (savedLang.startsWith("es") ? "ES" : "PT")
+      };
       const vRes = await speakElenaReply(
         config,
         cleanReply,

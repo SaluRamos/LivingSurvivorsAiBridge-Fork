@@ -81,6 +81,20 @@ module.exports = async function handleSystemRoutes(req, res, url) {
             const tSec = Number(updates.llmTimeoutSec);
             updates.llmTimeoutSec = Number.isFinite(tSec) ? Math.max(5, Math.min(600, Math.round(tSec))) : 60;
           }
+          const allowedGeminiModels = [
+            "gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-3.5-flash-lite",
+            "gemini-3.1-flash-lite", "gemini-flash-lite-latest", "gemini-3.5-flash",
+            "gemini-3.6-flash", "gemini-flash-latest"
+          ];
+          if (updates.geminiModel !== undefined && !allowedGeminiModels.includes(String(updates.geminiModel))) {
+            updates.geminiModel = "gemini-2.5-flash-lite";
+          }
+          if (updates.sttProvider !== undefined && !["local", "gemini", "groq", "openai"].includes(String(updates.sttProvider))) {
+            updates.sttProvider = "local";
+          }
+          if (updates.sttLocalUrl !== undefined) {
+            updates.sttLocalUrl = String(updates.sttLocalUrl || "http://127.0.0.1:8000/v1/audio/transcriptions").trim();
+          }
 
           saveConfig(updates);
           const nextCfg = getConfig();

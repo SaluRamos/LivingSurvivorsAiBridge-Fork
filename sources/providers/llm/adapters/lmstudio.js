@@ -9,25 +9,27 @@ module.exports = {
   supportsVision: false,
   supportsGpu: true,
 
-  async complete({ config, systemPrompt, userPrompt, temperature = 0.85, maxTokens = 1800, timeoutMs = 60000 }) {
+  async complete({ config, systemPrompt, userPrompt, temperature = 0.85, maxTokens = 1800, timeoutMs = 60000, thinking = false }) {
     const rawBase = String(config.lmstudioUrl || "http://127.0.0.1:1234").trim();
     const baseUrl = rawBase.replace(/\/+$/, "").replace(/\/v1$/i, "");
     const model = await resolveLMStudioModel(baseUrl, config.lmstudioModel);
     let res;
     try {
+      const body = {
+        model,
+        messages: [
+          { role: "system", content: systemPrompt },
+          { role: "user", content: userPrompt }
+        ],
+        temperature,
+        max_tokens: maxTokens,
+        stream: false
+      };
+      if (/qwen/i.test(model)) body.chat_template_kwargs = { enable_thinking: Boolean(thinking) };
       res = await fetch(`${baseUrl}/v1/chat/completions`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          model,
-          messages: [
-            { role: "system", content: systemPrompt },
-            { role: "user", content: userPrompt }
-          ],
-          temperature,
-          max_tokens: maxTokens,
-          stream: false
-        }),
+        body: JSON.stringify(body),
         signal: AbortSignal.timeout(timeoutMs)
       });
     } catch (err) {

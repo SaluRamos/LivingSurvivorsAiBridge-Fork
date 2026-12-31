@@ -75,6 +75,33 @@ async function transcribeWithOpenAI(apiKey, wavBuffer) {
   return cleanTranscript(data?.text || "");
 }
 
+async function transcribeWithLocal(url, wavBuffer, timeoutMs = 18000) {
+  const endpoint = String(url || "").trim();
+  if (!/^https?:\/\//i.test(endpoint)) {
+    throw new Error("Endpoint local de STT inválido. Use uma URL HTTP, por exemplo http://127.0.0.1:8000/v1/audio/transcriptions.");
+  }
+  const form = new FormData();
+  form.append("file", new Blob([wavBuffer], { type: "audio/wav" }), "speech.wav");
+  form.append("model", "whisper-1");
+  form.append("language", "pt");
+  form.append("response_format", "json");
+  let res;
+  try {
+    res = await fetch(endpoint, {
+      method: "POST",
+      body: form,
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+  } catch (err) {
+    throw new Error(`Servidor STT local indisponível em ${endpoint}. Inicie um servidor Whisper compatível ou selecione um provedor em nuvem. (${err.message})`);
+  }
+  if (!res.ok) {
+    throw new Error(`STT local (${res.status}): ${(await res.text()).slice(0, 180)}`);
+  }
+  const data = await res.json();
+  return cleanTranscript(data?.text || data?.transcript || "");
+}
+
 async function transcribeWithGemini(rawGeminiKey, wavBuffer) {
   const keys = parseApiKeys(rawGeminiKey);
   if (keys.length === 0) {
@@ -142,27 +169,32 @@ async function transcribeWavBuffer(config, wavBuffer) {
     return { ok: true, transcript: "", provider: "none" };
   }
 
+  const configuredProvider = String(config?.sttProvider || "local").toLowerCase();
+  const provider = configuredProvider === "auto" ? "local" : configuredProvider;
+  const localUrl = config?.sttLocalUrl || "http://127.0.0.1:8000/v1/audio/transcriptions";
   const groqKeys = parseApiKeys(config?.groqKey);
-  if (groqKeys.length > 0) {
-    const transcript = await transcribeWithGroq(groqKeys[0], wavBuffer);
-    return { ok: true, transcript, provider: "groq-whisper" };
-  }
-
   const openaiKeys = parseApiKeys(config?.openaiKey);
-  if (openaiKeys.length > 0) {
-    const transcript = await transcribeWithOpenAI(openaiKeys[0], wavBuffer);
-    return { ok: true, transcript, provider: "openai-whisper" };
-  }
-
   const geminiKeys = parseApiKeys(config?.geminiKey);
-  if (geminiKeys.length > 0) {
+  if (provider === "local") {
+    const transcript = await transcribeWithLocal(localUrl, wavBuffer);
+    return { ok: true, transcript, provider: "local-whisper" };
+  }
+  if (provider === "groq") {
+    if (groqKeys.length === 0) throw new Error("Groq STT foi selecionado, mas a chave Groq não está configurada.");
+    const transcript = await transcribeWithGroq(groqKeys[0], wavBuffer);
+    return { ok: true, transcript, provider: "groq-whisper-large-v3-turbo" };
+  }
+  if (provider === "openai") {
+    if (openaiKeys.length === 0) throw new Error("OpenAI STT foi selecionado, mas a chave OpenAI não está configurada.");
+    const transcript = await transcribeWithOpenAI(openaiKeys[0], wavBuffer);
+    return { ok: true, transcript, provider: "openai-whisper-1" };
+  }
+  if (provider === "gemini") {
+    if (geminiKeys.length === 0) throw new Error("Gemini STT foi selecionado, mas a chave Gemini não está configurada.");
     const transcript = await transcribeWithGemini(config.geminiKey, wavBuffer);
     return { ok: true, transcript, provider: "gemini-stt" };
   }
-
-  throw new Error(
-    "Nenhuma chave de transcrição de voz (STT) configurada. Preencha uma chave Gemini, Groq ou OpenAI na aba Principal para transcrever o microfone."
-  );
+  throw new Error(`Provedor STT desconhecido: ${provider}`);
 }
 
 module.exports = {

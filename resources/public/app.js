@@ -45,9 +45,6 @@ let currentProvider = "gemini";
       if (sel) sel.value = currentTtsProvider;
       updateTtsLabelsUi();
       const info = ttsModelsCatalog.find(m => m.id === currentTtsProvider);
-      if (info && Array.isArray(info.languages)) {
-        updateVoiceLanguagesSelect(info.languages);
-      }
       if (typeof loadVoices === 'function') loadVoices(currentTtsProvider);
       const kGrp = document.getElementById('kokoroGpuGroup');
       const cbGrp = document.getElementById('chatterboxGpuGroup');
@@ -143,13 +140,45 @@ let currentProvider = "gemini";
     }
 
     function switchTab(tab) {
-      const isMain = tab !== 'voices';
-      document.getElementById('tabMain').style.display = isMain ? 'grid' : 'none';
-      document.getElementById('tabVoices').style.display = isMain ? 'none' : 'flex';
-      document.getElementById('tabBtnMain').className = 'btn ' + (isMain ? 'btn-primary' : 'btn-secondary');
-      document.getElementById('tabBtnVoices').className = 'btn ' + (isMain ? 'btn-secondary' : 'btn-primary');
-      if (!isMain) {
+      const activeTab = ['voices', 'stt'].includes(tab) ? tab : 'main';
+      document.getElementById('tabMain').style.display = activeTab === 'main' ? 'grid' : 'none';
+      document.getElementById('tabVoices').style.display = activeTab === 'voices' ? 'flex' : 'none';
+      document.getElementById('tabStt').style.display = activeTab === 'stt' ? 'flex' : 'none';
+      document.getElementById('tabBtnMain').className = 'btn ' + (activeTab === 'main' ? 'btn-primary' : 'btn-secondary');
+      document.getElementById('tabBtnVoices').className = 'btn ' + (activeTab === 'voices' ? 'btn-primary' : 'btn-secondary');
+      document.getElementById('tabBtnStt').className = 'btn ' + (activeTab === 'stt' ? 'btn-primary' : 'btn-secondary');
+      if (activeTab === 'voices') {
         setTimeout(() => { ensurePzMapLoaded(); resizeAndDrawPzMap(); }, 30);
+      }
+    }
+
+    async function testSttFile() {
+      const input = document.getElementById('sttTestFile');
+      const status = document.getElementById('sttTestStatus');
+      const result = document.getElementById('sttTestResult');
+      const button = document.getElementById('btnSttTest');
+      const file = input?.files?.[0];
+      if (!file) {
+        if (status) { status.textContent = 'Selecione um arquivo de áudio para testar.'; status.className = 'alert-banner alert-error'; }
+        return;
+      }
+      if (button) { button.disabled = true; button.textContent = 'Transcrevendo...'; }
+      if (status) { status.textContent = 'Convertendo e enviando áudio ao método STT selecionado...'; status.className = 'alert-banner alert-success'; }
+      if (result) result.value = '';
+      try {
+        const audioBase64 = await audioBlobToWavBase64(file);
+        const response = await fetch('/api/transcribe', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ audioBase64 })
+        });
+        const data = await response.json();
+        if (!response.ok || !data.ok) throw new Error(data.error || 'Falha na transcrição.');
+        if (result) result.value = data.transcript || '(Nenhuma fala clara detectada)';
+        if (status) { status.textContent = 'Transcrição concluída via ' + (data.provider || 'STT') + '.'; status.className = 'alert-banner alert-success'; }
+      } catch (err) {
+        if (status) { status.textContent = 'Erro na transcrição: ' + err.message; status.className = 'alert-banner alert-error'; }
+      } finally {
+        if (button) { button.disabled = false; button.textContent = 'Transcrever arquivo'; }
       }
     }
 
@@ -186,6 +215,12 @@ let currentProvider = "gemini";
         if (data.characterProvider) selectCharacterProvider(data.characterProvider);
         if (data.provider) selectProvider(data.provider);
         if (data.geminiKey) document.getElementById('geminiKey').value = data.geminiKey;
+        if (data.geminiModel && document.getElementById('geminiModel')) document.getElementById('geminiModel').value = data.geminiModel;
+        if (document.getElementById('sttProvider')) {
+          const sttSelect = document.getElementById('sttProvider');
+          sttSelect.value = ['local', 'gemini', 'groq', 'openai'].includes(data.sttProvider) ? data.sttProvider : 'local';
+        }
+        if (data.sttLocalUrl && document.getElementById('sttLocalUrl')) document.getElementById('sttLocalUrl').value = data.sttLocalUrl;
         if (data.groqKey) document.getElementById('groqKey').value = data.groqKey;
         if (data.ollamaUrl) document.getElementById('ollamaUrl').value = data.ollamaUrl;
         if (data.ollamaModel) document.getElementById('ollamaModel').value = data.ollamaModel;
@@ -354,6 +389,9 @@ let currentProvider = "gemini";
         characterProvider,
         ttsProvider,
         geminiKey: document.getElementById('geminiKey').value.trim(),
+        geminiModel: document.getElementById('geminiModel')?.value || 'gemini-2.5-flash-lite',
+        sttProvider: document.getElementById('sttProvider')?.value || 'local',
+        sttLocalUrl: document.getElementById('sttLocalUrl')?.value.trim() || 'http://127.0.0.1:8000/v1/audio/transcriptions',
         groqKey: document.getElementById('groqKey').value.trim(),
         ollamaUrl: document.getElementById('ollamaUrl').value.trim(),
         ollamaModel: document.getElementById('ollamaModel').value.trim(),
@@ -574,8 +612,6 @@ let currentProvider = "gemini";
       }
     }
 
-    let voicePresets = [];
-
     function formatKokoroVoiceLabel(v) {
       const prefixMap = {
         pf: "PT-BR Fem", pm: "PT-BR Masc",
@@ -627,19 +663,7 @@ let currentProvider = "gemini";
       }
     }
 
-    function updateVoiceLanguagesSelect(languages) {
-      const langSel = document.getElementById('testVoiceLang');
-      if (!langSel) return;
-      const list = (Array.isArray(languages) && languages.length > 0)
-        ? [...new Set(languages.map(l => String(l).trim().toLowerCase()).filter(Boolean))]
-        : ['pt-br'];
-      const previous = String(langSel.value || '').trim().toLowerCase();
-      langSel.innerHTML = list.map(code =>
-        '<option value="' + escHtml(code) + '">' + escHtml(formatTtsLanguageLabel(code)) + '</option>'
-      ).join('');
-      setSelectValueIfSupported(langSel, previous, 'pt-br');
-    }
-
+    let voiceCatalog = { voices: [], languages: ['pt-br'], provider: 'kokoro' };
     let loadVoicesSeq = 0;
 
     async function loadVoices(providerOverride) {
@@ -650,101 +674,42 @@ let currentProvider = "gemini";
         const res = await fetch('/api/voices' + qs);
         const data = await res.json();
         if (reqSeq !== loadVoicesSeq || !data.ok) return;
-        if (Array.isArray(data.languages)) {
-          updateVoiceLanguagesSelect(data.languages);
-        }
-        voicePresets = data.presets || [];
-        const presetSel = document.getElementById('testVoicePreset');
-        if (presetSel && voicePresets.length) {
-          presetSel.innerHTML = voicePresets.map(p =>
-            '<option value="' + p.id + '">' + p.label + '</option>'
-          ).join('');
-        }
-        const voiceSel = document.getElementById('testVoiceSelect');
-        const countLabel = document.getElementById('voiceCountLabel');
-        if (voiceSel && Array.isArray(data.voices)) {
-          if (countLabel) countLabel.textContent = String(data.voices.length);
-          const providerId = data.activeProvider || targetProvider;
-          const neuttsLabels = {
-            beatriz: 'beatriz (PT-BR Fem)', rafael: 'rafael (PT-BR Masc)',
-            amelia: 'amelia (EN Fem)', oscar: 'oscar (EN Masc)',
-            lucia: 'lucia (ES Fem)', carmen: 'carmen (ES Fem)', diego: 'diego (ES Masc)',
-            camille: 'camille (FR Fem)', chloe: 'chloe (FR Fem)', louis: 'louis (FR Masc)',
-            lena: 'lena (DE Fem)', jonas: 'jonas (DE Masc)', felix: 'felix (DE Masc)',
-            giulia: 'giulia (IT Fem)', marco: 'marco (IT Masc)',
-            haruka: 'haruka (JA Fem)', kenji: 'kenji (JA Masc)',
-            minji: 'minji (KO Fem)', junho: 'junho (KO Masc)',
-            mei: 'mei (ZH Fem)', wei: 'wei (ZH Masc)', hao: 'hao (ZH Masc)'
-          };
-          const sorted = [...data.voices].sort((a, b) => {
-            if (providerId === 'neutts-mini') {
-              const aPt = (a === 'beatriz' || a === 'rafael') ? 0 : 1;
-              const bPt = (b === 'beatriz' || b === 'rafael') ? 0 : 1;
-              return aPt - bPt || a.localeCompare(b);
-            }
-            const aPt = a.startsWith('p') ? 0 : 1;
-            const bPt = b.startsWith('p') ? 0 : 1;
-            return aPt - bPt || a.localeCompare(b);
-          });
-          const useKokoroFmt = ['kokoro', 'chatterbox-turbo', 'qwen3-tts'].includes(providerId);
-          voiceSel.innerHTML = sorted.map(v => {
-            const lbl = providerId === 'neutts-mini'
-              ? (neuttsLabels[v] || v)
-              : (useKokoroFmt ? formatKokoroVoiceLabel(v) : v);
-            return '<option value="' + v + '">' + lbl + '</option>';
-          }).join('');
+        const providerId = data.activeProvider || targetProvider;
+        const neuttsLabels = {
+          beatriz: 'beatriz (PT-BR Fem)', rafael: 'rafael (PT-BR Masc)',
+          amelia: 'amelia (EN Fem)', oscar: 'oscar (EN Masc)',
+          lucia: 'lucia (ES Fem)', carmen: 'carmen (ES Fem)', diego: 'diego (ES Masc)',
+          camille: 'camille (FR Fem)', chloe: 'chloe (FR Fem)', louis: 'louis (FR Masc)',
+          lena: 'lena (DE Fem)', jonas: 'jonas (DE Masc)', felix: 'felix (DE Masc)',
+          giulia: 'giulia (IT Fem)', marco: 'marco (IT Masc)',
+          haruka: 'haruka (JA Fem)', kenji: 'kenji (JA Masc)',
+          minji: 'minji (KO Fem)', junho: 'junho (KO Masc)',
+          mei: 'mei (ZH Fem)', wei: 'wei (ZH Masc)', hao: 'hao (ZH Masc)'
+        };
+        const voices = Array.isArray(data.voices) ? data.voices.map(String) : [];
+        voices.sort((a, b) => {
           if (providerId === 'neutts-mini') {
-            voiceSel.value = sorted.includes('beatriz') ? 'beatriz' : (sorted[0] || '');
-          } else {
-            voiceSel.value = sorted.includes('pf_dora') ? 'pf_dora' : (sorted[0] || '');
+            const aPt = (a === 'beatriz' || a === 'rafael') ? 0 : 1;
+            const bPt = (b === 'beatriz' || b === 'rafael') ? 0 : 1;
+            return aPt - bPt || a.localeCompare(b);
           }
-        }
-      } catch (e) {}
-    }
-
-    function onVoicePresetChange() {
-      const id = document.getElementById('testVoicePreset').value;
-      const preset = voicePresets.find(p => p.id === id);
-      if (!preset) return;
-      const voiceSel = document.getElementById('testVoiceSelect');
-      if (voiceSel && preset.voice) voiceSel.value = preset.voice;
-      const langSel = document.getElementById('testVoiceLang');
-      if (langSel && preset.lang) setSelectValueIfSupported(langSel, preset.lang, 'pt-br');
-      const pitchEl = document.getElementById('testVoicePitch');
-      if (pitchEl && preset.pitch) {
-        pitchEl.value = preset.pitch;
-        document.getElementById('testVoicePitchLabel').textContent = Number(preset.pitch).toFixed(2) + 'x';
-      }
-    }
-
-    async function testCustomVoice() {
-      const voice = document.getElementById('testVoiceSelect').value;
-      const preset = document.getElementById('testVoicePreset')?.value || 'custom';
-      const lang = document.getElementById('testVoiceLang').value;
-      const mode = document.getElementById('testVoiceMode').value;
-      const pitch = Number(document.getElementById('testVoicePitch').value);
-      const speed = Number(document.getElementById('testVoiceSpeed').value);
-      const text = document.getElementById('testVoiceText').value.trim();
-      if (!text) {
-        showAlert('Digite uma frase para testar a voz!', true);
-        return;
-      }
-      showAlert('Gerando voz [' + voice + '] no ' + getSelectedTtsShortName(currentTtsProvider) + '...', false);
-      try {
-        const res = await fetch('/api/test-voice', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ text, voice, lang, mode, pitch, speed, preset: preset === 'custom' ? null : preset })
+          const aPt = a.startsWith('p') ? 0 : 1;
+          const bPt = b.startsWith('p') ? 0 : 1;
+          return aPt - bPt || a.localeCompare(b);
         });
-        const data = await res.json();
-        if (data.success) {
-          showAlert('Tocando ' + voice + ' (' + data.voice.durationSec + 's via ' + data.voice.ttsSource + ')!', false);
-        } else {
-          showAlert('Falha no teste de voz: ' + data.error, true);
-        }
-      } catch (e) {
-        showAlert('Erro no teste de voz: ' + e.message, true);
-      }
+        const useKokoroFmt = ['kokoro', 'chatterbox-turbo', 'qwen3-tts'].includes(providerId);
+        voiceCatalog = {
+          voices: voices.map(id => ({
+            id,
+            label: providerId === 'neutts-mini' ? (neuttsLabels[id] || id) : (useKokoroFmt ? formatKokoroVoiceLabel(id) : id)
+          })),
+          languages: (Array.isArray(data.languages) && data.languages.length > 0)
+            ? [...new Set(data.languages.map(l => String(l).trim().toLowerCase()).filter(Boolean))]
+            : ['pt-br'],
+          provider: providerId
+        };
+        if (selectedGenCharId) renderSelectedCharacter();
+      } catch (e) {}
     }
 
     let generatedChars = [];
@@ -781,12 +746,13 @@ let currentProvider = "gemini";
       const ageRange = document.getElementById('genAgeRange')?.value || 'random';
       const personality = document.getElementById('genPersonality')?.value || 'random';
       if (btn) { btn.disabled = true; btn.textContent = 'Gerando...'; }
-      showAlert('Gerando personagem aleatório + background + frase de teste com a IA...', false);
+      const thinking = document.getElementById('genThinkingEnabled')?.checked === true;
+      showAlert('Gerando personagem aleatório + background com a IA...', false);
       try {
         const res = await fetch('/api/characters/generate-draft', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ city, gender, ageRange, personality, z: pzMapZ })
+          body: JSON.stringify({ city, gender, ageRange, personality, z: pzMapZ, thinking })
         });
         const data = await res.json();
         if (!data.ok || !data.character) {
@@ -803,21 +769,12 @@ let currentProvider = "gemini";
         document.getElementById('npcDescInput').value = c.llmJson
           ? JSON.stringify(c.llmJson, null, 2)
           : (c.personality?.backstory || '');
-        document.getElementById('testVoiceText').value = c.greeting || '';
-        const voiceSel = document.getElementById('testVoiceSelect');
-        if (voiceSel && c.kokoroVoice) voiceSel.value = c.kokoroVoice;
-        const langSel = document.getElementById('testVoiceLang');
-        if (langSel) setSelectValueIfSupported(langSel, 'pt-br', 'pt-br');
-        const pitchEl = document.getElementById('testVoicePitch');
-        if (pitchEl && c.pitchFactor) {
-          pitchEl.value = c.pitchFactor;
-          document.getElementById('testVoicePitchLabel').textContent = Number(c.pitchFactor).toFixed(2) + 'x';
-        }
+        document.getElementById('draftGreetingText').value = c.greeting || '';
         if (c.spawnLocation && Number.isFinite(c.spawnLocation.x)) {
           setMapMarker(c.spawnLocation.x, c.spawnLocation.y, false, c.spawnLocation.z ?? 0);
           focusMapOn(c.spawnLocation.x, c.spawnLocation.y, 2.4);
         }
-        showAlert('Rascunho gerado: ' + c.fullname + '! Clique em Executar para ouvir ou Salvar para guardar na lista.', false);
+        showAlert('Rascunho gerado: ' + c.fullname + '! Salve o NPC para testar e ajustar a voz nas opções da conversa.', false);
       } catch (e) {
         showAlert('Erro ao gerar rascunho: ' + e.message, true);
       } finally {
@@ -829,10 +786,10 @@ let currentProvider = "gemini";
       const btn = document.getElementById('btnRandomPhrase');
       const name = document.getElementById('npcNameInput')?.value.trim() || 'Sobrevivente';
       const description = document.getElementById('npcDescInput')?.value.trim() || '';
-      const lang = document.getElementById('testVoiceLang')?.value || 'pt-br';
-      const mode = document.getElementById('testVoiceMode')?.value || 'FACE_TO_FACE';
       if (btn) { btn.disabled = true; btn.textContent = 'Gerando frase...'; }
       const selectedChar = generatedChars.find(x => x.id === selectedGenCharId);
+      const lang = selectedChar?.lang || 'pt-br';
+      const mode = selectedChar?.radioEffect ? 'RADIO' : 'FACE_TO_FACE';
       const trust = selectedChar && typeof selectedChar.trust === 'number'
         ? (selectedChar.trust > 1 ? selectedChar.trust / 100 : selectedChar.trust)
         : 0.5;
@@ -844,8 +801,14 @@ let currentProvider = "gemini";
         });
         const data = await res.json();
         if (data.ok && data.phrase) {
-          document.getElementById('testVoiceText').value = data.phrase;
-          showAlert('Nova frase gerada! Clique em Executar para ouvir.', false);
+          const greetingInput = document.getElementById('draftGreetingText');
+          if (greetingInput) greetingInput.value = data.phrase;
+          if (selectedChar) {
+            selectedChar.greeting = data.phrase;
+            const testInput = document.getElementById('npcVoiceTestText');
+            if (testInput) testInput.value = data.phrase;
+          }
+          showAlert(selectedChar ? 'Frase pronta para testar nas opções da conversa.' : 'Saudação gerada para o rascunho.', false);
         } else {
           showAlert('Erro ao gerar frase: ' + (data.error || 'falha'), true);
         }
@@ -867,12 +830,13 @@ let currentProvider = "gemini";
         ...base,
         fullname: name,
         description: document.getElementById('npcDescInput')?.value.trim() || '',
-        greeting: document.getElementById('testVoiceText')?.value.trim() || '',
-        kokoroVoice: document.getElementById('testVoiceSelect')?.value || 'pf_dora',
-        lang: document.getElementById('testVoiceLang')?.value || 'pt-br',
-        mode: document.getElementById('testVoiceMode')?.value || 'FACE_TO_FACE',
-        pitchFactor: Number(document.getElementById('testVoicePitch')?.value || 1.0),
-        speed: Number(document.getElementById('testVoiceSpeed')?.value || 1.0)
+        greeting: document.getElementById('draftGreetingText')?.value.trim() || base.greeting || '',
+        kokoroVoice: base.kokoroVoice || 'pf_dora',
+        lang: base.lang || 'pt-br',
+        mode: base.mode || 'FACE_TO_FACE',
+        radioEffect: base.radioEffect === true || base.mode === 'RADIO',
+        pitchFactor: Number(base.pitchFactor) || 1.0,
+        speed: Number(base.speed) || 1.0
       };
       try {
         const res = await fetch('/api/characters/save', {
@@ -1161,7 +1125,7 @@ let currentProvider = "gemini";
         + '<div><div style="font-size:1.1rem; font-weight:700;">' + escHtml(c.fullname) + ' · ' + c.age + ' anos (' + (c.gender === 'female' ? 'Fem' : 'Masc') + ')</div>'
         + '<div style="font-size:0.84rem; color:#38bdf8;">' + escHtml(c.profession) + ' — ' + escHtml(c.personality?.trait || '') + '</div></div>'
         + '<div style="display:flex; gap:6px;">'
-        + '<button type="button" class="btn btn-secondary" style="padding:6px 10px; font-size:0.8rem;" onclick="speakGeneratedGreeting()">Ouvir Saudação</button>'
+        + '<button type="button" class="btn btn-secondary" style="padding:6px 10px; font-size:0.8rem;" onclick="speakGeneratedGreeting()">Testar voz atual</button>'
         + '<button type="button" class="btn btn-secondary" style="padding:6px 10px; font-size:0.8rem; color:#f87171;" onclick="deleteGeneratedNpc(\'' + c.id + '\')">Excluir</button>'
         + '</div></div>'
         + locHtml
@@ -1171,6 +1135,7 @@ let currentProvider = "gemini";
         + '<div style="font-size:0.83rem; color:var(--text-muted); margin-bottom:6px;"><strong>Aparência:</strong> ' + escHtml(c.appearance || '') + ' · <strong>Mania:</strong> ' + escHtml(c.quirk || '') + '</div>'
         + '<div style="font-size:0.8rem; color:#34d399; margin-bottom:10px;">Voz do TTS (<span id="savedNpcTtsName">' + escHtml(getSelectedTtsShortName(currentTtsProvider)) + '</span>): <code>' + escHtml(c.kokoroVoice) + '</code> (pitch ' + c.pitchFactor + 'x) · Teimosia ' + (psy.stubbornness ?? 50) + ' | Empatia ' + (psy.empathy ?? 50) + ' | Coragem ' + (psy.courage ?? 50) + '</div>'
         + '<div style="font-size:0.85rem; background:rgba(0,0,0,0.28); padding:8px 10px; border-radius:8px; margin-bottom:10px; font-style:italic;">"' + escHtml(c.greeting || '') + '"</div>'
+        + buildConversationVoiceOptionsHtml(c)
         + '<div style="background:rgba(15,23,42,0.55); border:1px solid rgba(255,255,255,0.08); border-radius:8px; padding:8px 10px; margin-bottom:10px;">'
         + '<div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:5px;">'
         + '<span id="npcTrustLabel" style="font-size:0.8rem; color:' + trustInfo.color + ';">Confiança: <strong>' + trustInfo.score.toFixed(2) + '</strong> — Nível ' + trustInfo.level + '/20 (<strong>' + trustInfo.enumName + '</strong>) &bull; ' + (trustInfo.answersCalls ? 'Atende chamados' : 'Recusa chamados') + '</span>'
@@ -1222,13 +1187,14 @@ let currentProvider = "gemini";
       const theme = document.getElementById('genTheme').value.trim();
       const city = document.getElementById('genCity').value;
       const gender = document.getElementById('genGender').value;
+      const thinking = document.getElementById('genThinkingEnabled')?.checked === true;
       if (btn) { btn.disabled = true; btn.textContent = 'Gerando...'; }
       showAlert('Pedindo para a IA criar um novo sobrevivente completo...', false);
       try {
         const res = await fetch('/api/characters/generate', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ theme, city, gender })
+          body: JSON.stringify({ theme, city, gender, thinking })
         });
         const data = await res.json();
         if (data.ok && data.character) {
@@ -1248,23 +1214,107 @@ let currentProvider = "gemini";
     }
 
     async function speakGeneratedGreeting() {
+      return testSelectedNpcVoice();
+    }
+
+    function buildConversationVoiceOptionsHtml(c) {
+      const voiceOptions = [...voiceCatalog.voices];
+      const selectedVoice = String(c.kokoroVoice || (voiceCatalog.provider === 'neutts-mini' ? 'beatriz' : 'pf_dora'));
+      if (selectedVoice && !voiceOptions.some(v => v.id === selectedVoice)) {
+        voiceOptions.unshift({ id: selectedVoice, label: selectedVoice + ' (salva no NPC)' });
+      }
+      if (voiceOptions.length === 0) voiceOptions.push({ id: selectedVoice || 'pf_dora', label: selectedVoice || 'pf_dora' });
+      const savedLang = String(c.lang || 'pt-br').toLowerCase();
+      const languages = [...voiceCatalog.languages];
+      if (savedLang && !languages.includes(savedLang)) languages.unshift(savedLang);
+      if (languages.length === 0) languages.push('pt-br');
+      const radioChecked = c.radioEffect === true || (c.radioEffect === undefined && c.mode === 'RADIO');
+      const voiceOptionsHtml = voiceOptions.map(v => '<option value="' + escHtml(v.id) + '"' + (v.id === selectedVoice ? ' selected' : '') + '>' + escHtml(v.label) + '</option>').join('');
+      const languageOptionsHtml = languages.map(code => '<option value="' + escHtml(code) + '"' + (code === savedLang ? ' selected' : '') + '>' + escHtml(formatTtsLanguageLabel(code)) + '</option>').join('');
+      const greeting = String(c.greeting || '').trim() || ('Olá, eu sou ' + String(c.fullname || 'sobrevivente') + '.');
+      return '<details style="margin:10px 0; background:rgba(15,23,42,0.62); border:1px solid rgba(56,189,248,0.2); border-radius:8px; padding:8px 10px;">'
+        + '<summary style="cursor:pointer; font-size:0.82rem; color:#7dd3fc; user-select:none;">Opções da conversa e da voz</summary>'
+        + '<div style="display:grid; grid-template-columns:1.4fr 1fr; gap:10px; margin-top:10px;">'
+        + '<div><label for="npcConversationVoice" style="font-size:0.78rem;">Voz do TTS (' + escHtml(getSelectedTtsShortName(currentTtsProvider)) + ')</label>'
+        + '<select id="npcConversationVoice" onchange="saveNpcVoiceOptions()" style="width:100%; margin-top:4px; padding:8px; border-radius:7px; background:rgba(15,23,42,0.9); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">' + voiceOptionsHtml + '</select></div>'
+        + '<div><label for="npcConversationLang" style="font-size:0.78rem;">Idioma / Sotaque</label>'
+        + '<select id="npcConversationLang" onchange="saveNpcVoiceOptions()" style="width:100%; margin-top:4px; padding:8px; border-radius:7px; background:rgba(15,23,42,0.9); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">' + languageOptionsHtml + '</select></div>'
+        + '</div>'
+        + '<label style="display:flex; align-items:center; gap:8px; margin-top:10px; font-size:0.8rem; color:#cbd5e1; cursor:pointer;">'
+        + '<input id="npcRadioEffect" type="checkbox"' + (radioChecked ? ' checked' : '') + ' onchange="saveNpcVoiceOptions()" style="accent-color:#38bdf8; width:16px; height:16px;" />'
+        + '<span>Aplicar efeito de rádio (walkie-talkie)</span></label>'
+        + '<label for="npcVoiceTestText" style="display:block; margin-top:10px; font-size:0.78rem;">Frase para testar esta voz</label>'
+        + '<textarea id="npcVoiceTestText" rows="2" style="width:100%; margin-top:4px; padding:8px; border-radius:7px; background:rgba(2,6,23,0.75); color:#f8fafc; border:1px solid rgba(255,255,255,0.12); font:inherit; resize:vertical;">' + escHtml(greeting) + '</textarea>'
+        + '<button type="button" class="btn btn-secondary" onclick="testSelectedNpcVoice()" style="margin-top:8px; padding:7px 11px; font-size:0.8rem;">Testar voz escolhida</button>'
+        + '</details>';
+    }
+
+    function readSelectedNpcVoicePrefs(c) {
+      const voiceSelect = document.getElementById('npcConversationVoice');
+      const langSelect = document.getElementById('npcConversationLang');
+      const radioCheckbox = document.getElementById('npcRadioEffect');
+      return {
+        voice: voiceSelect?.value || c.kokoroVoice || 'pf_dora',
+        lang: langSelect?.value || c.lang || 'pt-br',
+        radioEffect: radioCheckbox ? radioCheckbox.checked : (c.radioEffect === true),
+        pitch: Number(c.pitchFactor) || 1.0,
+        speed: Number(c.speed) || 1.0
+      };
+    }
+
+    async function saveNpcVoiceOptions() {
       const c = generatedChars.find(x => x.id === selectedGenCharId);
       if (!c) return;
-      showAlert('Sintetizando saudação de ' + c.fullname + ' (' + c.kokoroVoice + ')...', false);
+      const prefs = readSelectedNpcVoicePrefs(c);
+      c.kokoroVoice = prefs.voice;
+      c.lang = prefs.lang;
+      c.radioEffect = prefs.radioEffect;
+      c.mode = prefs.radioEffect ? 'RADIO' : 'FACE_TO_FACE';
       try {
+        const res = await fetch('/api/characters/voice', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ characterId: c.id, ...prefs })
+        });
+        const data = await res.json();
+        if (!data.ok) throw new Error(data.error || 'não foi possível salvar as opções de voz');
+        renderCharacterList();
+      } catch (e) {
+        showAlert('Erro ao salvar as opções de voz: ' + e.message, true);
+      }
+    }
+
+    async function testSelectedNpcVoice() {
+      const c = generatedChars.find(x => x.id === selectedGenCharId);
+      if (!c) return;
+      const prefs = readSelectedNpcVoicePrefs(c);
+      const testText = document.getElementById('npcVoiceTestText')?.value.trim() || c.greeting || ('Olá, eu sou ' + c.fullname + '.');
+      c.kokoroVoice = prefs.voice;
+      c.lang = prefs.lang;
+      c.radioEffect = prefs.radioEffect;
+      c.mode = prefs.radioEffect ? 'RADIO' : 'FACE_TO_FACE';
+      showAlert('Testando voz de ' + c.fullname + ' com ' + prefs.voice + '...', false);
+      try {
+        await fetch('/api/characters/voice', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ characterId: c.id, ...prefs })
+        });
         const res = await fetch('/api/test-voice', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            text: c.greeting,
-            voice: c.kokoroVoice,
-            lang: 'pt-br',
-            mode: 'FACE_TO_FACE',
-            pitch: c.pitchFactor
+            text: testText,
+            voice: prefs.voice,
+            lang: prefs.lang,
+            mode: prefs.radioEffect ? 'RADIO' : 'FACE_TO_FACE',
+            pitch: prefs.pitch,
+            speed: prefs.speed
           })
         });
         const data = await res.json();
-        if (!data.success) showAlert('Erro na voz: ' + data.error, true);
+        if (data.success) showAlert('Tocando ' + prefs.voice + ' (' + data.voice.durationSec + 's via ' + data.voice.ttsSource + ')!', false);
+        else showAlert('Erro na voz: ' + data.error, true);
       } catch (e) {
         showAlert('Erro na voz: ' + e.message, true);
       }

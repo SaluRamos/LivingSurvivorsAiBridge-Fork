@@ -26,24 +26,25 @@ function extractQuickFacts(userMsg, existingFacts = []) {
   if (nameMatch && nameMatch[1]) {
     const cleanName = nameMatch[1].trim();
     if (!/^(um|uma|de|do|da|aqui|agora|seu|sua)$/i.test(cleanName)) {
-      found.push(`O jogador disse que se chama ${cleanName}.`);
+      found.push(`A pessoa em contato disse que se chama ${cleanName}.`);
     }
   }
   if (/\b(prometo|juro|te ajudo|vou te ajudar|pode contar comigo|vou voltar)\b/i.test(lower)) {
-    found.push(`O jogador fez uma promessa: "${txt.slice(0, 90)}"`);
+    found.push(`A pessoa em contato fez uma promessa: "${txt.slice(0, 90)}"`);
   }
   if (/\b(toma|te dou|trouxe|dividir|divido)\b.{0,25}\b(comida|agua|água|remedio|remédio|curativo|arma|munição|municao|gasolina)\b/i.test(lower)) {
-    found.push(`O jogador ofereceu/dividiu suprimentos: "${txt.slice(0, 90)}"`);
+    found.push(`A pessoa em contato ofereceu/dividiu suprimentos: "${txt.slice(0, 90)}"`);
   }
   if (/\b(vou te matar|atirar em voc[eê]|te roubar|cala a boca|idiota|babaca)\b/i.test(lower)) {
-    found.push(`O jogador foi hostil/ameaçador: "${txt.slice(0, 90)}"`);
+    found.push(`A pessoa em contato foi hostil/ameaçadora: "${txt.slice(0, 90)}"`);
   }
   if (/\b(amo voc[eê]|gosto de voc[eê]|me apaixonei|namora|beijar)\b/i.test(lower)) {
-    found.push(`O jogador demonstrou afeto romântico: "${txt.slice(0, 90)}"`);
+    found.push(`A pessoa em contato demonstrou afeto romântico: "${txt.slice(0, 90)}"`);
   }
 
-  const existingSet = new Set(existingFacts.map(f => String(f).toLowerCase()));
-  return found.filter(f => !existingSet.has(f.toLowerCase()));
+  const normalizeFact = fact => String(fact).replace(/^O jogador\b/i, "A pessoa em contato").toLowerCase();
+  const existingSet = new Set(existingFacts.map(normalizeFact));
+  return found.filter(f => !existingSet.has(normalizeFact(f)));
 }
 
 module.exports = async function handleCharacterRoutes(req, res, url) {
@@ -96,7 +97,7 @@ module.exports = async function handleCharacterRoutes(req, res, url) {
           } catch (e) {}
         }
         const charConfig = { ...config, provider: charProvider };
-        addLog("IA", `Gerando rascunho aleatório via [${charProvider.toUpperCase()}] (Cidade: ${payload.city || "Aleatória"})...`);
+        addLog("IA", `Gerando rascunho aleatório via [${charProvider.toUpperCase()}] (Cidade: ${payload.city || "Aleatória"}, thinking ${payload.thinking === true ? "ligado" : "desligado"})...`);
         const character = await generateRandomCharacter(charConfig, { ...payload, existingCharacters: existingList });
         addLog("IA", `Rascunho criado: ${character.fullname} (${character.age}a, ${character.profession}) em ${character.spawnLocation?.town || "Knox Country"}`);
         res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
@@ -168,6 +169,7 @@ module.exports = async function handleCharacterRoutes(req, res, url) {
           speed: Number(payload.speed) || 1.0,
           lang: String(payload.lang || "pt-br").trim(),
           mode: payload.mode === "RADIO" ? "RADIO" : "FACE_TO_FACE",
+          radioEffect: payload.radioEffect === true || payload.mode === "RADIO",
           greeting: String(payload.greeting || "").trim(),
           needs: payload.needs || { hunger: 30, thirst: 28, fatigue: 35, health: 95 },
           trust: typeof payload.trust === "number" ? payload.trust : 0.5,
@@ -194,6 +196,45 @@ module.exports = async function handleCharacterRoutes(req, res, url) {
     return true;
   }
 
+  if (url.pathname === "/api/characters/voice" && req.method === "POST") {
+    let body = "";
+    req.on("data", chunk => body += chunk);
+    req.on("end", () => {
+      try {
+        const payload = body.trim() ? JSON.parse(body) : {};
+        const characterId = String(payload.characterId || "").trim();
+        const list = loadGeneratedCharacters();
+        const character = list.find(c => c && c.id === characterId);
+        if (!character) {
+          res.writeHead(404, { "Content-Type": "application/json; charset=utf-8" });
+          res.end(JSON.stringify({ ok: false, error: "Personagem não encontrado." }));
+          return;
+        }
+        const radioEffect = payload.radioEffect === true;
+        if (payload.voice !== undefined) character.kokoroVoice = String(payload.voice || "pf_dora").trim().slice(0, 80);
+        if (payload.lang !== undefined) character.lang = String(payload.lang || "pt-br").trim().toLowerCase().slice(0, 20);
+        character.radioEffect = radioEffect;
+        character.mode = radioEffect ? "RADIO" : "FACE_TO_FACE";
+        if (payload.pitch !== undefined) {
+          const pitch = Number(payload.pitch);
+          if (Number.isFinite(pitch)) character.pitchFactor = Math.max(0.5, Math.min(2, pitch));
+        }
+        if (payload.speed !== undefined) {
+          const speed = Number(payload.speed);
+          if (Number.isFinite(speed)) character.speed = Math.max(0.5, Math.min(2, speed));
+        }
+        saveGeneratedCharacters(list);
+        addLog("VOZ", `Opções de conversa atualizadas para ${character.fullname}: ${character.kokoroVoice}, ${character.lang}, rádio ${character.radioEffect ? "ligado" : "desligado"}.`);
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: true, voice: character.kokoroVoice, lang: character.lang, radioEffect: character.radioEffect }));
+      } catch (err) {
+        res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      }
+    });
+    return true;
+  }
+
   if (url.pathname === "/api/characters/generate" && req.method === "POST") {
     let body = "";
     req.on("data", chunk => body += chunk);
@@ -209,7 +250,7 @@ module.exports = async function handleCharacterRoutes(req, res, url) {
           } catch (e) {}
         }
         const charConfig = { ...config, provider: charProvider };
-        addLog("IA", `Gerando novo sobrevivente aleatório via [${charProvider.toUpperCase()}] (Cidade: ${payload.city || "Aleatória"})...`);
+        addLog("IA", `Gerando novo sobrevivente aleatório via [${charProvider.toUpperCase()}] (Cidade: ${payload.city || "Aleatória"}, thinking ${payload.thinking === true ? "ligado" : "desligado"})...`);
         const character = await generateRandomCharacter(charConfig, { ...payload, existingCharacters: existingList });
         existingList.unshift(character);
         saveGeneratedCharacters(existingList.slice(0, 100));
@@ -392,8 +433,8 @@ module.exports = async function handleCharacterRoutes(req, res, url) {
         const romanceInfo = getRomanceLevelInfo(payload.romance !== undefined ? payload.romance : character.romance, character.age);
         const charWithStats = { ...character, trust: trustInfo.score, friendship: friendshipInfo.score, romance: romanceInfo.score };
         const ctx = {
-          communicationMode: "FACE_TO_FACE",
-          selectedLanguage: "PT",
+          communicationMode: character.radioEffect === true || (character.radioEffect === undefined && character.mode === "RADIO") ? "RADIO" : "FACE_TO_FACE",
+          selectedLanguage: String(character.lang || "pt-br").toLowerCase().startsWith("en") ? "EN" : (String(character.lang || "pt-br").toLowerCase().startsWith("es") ? "ES" : "PT"),
           stage: "FREE_ROAM",
           psychology: {
             ...(character.psychology || {}),
@@ -435,8 +476,9 @@ module.exports = async function handleCharacterRoutes(req, res, url) {
           const tTtsStart = Date.now();
           voiceRes = await speakElenaReply(config, aiRes.reply, ctx, addLog, {
             kokoroVoice: character.kokoroVoice,
-            kokoroLang: "pt-br",
-            pitchFactor: character.pitchFactor
+            kokoroLang: character.lang || "pt-br",
+            pitchFactor: character.pitchFactor,
+            kokoroSpeed: character.speed || 1.0
           }, character);
           ttsMs = Date.now() - tTtsStart;
           addLog("VOZ", `Síntese TTS (${character.fullname}): ${(ttsMs / 1000).toFixed(2)}s`);

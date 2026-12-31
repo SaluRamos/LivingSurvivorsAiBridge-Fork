@@ -13,7 +13,7 @@ const {
   extractJsonStringField
 } = require("../sources/providers/llm/utils");
 const { generateDialogue } = require("../sources/ai-providers");
-const { generateCharacterChatReply } = require("../sources/character-generator");
+const { generateCharacterChatReply, generateRandomCharacter } = require("../sources/character-generator");
 
 const EXPECTED_LLM_IDS = ["gemini", "groq", "ollama", "lmstudio", "openai"];
 
@@ -144,8 +144,9 @@ test("OpenAI adapter sends bearer auth and returns content", async () => {
 
 test("Ollama adapter calls /api/chat and parses message content", async () => {
   await withMockFetch(
-    async (url) => {
+    async (url, opts) => {
       assert.equal(String(url), "http://127.0.0.1:11434/api/chat");
+      assert.equal(JSON.parse(opts.body).think, false);
       return {
         ok: true,
         async json() {
@@ -159,6 +160,103 @@ test("Ollama adapter calls /api/chat and parses message content", async () => {
         { systemPrompt: "sys", userPrompt: "usr", expectJson: true }
       );
       assert.equal(out, "Resposta Ollama");
+    }
+  );
+});
+
+test("Ollama adapter enables native thinking only when requested", async () => {
+  await withMockFetch(
+    async (_url, opts) => {
+      assert.equal(JSON.parse(opts.body).think, true);
+      return { ok: true, async json() { return { message: { content: "Resposta" } }; } };
+    },
+    async () => {
+      await callLlmComplete(
+        { provider: "ollama", ollamaUrl: "http://127.0.0.1:11434", ollamaModel: "qwen3" },
+        { systemPrompt: "sys", userPrompt: "usr", thinking: true }
+      );
+    }
+  );
+});
+
+test("random character generation forwards its thinking option to the selected LLM", async () => {
+  await withMockFetch(
+    async (_url, opts) => {
+      assert.equal(JSON.parse(opts.body).think, true);
+      return {
+        ok: true,
+        async json() {
+          return { message: { content: JSON.stringify({ fullname: "Marina Costa", profession: "Professora", backstory: "Viveu em Knox antes do surto.", values: "Lealdade e prudência." }) } };
+        }
+      };
+    },
+    async () => {
+      const character = await generateRandomCharacter(
+        { provider: "ollama", ollamaUrl: "http://127.0.0.1:11434", ollamaModel: "qwen3" },
+        {
+          thinking: true,
+          ageRange: "18-25",
+          fixedLocation: { x: 1000, y: 1000, z: 0, town: "Muldraugh", baseTown: "Muldraugh", street: "Main Street", type: "Residential" }
+        }
+      );
+      assert.equal(character.fullname, "Marina Costa");
+    }
+  );
+});
+
+test("Gemini generation toggles thinking budget and conversation mode sends a zero budget", async () => {
+  const seen = [];
+  await withMockFetch(
+    async (url, opts) => {
+      const model = String(url).match(/models\/([^:]+)/)?.[1] || "";
+      const body = JSON.parse(opts.body);
+      seen.push({ model, generationConfig: body.generationConfig });
+      return {
+        ok: true,
+        async json() {
+          return { candidates: [{ content: { parts: [{ text: "Resposta Gemini" }] } }] };
+        }
+      };
+    },
+    async () => {
+      await callLlmComplete(
+        { provider: "gemini", geminiKey: "test-key", geminiModel: "gemini-2.5-flash-lite" },
+        { systemPrompt: "sys", userPrompt: "usr", thinking: true }
+      );
+      assert.equal(seen[0].model, "gemini-2.5-flash-lite");
+      assert.equal(seen[0].generationConfig.thinkingConfig.thinkingBudget, 1024);
+
+      seen.length = 0;
+      await callLlmComplete(
+        { provider: "gemini", geminiKey: "test-key", geminiModel: "gemini-2.5-flash-lite" },
+        { systemPrompt: "sys", userPrompt: "usr", thinking: false }
+      );
+      assert.equal(seen[0].model, "gemini-2.5-flash-lite");
+      assert.equal(seen[0].generationConfig.thinkingConfig.thinkingBudget, 0);
+
+      seen.length = 0;
+      await callLlmComplete(
+        { provider: "gemini", geminiKey: "test-key", geminiModel: "gemini-2.5-flash" },
+        { systemPrompt: "sys", userPrompt: "usr", thinking: false }
+      );
+      assert.equal(seen[0].model, "gemini-2.5-flash");
+      assert.equal(seen[0].generationConfig.thinkingConfig.thinkingBudget, 0);
+
+      seen.length = 0;
+      await callLlmComplete(
+        { provider: "gemini", geminiKey: "test-key", geminiModel: "gemini-3.5-flash" },
+        { systemPrompt: "sys", userPrompt: "usr", thinking: false }
+      );
+      assert.equal(seen[0].model, "gemini-3.5-flash");
+      assert.equal(seen[0].generationConfig.thinkingConfig.thinkingLevel, "MINIMAL");
+
+      seen.length = 0;
+      await callLlmComplete(
+        { provider: "gemini", geminiKey: "test-key", geminiModel: "gemini-3.5-flash" },
+        { systemPrompt: "sys", userPrompt: "usr", thinking: true }
+      );
+      assert.equal(seen[0].model, "gemini-3.5-flash");
+      assert.equal(seen[0].generationConfig.thinkingConfig.thinkingLevel, "HIGH");
     }
   );
 });
@@ -191,6 +289,45 @@ test("LM Studio adapter resolves model and calls /v1/chat/completions", async ()
       );
       assert.equal(out, "Resposta LM Studio");
       assert.ok(seenUrls.some((u) => u.endsWith("/v1/models")));
+    }
+  );
+});
+
+test("LM Studio Qwen adapter forwards the requested thinking mode", async () => {
+  await withMockFetch(
+    async (_url, opts) => {
+      const body = JSON.parse(opts.body);
+      assert.equal(body.chat_template_kwargs.enable_thinking, true);
+      return { ok: true, async json() { return { choices: [{ message: { content: "Resposta" } }] }; } };
+    },
+    async () => {
+      await callLlmComplete(
+        { provider: "lmstudio", lmstudioUrl: "http://127.0.0.1:1234", lmstudioModel: "qwen3-test" },
+        { systemPrompt: "sys", userPrompt: "usr", thinking: true }
+      );
+    }
+  );
+});
+
+test("character conversations force native Qwen thinking off", async () => {
+  await withMockFetch(
+    async (_url, opts) => {
+      const body = JSON.parse(opts.body);
+      assert.equal(body.chat_template_kwargs.enable_thinking, false);
+      return {
+        ok: true,
+        async json() {
+          return { choices: [{ message: { content: '{"reply":"Estou ouvindo.","trustDelta":0,"friendshipDelta":0,"romanceDelta":0}' } }] };
+        }
+      };
+    },
+    async () => {
+      const reply = await generateCharacterChatReply(
+        { provider: "lmstudio", lmstudioUrl: "http://127.0.0.1:1234", lmstudioModel: "qwen3-test", ttsProvider: "kokoro" },
+        { id: "npc_qwen", fullname: "Teste", age: 30, gender: "female", trust: 0.5, friendship: 0.5, romance: 0 },
+        "Você me escuta?"
+      );
+      assert.equal(reply.reply, "Estou ouvindo.");
     }
   );
 });

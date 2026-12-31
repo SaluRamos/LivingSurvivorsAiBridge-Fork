@@ -28,6 +28,7 @@
   <nav style="display:flex; gap:10px; padding:14px 32px 0; max-width:1400px; width:100%; margin:0 auto;">
     <button type="button" id="tabBtnMain" class="btn btn-primary" style="flex:0 0 auto; padding:10px 20px;" onclick="switchTab('main')">Principal (IA &amp; Monitor)</button>
     <button type="button" id="tabBtnVoices" class="btn btn-secondary" style="flex:0 0 auto; padding:10px 20px;" onclick="switchTab('voices')">Vozes &amp; Gerador de NPCs</button>
+    <button type="button" id="tabBtnStt" class="btn btn-secondary" style="flex:0 0 auto; padding:10px 20px;" onclick="switchTab('stt')">Testar Transcripter</button>
   </nav>
 
   <main id="tabMain">
@@ -64,6 +65,18 @@
         <label for="geminiKey">Chave de API do Google Gemini (Grátis):</label>
         <input type="password" id="geminiKey" placeholder="Cole sua chave AIzaSy..." />
         <a class="link-helper" href="https://aistudio.google.com/app/apikey" target="_blank">&rarr; Gerar chave gratuita no Google AI Studio (Sem cartão)</a>
+        <label for="geminiModel" style="margin-top:12px;">Modelo Gemini:</label>
+        <select id="geminiModel" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
+          <option value="gemini-2.5-flash-lite">Gemini 2.5 Flash-Lite (mais rápido)</option>
+          <option value="gemini-2.5-flash">Gemini 2.5 Flash (mais capacidade)</option>
+          <option value="gemini-3.5-flash-lite">Gemini 3.5 Flash-Lite</option>
+          <option value="gemini-3.1-flash-lite">Gemini 3.1 Flash-Lite</option>
+          <option value="gemini-flash-lite-latest">Gemini Flash-Lite (alias mais recente)</option>
+          <option value="gemini-3.5-flash">Gemini 3.5 Flash</option>
+          <option value="gemini-3.6-flash">Gemini 3.6 Flash</option>
+          <option value="gemini-flash-latest">Gemini Flash (alias mais recente)</option>
+        </select>
+        <small style="display:block; margin-top:5px; color:#94a3b8;">Usado nas falas e na geração de personagens. Se estiver indisponível, o Bridge tenta os outros modelos Gemini.</small>
       </div>
 
       <!-- Campo Groq -->
@@ -104,6 +117,19 @@
       <div class="form-group" id="groupOpenai" style="display:none;">
         <label for="openaiKey">Chave de API OpenAI:</label>
         <input type="password" id="openaiKey" placeholder="Cole sua chave sk-..." />
+      </div>
+
+      <div class="form-group" style="padding-top:12px; border-top:1px solid rgba(255,255,255,0.08);">
+        <label for="sttProvider">Transcrição de voz (STT):</label>
+        <select id="sttProvider" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
+          <option value="local">Local — Whisper em servidor local (recomendado)</option>
+          <option value="gemini">Google Gemini — nuvem</option>
+          <option value="groq">Groq Whisper Large v3 Turbo — nuvem</option>
+          <option value="openai">OpenAI Whisper — nuvem</option>
+        </select>
+        <label for="sttLocalUrl" style="margin-top:10px;">Endpoint local compatível com OpenAI:</label>
+        <input type="text" id="sttLocalUrl" value="http://127.0.0.1:8000/v1/audio/transcriptions" />
+        <small style="display:block; margin-top:5px; color:#94a3b8;">Somente o método selecionado será usado. Para uso local, inicie um servidor Whisper compatível. O áudio fica na máquina quando a opção local é selecionada. Groq, OpenAI e Gemini enviam o áudio à nuvem.</small>
       </div>
 
       <!-- Parâmetros da IA (LLM) -->
@@ -204,11 +230,11 @@
     </div>
   </main>
 
-  <!-- Aba 2: Criador de NPCs & Testador de Vozes Kokoro -->
+  <!-- Aba 2: Criador de NPCs -->
   <section id="tabVoices" style="display:none; flex-direction:column; gap:20px; max-width:1400px; width:100%; margin:0 auto; padding:24px 32px;">
     <div class="card">
-      <div class="card-title" id="npcCreatorTitle">Criador de NPCs &amp; Testador de Vozes (<span id="npcCreatorTtsName">Kokoro-82M</span>)</div>
-      <p class="card-desc">Gere um personagem aleatório com a IA, ajuste voz/tom/descrição/frase, teste sem salvar ou clique em <strong>Salvar</strong> para adicionar à lista abaixo.</p>
+      <div class="card-title" id="npcCreatorTitle">Criador de NPCs</div>
+      <p class="card-desc">Gere um personagem com a IA e salve-o na lista. As opções de voz e o teste ficam na conversa de cada NPC.</p>
 
       <div style="display:grid; grid-template-columns: 1.6fr 1fr; gap:12px; margin-bottom:12px;">
         <div>
@@ -263,37 +289,12 @@
         </div>
       </div>
 
-      <div style="display:grid; grid-template-columns: 1fr 1fr 1fr; gap:12px; margin-bottom:12px;">
-        <div>
-          <label for="testVoiceSelect">Voz do TTS (<span id="ttsVoiceEngineName">Kokoro-82M</span>) — <span id="voiceCountLabel">54</span>:</label>
-          <select id="testVoiceSelect" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
-            <option value="pf_dora">pf_dora (PT Feminina)</option>
-          </select>
-        </div>
-        <div>
-          <label for="testVoiceLang">Idioma / Sotaque:</label>
-          <select id="testVoiceLang" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
-            <option value="pt-br" selected>Português (pt-br)</option>
-          </select>
-        </div>
-        <div>
-          <label for="testVoiceMode">Efeito de Áudio:</label>
-          <select id="testVoiceMode" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
-            <option value="FACE_TO_FACE" selected>Presencial (Voz Limpa)</option>
-            <option value="RADIO">Rádio 102.2 MHz (Walkie-Talkie)</option>
-          </select>
-        </div>
-      </div>
-
-      <div style="display:grid; grid-template-columns: 1fr 1fr; gap:12px; margin-bottom:12px;">
-        <div>
-          <label for="testVoicePitch">Pitch (Tom): <strong id="testVoicePitchLabel" style="color:#38bdf8;">1.00x</strong></label>
-          <input type="range" id="testVoicePitch" min="0.75" max="1.35" step="0.02" value="1.00" style="width:100%; accent-color:#38bdf8; cursor:pointer;" oninput="document.getElementById('testVoicePitchLabel').textContent = Number(this.value).toFixed(2) + 'x'" />
-        </div>
-        <div>
-          <label for="testVoiceSpeed">Velocidade: <strong id="testVoiceSpeedLabel" style="color:#38bdf8;">1.00x</strong></label>
-          <input type="range" id="testVoiceSpeed" min="0.75" max="1.35" step="0.05" value="1.00" style="width:100%; accent-color:#38bdf8; cursor:pointer;" oninput="document.getElementById('testVoiceSpeedLabel').textContent = Number(this.value).toFixed(2) + 'x'" />
-        </div>
+      <div style="margin-bottom:12px; padding:10px 12px; border-radius:8px; background:rgba(15,23,42,0.7); border:1px solid rgba(255,255,255,0.1);">
+        <label style="display:flex; align-items:center; gap:9px; cursor:pointer; color:#e2e8f0;">
+          <input type="checkbox" id="genThinkingEnabled" style="accent-color:#38bdf8; width:16px; height:16px;" />
+          <span>Usar modo thinking ao gerar personagens</span>
+        </label>
+        <div style="margin:5px 0 0 25px; font-size:0.78rem; color:#94a3b8;">Aplica aos rascunhos e à geração de NPCs quando o modelo oferece suporte. Conversas usam thinking desligado.</div>
       </div>
 
       <div style="margin-bottom:12px;">
@@ -302,8 +303,8 @@
       </div>
 
       <div style="margin-bottom:12px;">
-        <label for="testVoiceText">Frase de Teste:</label>
-        <textarea id="testVoiceText" rows="2" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14); font-family:inherit; resize:vertical;">Ei! Cuidado ali na esquina, tem dois infectados perto daquele carro de polícia!</textarea>
+        <label for="draftGreetingText">Saudação inicial:</label>
+        <textarea id="draftGreetingText" rows="2" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14); font-family:inherit; resize:vertical;" placeholder="Uma fala inicial opcional para o NPC..."></textarea>
       </div>
 
       <div style="margin-bottom:12px;">
@@ -314,7 +315,6 @@
       <div class="btn-row" style="margin-top:14px;">
         <button type="button" class="btn btn-secondary" id="btnRandomNpc" onclick="generateDraftNpc()">Aleatório</button>
         <button type="button" class="btn btn-secondary" id="btnRandomPhrase" onclick="generateRandomPhrase()">Nova Frase Aleatória</button>
-        <button type="button" class="btn btn-primary" onclick="testCustomVoice()">Executar</button>
         <button type="button" class="btn btn-secondary" style="border:1px solid rgba(52,211,153,0.45); color:#34d399;" onclick="saveCurrentNpcToList()">Salvar</button>
       </div>
       <div class="alert-banner" id="voiceAlertBox"></div>
@@ -370,6 +370,24 @@
           <div style="color:var(--text-muted); font-size:0.9rem;">Use <strong>Aleatório</strong> ou preencha os campos acima e clique em <strong>Salvar</strong>.</div>
         </div>
       </div>
+    </div>
+  </section>
+
+  <section id="tabStt" style="display:none; flex-direction:column; gap:20px; max-width:1400px; width:100%; margin:0 auto; padding:24px 32px;">
+    <div class="card">
+      <div class="card-title">Testar transcrição de voz</div>
+      <p class="card-desc">Teste o método STT selecionado na aba Principal com um arquivo de áudio. O arquivo será convertido para WAV mono 16 kHz antes do envio.</p>
+      <div class="form-group">
+        <label for="sttTestFile">Arquivo de áudio:</label>
+        <input type="file" id="sttTestFile" accept="audio/*,.wav,.mp3,.m4a,.ogg,.webm" />
+      </div>
+      <div class="btn-row">
+        <button type="button" class="btn btn-primary" id="btnSttTest" onclick="testSttFile()">Transcrever arquivo</button>
+        <button type="button" class="btn btn-secondary" onclick="switchTab('main')">Configurar método na aba Principal</button>
+      </div>
+      <div class="alert-banner" id="sttTestStatus"></div>
+      <label for="sttTestResult" style="margin-top:12px;">Resultado:</label>
+      <textarea id="sttTestResult" rows="5" readonly placeholder="A transcrição aparecerá aqui..." style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14); font-family:inherit; resize:vertical;"></textarea>
     </div>
   </section>
 

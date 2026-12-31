@@ -13,8 +13,8 @@ const {
 const { Character } = require("./domain/Character");
 const { getTrustLevelInfo, getFriendshipLevelInfo, getRomanceLevelInfo, clampStatusDelta } = require("./relationships");
 
-function callActiveLlmRaw(config, systemPrompt, userPrompt, temperature = 0.92, maxTokens = 750, expectJson = false) {
-  return callLlmComplete(config, { systemPrompt, userPrompt, temperature, maxTokens, expectJson });
+function callActiveLlmRaw(config, systemPrompt, userPrompt, temperature = 0.92, maxTokens = 750, expectJson = false, thinking = false) {
+  return callLlmComplete(config, { systemPrompt, userPrompt, temperature, maxTokens, expectJson, thinking });
 }
 const { pickRandomResidence, describeCoord } = require("./map-data");
 
@@ -138,14 +138,21 @@ function buildRandomCharacterPrompt(options = {}) {
     ? `,\n  "relationships": [\n    { "targetId": "ID de outro NPC existente (opcional)", "targetName": "Nome", "relation": "Como se conhecem ou o que aconteceu entre eles" }\n  ]`
     : "";
 
-  const systemPrompt = `Você é um escritor criativo especialista em Project Zomboid (Knox Country, Kentucky, apocalipse zumbi de 1993).
-Retorne APENAS um objeto JSON válido em PORTUGUÊS DO BRASIL (sem texto antes ou depois, sem markdown).
+  const systemPrompt = `Retorne APENAS um objeto JSON válido em PORTUGUÊS DO BRASIL (sem texto antes ou depois, sem markdown).
 Os atributos fixos do personagem já foram definidos — NÃO altere idade, sexo nem personalidade.
+
+Você cria fichas de pessoas comuns que tentam sobreviver ao colapso da Zona de Exclusão de Knox, no Kentucky, em julho de 1993. Siga estas diretrizes:
+1. REALISMO DE 1993: tecnologia, roupas, cultura e expressões devem ser compatíveis com o início dos anos 1990 ou herdadas dos anos 1980. Não inclua smartphones, internet banda larga ou equipamento tático moderno.
+2. PESSOAS COMUNS: crie alguém com profissão e recursos cotidianos, ao menos uma limitação ou vulnerabilidade e problemas plausíveis de antes do surto, como dívida, divórcio, emprego ruim, trauma, vício ou doença crônica. Não transforme a pessoa em especialista infalível em sobrevivência.
+3. GEOGRAFIA: respeite a cidade, rua e coordenadas informadas. A origem, o trabalho, a demografia, a cultura local e os detalhes da história devem combinar com esse lugar real do mapa de Knox, sem alterar a personalidade já definida.
+4. COLAPSO DE KNOX: a pessoa sobreviveu inexplicavelmente à cepa aérea. Entre 4 e 15 de julho de 1993, viu a sociedade desmoronar e acompanhou notícias cada vez mais confusas pelo rádio ou pela televisão, até o silêncio.
+5. COERÊNCIA: conecte passado, personalidade, perdas e abrigo atual em detalhes específicos, sem contradizer os atributos fornecidos.
+
 Estrutura obrigatória do JSON:
 {
   "fullname": "Nome e Sobrenome realistas compatíveis com sexo e idade",
   "profession": "Profissão ou ocupação compatível com a idade (${age} anos)",
-  "backstory": "História rica e específica de 3 a 5 frases sobre quem era antes do surto em ${residence.baseTown}, o que perdeu e como se abrigou próximo a ${residence.street}.",
+  "backstory": "História específica de 3 a 5 frases sobre quem era antes do surto em ${residence.baseTown}, o que perdeu durante o colapso de julho de 1993 e como encontrou abrigo perto de ${residence.street}.",
   "values": "Valores morais, medos profundos e limites do que aceita ou recusa fazer."${relSchemaLine}
 }`;
 
@@ -188,7 +195,7 @@ async function generateRandomCharacter(config, options = {}) {
   let parsed = null;
   let lastParseErr = null;
   for (let attempt = 0; attempt < 2; attempt++) {
-    const raw = await callActiveLlmRaw(config, systemPrompt, userPrompt, attempt === 0 ? 0.88 : 0.65, 1800, true);
+    const raw = await callActiveLlmRaw(config, systemPrompt, userPrompt, attempt === 0 ? 0.88 : 0.65, 1800, true, options.thinking === true);
     const obj = extractJsonObject(raw);
     if (!obj) {
       lastParseErr = new Error("A IA não retornou um JSON válido para o personagem.");
@@ -275,27 +282,26 @@ async function generateRandomPhraseForNpc(config, options = {}) {
     : (lang.startsWith("es") ? "en español natural" : "em português do Brasil natural");
 
   const modeHint = mode === "RADIO"
-    ? "falando pelo rádio walkie-talkie (curto e urgente)"
-    : "falando presencialmente com outro sobrevivente";
+    ? "em contato por walkie-talkie; seja breve e considere a distância e a urgência"
+    : "em uma conversa frente a frente com outra pessoa";
 
   const { getTtsPromptHint } = require("./tts-models");
   const ttsTagHint = getTtsPromptHint(config?.ttsProvider);
 
-  const systemPrompt = `Você escreve falas curtas e realistas para NPCs de Project Zomboid (apocalipse zumbi, Kentucky 1993).
+  const systemPrompt = `Você é ${name}, uma pessoa tentando sobreviver em Knox, Kentucky, em 1993.
+Ficha e lembranças: ${description || "Você é uma pessoa comum tentando sobreviver ao colapso."}
+Considere esses fatos como parte da sua própria vida. Suas necessidades, valores, limites e decisões são seus; aja com iniciativa, discorde, recuse, negocie ou proponha alternativas quando isso fizer sentido.
 Responda APENAS com a fala direta em primeira pessoa ${langHint}, sem aspas extras, sem nome antes, sem markdown, 1 a 2 frases curtas.
 PROIBIDO incluir descrições de ações, sentimentos, gestos ou tom de voz entre parênteses (...) ou asteriscos *...*.
-Grau de confiança no jogador (${trustInfo.score.toFixed(2)} / 1.00 — Enum: ${trustInfo.enumName}):
-- ${trustInfo.instruction}
-- Chamados: ${trustInfo.answersCalls ? "atende chamados e aceita interagir." : "não atende chamados nem pedidos; mantém distância."}
+Confiança na pessoa com quem está em contato (${trustInfo.score.toFixed(2)} / 1.00 — ${trustInfo.enumName}):
+- A confiança influencia o quanto você considera essa pessoa segura. ${trustInfo.answersCalls ? "Pode atender pedidos razoáveis, conforme seus valores e a situação." : "Mantenha distância e não aceite chamados ou pedidos por obrigação."}
 ${ttsTagHint}`;
 
-  const userPrompt = `Personagem: ${name}
-Descrição/background: ${description || "Sobrevivente comum em Knox Country."}
-Confiança atual no jogador: ${trustInfo.score.toFixed(2)}/1.00 (${trustInfo.enumName}, Nível ${trustInfo.level}/20).
-Contexto: ${modeHint}.
-Crie uma frase nova e diferente que esse personagem diria agora respeitando exatamente esse nível de confiança.`;
+  const userPrompt = `Confiança atual: ${trustInfo.score.toFixed(2)}/1.00 (${trustInfo.enumName}, nível ${trustInfo.level}/20).
+Contexto da conversa: ${modeHint}.
+Diga algo novo e natural que você diria agora, coerente com sua vida e com esse nível de confiança.`;
 
-  const raw = await callActiveLlmRaw(config, systemPrompt, userPrompt, 0.95, 420);
+  const raw = await callActiveLlmRaw(config, systemPrompt, userPrompt, 0.95, 420, false, false);
   const cleaned = stripStageDirections(raw);
   if (!cleaned) {
     throw new Error("A IA retornou uma frase vazia.");
@@ -318,9 +324,11 @@ async function generateCharacterChatReply(config, character, message, history = 
   const friendshipInfo = getFriendshipLevelInfo(character?.friendship);
   const romanceInfo = getRomanceLevelInfo(character?.romance, age);
   const romanceBlock = !romanceInfo.disabled
-    ? `\n3) ROMANCE (${romanceInfo.score.toFixed(2)} / 1.00 — Nível ${romanceInfo.level}/10: ${romanceInfo.enumName}):\n- ${romanceInfo.instruction}\n- Governa flerte, intimidade afetiva e tensão romântica.`
+    ? `\n3) ROMANCE (${romanceInfo.score.toFixed(2)} / 1.00 — Nível ${romanceInfo.level}/10: ${romanceInfo.enumName}):\n- Governa flerte, intimidade afetiva e tensão romântica com a pessoa em contato. Deixe essa relação evoluir apenas de acordo com o que ambos demonstram.`
     : "";
-  const factsArr = Array.isArray(longTermFacts) ? longTermFacts.filter(Boolean).slice(-12) : [];
+  const factsArr = Array.isArray(longTermFacts)
+    ? longTermFacts.filter(Boolean).slice(-12).map(f => String(f).replace(/^O jogador\b/i, "A pessoa em contato"))
+    : [];
   const memoryBlock = factsArr.length > 0
     ? `\n\nMemória de longo prazo (fatos que você lembra de sessões anteriores):\n` + factsArr.map(f => `- ${f}`).join("\n")
     : "";
@@ -334,8 +342,9 @@ async function generateCharacterChatReply(config, character, message, history = 
   const { getTtsPromptHint } = require("./tts-models");
   const ttsTagHint = getTtsPromptHint(config?.ttsProvider);
 
-  const systemPrompt = `Você interpreta ${name}, um sobrevivente REAL no apocalipse zumbi de Project Zomboid (Knox Country, Kentucky, 1993).
-Ficha do personagem (MANTENHA-SE 100% FIEL A ELA — nunca invente ser outra pessoa ou criança):
+  const systemPrompt = `Você é ${name}, uma pessoa tentando sobreviver em Knox, Kentucky, durante o colapso de julho de 1993.
+Os dados abaixo descrevem você e sua própria vida. Fale a partir das suas lembranças, necessidades e opiniões; não invente outra identidade nem contradiga sua ficha.
+Sua vida e suas decisões são suas. Tome iniciativa quando houver motivo, avalie riscos por conta própria, discorde, recuse, negocie condições ou sugira outro plano de acordo com seus valores, estado físico e relação com as pessoas ao seu redor.
 - Nome: ${name}${currentNickname ? ` | Apelido (nickname): ${currentNickname}` : " | Apelido (nickname): Nenhum definido"} | Sexo: ${genderLabel} | Idade: ${age} anos
 - Profissão antes do surto: ${profession}
 - Personalidade: ${trait}
@@ -347,18 +356,16 @@ Ficha do personagem (MANTENHA-SE 100% FIEL A ELA — nunca invente ser outra pes
 
 STATUS ATUAIS DO RELACIONAMENTO (cada um afeta a fala de forma INDEPENDENTE):
 1) CONFIANÇA (${trustInfo.score.toFixed(2)} / 1.00 — Nível ${trustInfo.level}/20: ${trustInfo.enumName}):
-- ${trustInfo.instruction}
-- Governa segurança, cooperação e chamados: ${trustInfo.answersCalls ? "ATENDE chamados e pedidos razoáveis." : "RECUSA chamados, favores ou pedidos diretos."}
+- Governa segurança e cooperação com a pessoa em contato: ${trustInfo.answersCalls ? "pode atender pedidos razoáveis, avaliando riscos e seus próprios limites." : "não aceite chamados ou pedidos por obrigação; mantenha distância quando necessário."}
 2) AMIZADE (${friendshipInfo.score.toFixed(2)} / 1.00 — Nível ${friendshipInfo.level}/20: ${friendshipInfo.enumName}):
-- ${friendshipInfo.instruction}
-- Governa tom emocional, paciência e simpatia. (Você PODE ter confiança alta + amizade baixa: atende o chamado, mas fala ríspido/irritado se o jogador xinga! Ou confiança baixa + amizade alta: é simpático, mas não obedece ordens.)${romanceBlock}${memoryBlock}
+- Governa tom emocional, paciência e simpatia. Confiança e amizade são independentes: você pode cooperar sem gostar da pessoa, ou ser gentil sem confiar nela.${romanceBlock}${memoryBlock}
 
 Regras da conversa:
-- Responda diretamente ao que o jogador acabou de dizer, em PORTUGUÊS DO BRASIL natural, em primeira pessoa, refletindo simultaneamente CONFIANÇA, AMIZADE${!romanceInfo.disabled ? " e ROMANCE" : ""}.
+- Responda diretamente à mensagem recebida, em PORTUGUÊS DO BRASIL natural e em primeira pessoa, refletindo CONFIANÇA, AMIZADE${!romanceInfo.disabled ? " e ROMANCE" : ""}.
 - NÃO repita frases anteriores nem dê o mesmo discurso novamente. Mantenha uma conversa fluida e real.
 - Seja conciso (1 a 3 frases curtas).
 - No campo "reply", coloque APENAS a fala direta dita em voz alta. PROIBIDO incluir descrições de ações, sentimentos, gestos ou tom de voz entre parênteses (...) ou asteriscos *...*.
-- APELIDO (NICKNAME): Você tem permissão para definir ou atualizar o seu próprio "nickname" caso o jogador peça, sugira ou dê um apelido para você na conversa (por exemplo: "vou te chamar de Doc", "seu apelido agora é X", "pode ser Chico?"). Quando isso acontecer, preencha o campo JSON "nickname" com o novo apelido curto (apenas o apelido, sem aspas) E confirme verbalmente dentro da própria fala em "reply" que você aceitou/definiu o apelido. Caso o jogador NÃO esteja definindo/mudando seu apelido agora, retorne "nickname": null.
+- APELIDO (NICKNAME): Você pode definir ou atualizar seu apelido se a pessoa em contato sugerir ou combinar um com você (por exemplo: "vou te chamar de Doc", "seu apelido agora é X", "pode ser Chico?"). Nesse caso, preencha "nickname" com o apelido curto e confirme na fala em "reply". Caso contrário, retorne "nickname": null.
 ${ttsTagHint}
 
 AVALIAÇÃO DINÂMICA DOS STATUS (delta de -0.10 a +0.10 por turno; use 0.00 quando neutro):
@@ -375,14 +382,14 @@ RESPONDA EXCLUSIVAMENTE EM JSON VÁLIDO (sem blocos markdown \`\`\`json ou texto
 }`;
 
   const histText = Array.isArray(history) && history.length > 0
-    ? "Histórico recente da conversa:\n" + history.slice(-10).map(h =>
-        `${h.role === "user" ? "Jogador" : name}: ${h.text}`
+    ? "Histórico recente do contato:\n" + history.slice(-10).map(h =>
+        `${h.role === "user" ? "Pessoa em contato" : name}: ${h.text}`
       ).join("\n") + "\n\n"
     : "";
 
-  const userPrompt = `${histText}Jogador disse agora: ${message}\nResponda em JSON como ${name}:`;
+  const userPrompt = `${histText}Mensagem recebida agora: ${message}\nRetorne o JSON com sua resposta:`;
 
-  const raw = await callActiveLlmRaw(config, systemPrompt, userPrompt, 0.82, 900, true);
+  const raw = await callActiveLlmRaw(config, systemPrompt, userPrompt, 0.82, 900, true, false);
   let parsedReply = "";
   let parsedNickname = "";
   let trustDelta = 0;

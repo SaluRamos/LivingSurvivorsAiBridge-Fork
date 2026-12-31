@@ -56,7 +56,8 @@ async function callLlmComplete(config, opts) {
     temperature,
     maxTokens,
     timeoutMs,
-    expectJson: Boolean(opts.expectJson)
+    expectJson: Boolean(opts.expectJson),
+    thinking: opts.thinking === true
   });
 }
 
