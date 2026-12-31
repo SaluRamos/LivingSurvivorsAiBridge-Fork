@@ -17,6 +17,9 @@ qwen3-tts/__pycache__/
 neutts-mini-tts/.venv/
 neutts-mini-tts/models/
 neutts-mini-tts/__pycache__/
+whisper-stt/.venv/
+whisper-stt/models/
+whisper-stt/__pycache__/
 *.onnx
 *.bin
 *.gguf

@@ -21,6 +21,8 @@ let config = {
   geminiModel: "gemini-2.5-flash-lite",
   sttProvider: "local",
   sttLocalUrl: "http://127.0.0.1:8000/v1/audio/transcriptions",
+  sttLocalModel: "small",
+  sttGpu: "auto",
   groqKey: "",
   openaiKey: "",
   ollamaUrl: "http://127.0.0.1:11434",
@@ -197,7 +199,16 @@ function loadConfig() {
 
 function saveConfig(newConfig) {
   config = { ...config, ...newConfig };
-  fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2), "utf-8");
+  if (!fs.existsSync(RESOURCES_DIR)) fs.mkdirSync(RESOURCES_DIR, { recursive: true });
+  const serialized = JSON.stringify(config, null, 2);
+  const tmpFile = `${CONFIG_FILE}.tmp`;
+  try {
+    fs.writeFileSync(tmpFile, serialized, "utf-8");
+    fs.renameSync(tmpFile, CONFIG_FILE);
+  } catch (e) {
+    try { if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile); } catch {}
+    fs.writeFileSync(CONFIG_FILE, serialized, "utf-8");
+  }
   return config;
 }
 

@@ -309,6 +309,8 @@ async function startNeuTtsMiniServerIfSelected(forceRestart = false) {
 
 module.exports = {
   waitForHealth,
+  isEndpointHealthy,
+  isChildAlive,
   startKokoroServerIfInstalled,
   startChatterboxServerIfSelected,
   startQwen3ServerIfSelected,

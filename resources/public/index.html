@@ -64,6 +64,7 @@
       <div class="form-group" id="groupGemini">
         <label for="geminiKey">Chave de API do Google Gemini (Grátis):</label>
         <input type="password" id="geminiKey" placeholder="Cole sua chave AIzaSy..." />
+        <small id="geminiKeyStatus" style="display:block; margin-top:5px; color:#94a3b8;">Carregando status da chave...</small>
         <a class="link-helper" href="https://aistudio.google.com/app/apikey" target="_blank">&rarr; Gerar chave gratuita no Google AI Studio (Sem cartão)</a>
         <label for="geminiModel" style="margin-top:12px;">Modelo Gemini:</label>
         <select id="geminiModel" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
@@ -83,6 +84,7 @@
       <div class="form-group" id="groupGroq" style="display:none;">
         <label for="groqKey">Chave de API Groq (Grátis):</label>
         <input type="password" id="groqKey" placeholder="Cole sua chave gsk_..." />
+        <small id="groqKeyStatus" style="display:block; margin-top:5px; color:#94a3b8;"></small>
         <a class="link-helper" href="https://console.groq.com/keys" target="_blank">&rarr; Obter chave gratuita na Groq Cloud</a>
       </div>
 
@@ -117,6 +119,7 @@
       <div class="form-group" id="groupOpenai" style="display:none;">
         <label for="openaiKey">Chave de API OpenAI:</label>
         <input type="password" id="openaiKey" placeholder="Cole sua chave sk-..." />
+        <small id="openaiKeyStatus" style="display:block; margin-top:5px; color:#94a3b8;"></small>
       </div>
 
       <div class="form-group" style="padding-top:12px; border-top:1px solid rgba(255,255,255,0.08);">
@@ -375,22 +378,41 @@
 
   <section id="tabStt" style="display:none; flex-direction:column; gap:20px; max-width:1400px; width:100%; margin:0 auto; padding:24px 32px;">
     <div class="card">
-      <div class="card-title">Testar transcrição de voz</div>
-      <p class="card-desc">Teste o método STT selecionado na aba Principal com um arquivo de áudio. O arquivo será convertido para WAV mono 16 kHz antes do envio.</p>
-      <div class="form-group">
-        <label for="sttTestFile">Arquivo de áudio:</label>
-        <input type="file" id="sttTestFile" accept="audio/*,.wav,.mp3,.m4a,.ogg,.webm" />
+      <div class="card-title">Transcrição de voz em tempo real</div>
+      <p class="card-desc">Transcreva a fala do seu microfone em tempo real usando o método STT configurado na aba Principal.</p>
+
+      <div class="stt-live-bar">
+        <div class="stt-live-info">
+          <div class="stt-state-row">
+            <span class="stt-status-dot" id="sttStatusDot"></span>
+            <span id="sttMicStateBadge" class="stt-state-text">Microfone desligado</span>
+          </div>
+          <div id="sttActiveMethodLabel" class="stt-method-sub">Método STT ativo: Local — Whisper</div>
+        </div>
+        <div class="stt-meter-wrap" title="Nível do microfone">
+          <span class="stt-meter-label">Nível</span>
+          <div class="stt-meter-track">
+            <div class="stt-meter-fill" id="sttMicMeterFill"></div>
+          </div>
+        </div>
       </div>
-      <div class="btn-row">
-        <button type="button" class="btn btn-primary" id="btnSttTest" onclick="testSttFile()">Transcrever arquivo</button>
-        <button type="button" class="btn btn-secondary" onclick="switchTab('main')">Configurar método na aba Principal</button>
+
+      <div class="btn-row" style="margin-top:16px;">
+        <button type="button" class="btn btn-primary" id="btnSttMicToggle" onclick="toggleSttMic()">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3Z"/><path d="M19 11a7 7 0 0 1-14 0M12 18v4m-4 0h8"/></svg>
+          <span>Iniciar microfone</span>
+        </button>
+        <button type="button" class="btn btn-secondary" id="btnSttClear" onclick="clearSttTranscript()">Limpar transcrição</button>
       </div>
+
       <div class="alert-banner" id="sttTestStatus"></div>
-      <label for="sttTestResult" style="margin-top:12px;">Resultado:</label>
-      <textarea id="sttTestResult" rows="5" readonly placeholder="A transcrição aparecerá aqui..." style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14); font-family:inherit; resize:vertical;"></textarea>
+
+      <label for="sttTestResult" style="margin-top:16px;">Transcrição em tempo real:</label>
+      <textarea id="sttTestResult" rows="10" readonly placeholder="Clique em Iniciar microfone e fale normalmente. A transcrição aparecerá aqui em tempo real..." class="stt-result-box"></textarea>
     </div>
   </section>
 
+  <script src="/stt-live.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

@@ -12,6 +12,7 @@ const lmGpu = require("./lmstudio-gpu");
 const { getConfig, addLog, loadGeneratedCharacters } = require("./config-store");
 const { getCandidateIpcDirs, isGameActive, syncRelationshipEnumsToIpc, syncNpcRosterToIpc, startIpcPolling } = require("./ipc-bridge");
 const { startKokoroServerIfInstalled, startChatterboxServerIfSelected, startQwen3ServerIfSelected, startNeuTtsMiniServerIfSelected } = require("./tts-servers");
+const { startWhisperServerIfSelected } = require("./stt-server");
 
 const handleSystemRoutes = require("./routes/system");
 const handleProviderRoutes = require("./routes/providers");
@@ -32,6 +33,7 @@ const STATIC_FILES = {
   "/": { file: "index.html", type: "text/html; charset=utf-8" },
   "/index.html": { file: "index.html", type: "text/html; charset=utf-8" },
   "/styles.css": { file: "styles.css", type: "text/css; charset=utf-8" },
+  "/stt-live.js": { file: "stt-live.js", type: "application/javascript; charset=utf-8" },
   "/app.js": { file: "app.js", type: "application/javascript; charset=utf-8" }
 };
 
@@ -112,6 +114,7 @@ server.listen(PORT, async () => {
   await startChatterboxServerIfSelected();
   await startQwen3ServerIfSelected();
   await startNeuTtsMiniServerIfSelected();
+  await startWhisperServerIfSelected();
 
   const cur = getConfig();
   const usesLmStudio = cur.provider === "lmstudio" || cur.characterProvider === "lmstudio";

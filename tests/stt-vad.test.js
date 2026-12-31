@@ -1,7 +1,11 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
 
 const { transcribeWavBuffer, cleanTranscript } = require("../sources/stt-engine");
+const { parseLocalWhisperTarget } = require("../sources/stt-server");
+const sttLive = require("../resources/public/stt-live");
 
 function withMockFetch(mockImpl, fn) {
   const originalFetch = global.fetch;
@@ -101,4 +105,83 @@ test("transcribeWavBuffer uses Gemini STT when geminiKey is configured alongside
       assert.equal(res.transcript, "Oi Helena, você está bem?");
     }
   );
+});
+
+test("stt-live stream resampler preserves continuous sample count across chunk boundaries", () => {
+  const resampler = sttLive.createStreamResampler(48000, 16000);
+  const block1 = new Float32Array(2048);
+  const block2 = new Float32Array(2048);
+  const block3 = new Float32Array(2048);
+  for (let i = 0; i < 2048; i++) {
+    block1[i] = Math.sin(i * 0.05);
+    block2[i] = Math.sin((2048 + i) * 0.05);
+    block3[i] = Math.sin((4096 + i) * 0.05);
+  }
+  const out1 = resampler.push(block1);
+  const out2 = resampler.push(block2);
+  const out3 = resampler.push(block3);
+  assert.equal(out1.length + out2.length + out3.length, 2048);
+
+  const resampler44 = sttLive.createStreamResampler(44100, 16000);
+  const chunk44 = new Float32Array(4410);
+  const out44 = resampler44.push(chunk44);
+  assert.ok(out44.length >= 1599 && out44.length <= 1601);
+});
+
+test("stt-live encodes valid 16kHz mono PCM WAV and trims trailing silence", () => {
+  const samples = new Float32Array(16000);
+  for (let i = 0; i < 8000; i++) samples[i] = 0.5;
+  const trimmed = sttLive.trimTrailingSilenceSamples(samples, 900, 16000, 250, 4800);
+  assert.equal(trimmed.length, 5600);
+
+  const wavBytes = sttLive.encodePcmWavBytes(trimmed, 16000);
+  const view = new DataView(wavBytes.buffer, wavBytes.byteOffset, wavBytes.byteLength);
+  assert.equal(Buffer.from(wavBytes.slice(0, 4)).toString("ascii"), "RIFF");
+  assert.equal(Buffer.from(wavBytes.slice(8, 12)).toString("ascii"), "WAVE");
+  assert.equal(view.getUint32(24, true), 16000);
+  assert.equal(view.getUint16(22, true), 1);
+  assert.equal(view.getUint16(34, true), 16);
+  assert.equal(wavBytes.length, 44 + trimmed.length * 2);
+
+  const b64 = sttLive.encodePcmWavBase64(trimmed, 16000);
+  assert.equal(Buffer.from(b64, "base64").length, wavBytes.length);
+});
+
+test("stt-live composes committed and partial transcripts cleanly", () => {
+  let committed = "";
+  committed = sttLive.appendCommittedTranscript(committed, "  Olá   pessoal. ");
+  assert.equal(committed, "Olá pessoal.");
+  assert.equal(sttLive.formatLiveTranscript(committed, " Tudo bem? "), "Olá pessoal. Tudo bem?");
+  committed = sttLive.appendCommittedTranscript(committed, "Tudo bem?");
+  assert.equal(committed, "Olá pessoal. Tudo bem?");
+  assert.equal(sttLive.formatLiveTranscript(committed, ""), "Olá pessoal. Tudo bem?");
+});
+
+test("Transcripter UI uses real-time mic and clear button without file upload or principal config button", () => {
+  const html = fs.readFileSync(path.join(__dirname, "..", "resources", "public", "index.html"), "utf8");
+  const serverJs = fs.readFileSync(path.join(__dirname, "..", "sources", "server.js"), "utf8");
+
+  assert.doesNotMatch(html, /id="sttTestFile"/);
+  assert.doesNotMatch(html, /Transcrever arquivo/i);
+  assert.doesNotMatch(html, /Configurar método na aba Principal/i);
+  assert.match(html, /id="btnSttMicToggle"/);
+  assert.match(html, /id="btnSttClear"/);
+  assert.match(html, /id="sttTestResult"/);
+  assert.match(html, /src="\/stt-live\.js"/);
+  assert.match(serverJs, /"\/stt-live\.js"/);
+  assert.match(serverJs, /startWhisperServerIfSelected/);
+});
+
+test("parseLocalWhisperTarget identifies loopback endpoints and extracts port/baseUrl", () => {
+  assert.deepEqual(parseLocalWhisperTarget("http://127.0.0.1:8000/v1/audio/transcriptions"), {
+    isLoopback: true,
+    port: 8000,
+    baseUrl: "http://127.0.0.1:8000"
+  });
+  assert.deepEqual(parseLocalWhisperTarget("http://localhost:8123/v1/audio/transcriptions"), {
+    isLoopback: true,
+    port: 8123,
+    baseUrl: "http://localhost:8123"
+  });
+  assert.equal(parseLocalWhisperTarget("http://192.168.1.50:8000/v1/audio/transcriptions").isLoopback, false);
 });

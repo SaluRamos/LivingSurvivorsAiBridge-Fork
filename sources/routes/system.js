@@ -16,8 +16,68 @@ const {
   startQwen3ServerIfSelected,
   startNeuTtsMiniServerIfSelected
 } = require("../tts-servers");
+const { startWhisperServerIfSelected } = require("../stt-server");
 
-module.exports = async function handleSystemRoutes(req, res, url) {
+const SECRET_FIELDS = ["geminiKey", "groqKey", "openaiKey", "hfToken"];
+const ALLOWED_GEMINI_MODELS = [
+  "gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-3.5-flash-lite",
+  "gemini-3.1-flash-lite", "gemini-flash-lite-latest", "gemini-3.5-flash",
+  "gemini-3.6-flash", "gemini-flash-latest"
+];
+
+function maskSecret(value) {
+  const str = String(value || "").trim();
+  if (!str) return "";
+  if (str.length <= 10) return "...";
+  return str.substring(0, 6) + "..." + str.slice(-4);
+}
+
+function sanitizeConfigUpdates(rawUpdates, currentConfig = {}) {
+  const updates = { ...(rawUpdates || {}) };
+  for (const field of SECRET_FIELDS) {
+    const clearFlag = `clear_${field}`;
+    if (updates[clearFlag] === true) {
+      updates[field] = "";
+      delete updates[clearFlag];
+      continue;
+    }
+    delete updates[clearFlag];
+    const val = updates[field];
+    if (typeof val !== "string" || !val.trim() || val.includes("...")) {
+      delete updates[field];
+    } else {
+      updates[field] = val.trim();
+    }
+  }
+
+  if (updates.llmMaxTokens !== undefined) {
+    const mt = Number(updates.llmMaxTokens);
+    updates.llmMaxTokens = Number.isFinite(mt) ? Math.max(128, Math.min(32768, Math.round(mt))) : 1800;
+  }
+  if (updates.llmTemperature !== undefined) {
+    const temp = Number(updates.llmTemperature);
+    updates.llmTemperature = Number.isFinite(temp) ? Math.round(Math.max(0, Math.min(2, temp)) * 100) / 100 : 0.8;
+  }
+  if (updates.llmTimeoutSec !== undefined) {
+    const tSec = Number(updates.llmTimeoutSec);
+    updates.llmTimeoutSec = Number.isFinite(tSec) ? Math.max(5, Math.min(600, Math.round(tSec))) : 60;
+  }
+  if (updates.geminiModel !== undefined && !ALLOWED_GEMINI_MODELS.includes(String(updates.geminiModel))) {
+    updates.geminiModel = "gemini-2.5-flash-lite";
+  }
+  if (updates.sttProvider !== undefined && !["local", "gemini", "groq", "openai"].includes(String(updates.sttProvider))) {
+    updates.sttProvider = "local";
+  }
+  if (updates.sttLocalUrl !== undefined) {
+    updates.sttLocalUrl = String(updates.sttLocalUrl || "http://127.0.0.1:8000/v1/audio/transcriptions").trim();
+  }
+
+  const hfTokenChanged = typeof updates.hfToken === "string" && updates.hfToken !== (currentConfig.hfToken || "");
+  const sttUrlChanged = updates.sttLocalUrl !== undefined && updates.sttLocalUrl !== currentConfig.sttLocalUrl;
+  return { updates, hfTokenChanged, sttUrlChanged };
+}
+
+async function handleSystemRoutes(req, res, url) {
   const config = getConfig();
   // API: Status
   if (url.pathname === "/api/status" && req.method === "GET") {
@@ -46,10 +106,14 @@ module.exports = async function handleSystemRoutes(req, res, url) {
       // Mascara as chaves para seguranca na exibicao
       const safeConfig = {
         ...config,
-        geminiKey: config.geminiKey ? config.geminiKey.substring(0, 6) + "..." + config.geminiKey.slice(-4) : "",
-        groqKey: config.groqKey ? config.groqKey.substring(0, 6) + "..." + config.groqKey.slice(-4) : "",
-        openaiKey: config.openaiKey ? config.openaiKey.substring(0, 6) + "..." + config.openaiKey.slice(-4) : "",
-        hfToken: config.hfToken ? config.hfToken.substring(0, 6) + "..." + config.hfToken.slice(-4) : ""
+        geminiKey: maskSecret(config.geminiKey),
+        groqKey: maskSecret(config.groqKey),
+        openaiKey: maskSecret(config.openaiKey),
+        hfToken: maskSecret(config.hfToken),
+        hasGeminiKey: Boolean(String(config.geminiKey || "").trim()),
+        hasGroqKey: Boolean(String(config.groqKey || "").trim()),
+        hasOpenaiKey: Boolean(String(config.openaiKey || "").trim()),
+        hasHfToken: Boolean(String(config.hfToken || "").trim())
       };
       res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
       res.end(JSON.stringify(safeConfig));
@@ -61,40 +125,8 @@ module.exports = async function handleSystemRoutes(req, res, url) {
       req.on("data", chunk => body += chunk);
       req.on("end", () => {
         try {
-          const updates = JSON.parse(body);
-          // Se a chave vier mascarada ou vazia, mantem a anterior
-          if (updates.geminiKey && updates.geminiKey.includes("...")) delete updates.geminiKey;
-          if (updates.groqKey && updates.groqKey.includes("...")) delete updates.groqKey;
-          if (updates.openaiKey && updates.openaiKey.includes("...")) delete updates.openaiKey;
-          const hfTokenChanged = typeof updates.hfToken === "string" && !updates.hfToken.includes("...") && updates.hfToken !== config.hfToken;
-          if (updates.hfToken && updates.hfToken.includes("...")) delete updates.hfToken;
-
-          if (updates.llmMaxTokens !== undefined) {
-            const mt = Number(updates.llmMaxTokens);
-            updates.llmMaxTokens = Number.isFinite(mt) ? Math.max(128, Math.min(32768, Math.round(mt))) : 1800;
-          }
-          if (updates.llmTemperature !== undefined) {
-            const temp = Number(updates.llmTemperature);
-            updates.llmTemperature = Number.isFinite(temp) ? Math.round(Math.max(0, Math.min(2, temp)) * 100) / 100 : 0.8;
-          }
-          if (updates.llmTimeoutSec !== undefined) {
-            const tSec = Number(updates.llmTimeoutSec);
-            updates.llmTimeoutSec = Number.isFinite(tSec) ? Math.max(5, Math.min(600, Math.round(tSec))) : 60;
-          }
-          const allowedGeminiModels = [
-            "gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-3.5-flash-lite",
-            "gemini-3.1-flash-lite", "gemini-flash-lite-latest", "gemini-3.5-flash",
-            "gemini-3.6-flash", "gemini-flash-latest"
-          ];
-          if (updates.geminiModel !== undefined && !allowedGeminiModels.includes(String(updates.geminiModel))) {
-            updates.geminiModel = "gemini-2.5-flash-lite";
-          }
-          if (updates.sttProvider !== undefined && !["local", "gemini", "groq", "openai"].includes(String(updates.sttProvider))) {
-            updates.sttProvider = "local";
-          }
-          if (updates.sttLocalUrl !== undefined) {
-            updates.sttLocalUrl = String(updates.sttLocalUrl || "http://127.0.0.1:8000/v1/audio/transcriptions").trim();
-          }
+          const parsed = JSON.parse(body);
+          const { updates, hfTokenChanged, sttUrlChanged } = sanitizeConfigUpdates(parsed, config);
 
           saveConfig(updates);
           const nextCfg = getConfig();
@@ -107,6 +139,9 @@ module.exports = async function handleSystemRoutes(req, res, url) {
             startNeuTtsMiniServerIfSelected(hfTokenChanged);
           } else if (nextTts === "kokoro") {
             startKokoroServerIfInstalled();
+          }
+          if (String(nextCfg.sttProvider || "local").toLowerCase() === "local") {
+            startWhisperServerIfSelected(sttUrlChanged);
           }
           addLog("CONFIG", `Configuração atualizada! Provedor: [${nextCfg.provider.toUpperCase()}] | TTS: [${nextTts.toUpperCase()}] | MaxTokens=${nextCfg.llmMaxTokens} | Temp=${nextCfg.llmTemperature} | Timeout=${nextCfg.llmTimeoutSec}s`);
           res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
@@ -198,4 +233,9 @@ module.exports = async function handleSystemRoutes(req, res, url) {
     return true;
   }
   return false;
-};
+}
+
+handleSystemRoutes.maskSecret = maskSecret;
+handleSystemRoutes.sanitizeConfigUpdates = sanitizeConfigUpdates;
+
+module.exports = handleSystemRoutes;

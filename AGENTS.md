@@ -29,6 +29,7 @@
 - **Fork Local do Mod (Project Zomboid Build 42):** `C:\Users\SaluC\Zomboid\mods\LivingSurvivorsAI-Fork\42\media\lua\`
   - ID: `LivingSurvivorsAI_Fork` (`name=Living Survivors AI (Fork)`).
   - **Regra absoluta:** nunca modificar a pasta original da Workshop (`G:\Steam\steamapps\workshop\content\108600\3856520832\mods\LivingSurvivorsAI`).
+- **Referência decompilada do Project Zomboid (somente leitura):** `D:\pz_decompield` (fontes Java descompilados da Build 42, índice de classes e mapas de API/modding; detalhes na seção 11).
 
 ---
 
@@ -160,4 +161,24 @@ Caminho ativo carregado pelo Project Zomboid Build 42: `C:\Users\SaluC\Zomboid\m
 ### Protocolo IPC (arquivos em `mod_storage/livingsurvivorsai/`, `mod_storage/livingsurvivorsai_dev/` e `Lua/`)
 - **Bridge → Jogo:** `living_npc_roster.json` (lista compacta de NPCs com `id`, `fullname`, `gender`, `age`, `profession`, `town`, `street`, `x`, `y`, `z`, `freq`, `freqText`, `trust`, `friendship`, `romance`) e `living_ai_response.json` (`reply`, `action`, `trustDelta`, `friendshipDelta`, `romanceDelta`, `mood`, etc.).
 - **Jogo → Bridge:** `living_heartbeat.json` (`ts`, `inGame`), `living_ai_request.json` (fala/voz + `survivor` com os 3 status `0..1` + `history` + `questContext`) e `living_voice_cmd.json` (`START_RECORD` / `CANCEL_RECORD` / `STOP_AUDIO`).
-- **Validação local no Windows:** `luac` (Lua `5.1.5`, mesma base do Kahlua do PZ) está instalado em `C:\Program Files (x86)\Lua\5.1\luac.exe`. Sempre rodar `luac -p <arquivo>` ou `npm test` (`tests/lua-syntax.test.js`) após editar arquivos Lua; erros de API Java do PZ (como assinaturas incompatíveis no B42) ainda precisam ser validados ao carregar o mod no jogo.
+- **Validação local no Windows:** `luac` (Lua `5.1.5`, mesma base do Kahlua do PZ) está instalado em `C:\Program Files (x86)\Lua\5.1\luac.exe`. Sempre rodar `luac -p <arquivo>` ou `npm test` (`tests/lua-syntax.test.js`) após editar arquivos Lua; para checar assinaturas Java/Lua do B42 antes de testar no jogo, consultar a referência em `D:\pz_decompield` (seção 11), lembrando que a validação definitiva em runtime ainda ocorre ao carregar o mod no PZ.
+
+---
+
+## 11. Referência do Código-Base & API Build 42 (`D:\pz_decompield`)
+Ao investigar APIs do Project Zomboid Build 42, assinaturas Java expostas ao Lua/Kahlua, eventos, hooks, animações (`AnimSets`), pathfinding ou fluxo interno do jogo para evoluir o `LivingSurvivorsAI-Fork` ou o `Bridge`, usar **`D:\pz_decompield`** como base de consulta estática (**somente leitura**).
+
+- **Build de referência documentada:** revisão `bda9fe80f6` (`G:\Steam\steamapps\common\ProjectZomboid\projectzomboid.jar`, SHA-256 `88987DF1947615122EF2E565F16EA61AD8C090E32107EFED7511416CA45E436F`, coletada em `2026-12-30`).
+- **Principais pontos de entrada em `D:\pz_decompield`:**
+  - `analysis/modder-knowledge-hub.md`: guia central organizado por perguntas práticas, domínios e roteiro de investigação.
+  - `analysis/mod-api-reference.md`: catálogo da superfície Java/Kahlua exposta (`LuaManager.Exposer`, globais `@LuaMethod`, eventos, hooks, `@UsedFromLua` / `@HiddenFromLua`).
+  - `analysis/class-index.jsonl` e `analysis/class-index-summary.md`: índice estrutural das 5.141 entradas sob `zombie/` (classes, campos, métodos, sobrecargas e descritores).
+  - `analysis/class-map-*.md` (`core`, `gameplay`, `world`, `network`, `scripting-support`, `infrastructure`, `root-profanity`), `analysis/action-reaction-flows.md`, `analysis/input-lua-callsite-index.md`, `analysis/mod-loading-flow.md`, `analysis/asset-map.md`, `analysis/architecture-overview.md`: mapas por subsistema/domínio.
+  - `decompiled/game/zombie/`: 3.128 arquivos `.java` descompilados (Vineflower 1.12.0) — usar para confirmar assinaturas exatas e comportamento real nos corpos dos métodos.
+  - `decompiled/all/`: JAR completo descompilado (inclui Kahlua `se.krka.kahlua.*` e bibliotecas empacotadas).
+  - `decompiled/zombie-buddy/`: código descompilado referente ao `ZombieBuddy`.
+  - **Lua e assets oficiais do jogo base (somente leitura):** `G:\Steam\steamapps\common\ProjectZomboid\media\` (especialmente `media/lua/`), úteis para conferir padrões oficiais da B42 (timed actions, UI, `AnimSets`).
+- **Regras de uso da referência:**
+  - Nunca editar arquivos dentro de `D:\pz_decompield` ou `G:\Steam\steamapps\common\ProjectZomboid` a partir de tarefas deste projeto.
+  - Não assumir comportamento apenas por assinatura ou nota marcada como `Assinatura inventariada`, `Leitura inicial`, `Parcial` ou `Pendente` em `analysis/` — sempre abrir o `.java` correspondente em `decompiled/game/zombie/` para confirmar argumentos, retorno, validações e lado (`client`/`server`/`shared`).
+  - Busca rápida sugerida: `rg -n "<ClasseOuMetodo>" D:\pz_decompield\analysis D:\pz_decompield\decompiled\game\zombie`.

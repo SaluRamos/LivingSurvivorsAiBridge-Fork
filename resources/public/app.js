@@ -2,6 +2,10 @@ let currentProvider = "gemini";
     let currentCharacterProvider = "same";
     let currentTtsProvider = "kokoro";
     let ttsModelsCatalog = [];
+    let savedSttProvider = "local";
+    let savedSttLocalUrl = "http://127.0.0.1:8000/v1/audio/transcriptions";
+    let configLoaded = false;
+    let configRetryTimer = null;
 
     async function loadTtsModels(selectedId) {
       try {
@@ -149,37 +153,560 @@ let currentProvider = "gemini";
       document.getElementById('tabBtnStt').className = 'btn ' + (activeTab === 'stt' ? 'btn-primary' : 'btn-secondary');
       if (activeTab === 'voices') {
         setTimeout(() => { ensurePzMapLoaded(); resizeAndDrawPzMap(); }, 30);
+      } else if (activeTab === 'stt') {
+        updateSttActiveMethodLabel();
+        updateSttMicUiState();
       }
     }
 
-    async function testSttFile() {
-      const input = document.getElementById('sttTestFile');
-      const status = document.getElementById('sttTestStatus');
-      const result = document.getElementById('sttTestResult');
-      const button = document.getElementById('btnSttTest');
-      const file = input?.files?.[0];
-      if (!file) {
-        if (status) { status.textContent = 'Selecione um arquivo de áudio para testar.'; status.className = 'alert-banner alert-error'; }
+    const STT_WORKLET_PROCESSOR_CODE = [
+      'class SttCaptureProcessor extends AudioWorkletProcessor {',
+      '  constructor() { super(); this._buf = new Float32Array(2048); this._offset = 0; }',
+      '  process(inputs) {',
+      '    const ch = inputs && inputs[0] && inputs[0][0];',
+      '    if (!ch || ch.length === 0) return true;',
+      '    let i = 0;',
+      '    while (i < ch.length) {',
+      '      const take = Math.min(this._buf.length - this._offset, ch.length - i);',
+      '      this._buf.set(ch.subarray(i, i + take), this._offset);',
+      '      this._offset += take; i += take;',
+      '      if (this._offset >= this._buf.length) {',
+      '        const out = this._buf;',
+      '        this.port.postMessage(out, [out.buffer]);',
+      '        this._buf = new Float32Array(2048);',
+      '        this._offset = 0;',
+      '      }',
+      '    }',
+      '    return true;',
+      '  }',
+      '}',
+      "registerProcessor('stt-capture-processor', SttCaptureProcessor);"
+    ].join('\n');
+
+    const sttLiveState = {
+      enabled: false,
+      starting: false,
+      stream: null,
+      audioContext: null,
+      sourceNode: null,
+      processorNode: null,
+      silentGainNode: null,
+      workletBlobUrl: null,
+      resampler: null,
+      noiseFloor: 0.003,
+      onsetStreak: 0,
+      isSpeaking: false,
+      lastVoiceAt: 0,
+      speechSampleCount: 0,
+      preRollChunks: [],
+      preRollSamples: 0,
+      utteranceChunks: [],
+      utteranceSampleCount: 0,
+      utteranceId: 0,
+      lastPartialSentSamples: 0,
+      lastPartialSentAt: 0,
+      lastCompletedPartialUtteranceId: 0,
+      lastCompletedPartialSamples: 0,
+      clearEpoch: 0,
+      committedText: '',
+      livePartialText: '',
+      partialUtteranceId: 0,
+      inFlight: false,
+      queue: Promise.resolve(),
+      meterLevel: 0,
+      meterRaf: null,
+      lastStatusNote: ''
+    };
+
+    function getSttMethodDescription(provider, localUrl) {
+      const p = String(provider || 'local').toLowerCase();
+      if (p === 'gemini') return 'Google Gemini (nuvem)';
+      if (p === 'groq') return 'Groq Whisper Large v3 Turbo (nuvem)';
+      if (p === 'openai') return 'OpenAI Whisper (nuvem)';
+      return 'Local — Whisper (' + (localUrl || 'http://127.0.0.1:8000/v1/audio/transcriptions') + ')';
+    }
+
+    function updateSttActiveMethodLabel() {
+      const el = document.getElementById('sttActiveMethodLabel');
+      if (!el) return;
+      el.textContent = 'Método STT ativo: ' + getSttMethodDescription(savedSttProvider, savedSttLocalUrl);
+    }
+
+    function setSttBanner(message, isError = false) {
+      const banner = document.getElementById('sttTestStatus');
+      if (!banner) return;
+      if (!message) {
+        banner.textContent = '';
+        banner.className = 'alert-banner';
+        banner.style.display = 'none';
         return;
       }
-      if (button) { button.disabled = true; button.textContent = 'Transcrevendo...'; }
-      if (status) { status.textContent = 'Convertendo e enviando áudio ao método STT selecionado...'; status.className = 'alert-banner alert-success'; }
-      if (result) result.value = '';
-      try {
-        const audioBase64 = await audioBlobToWavBase64(file);
-        const response = await fetch('/api/transcribe', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ audioBase64 })
-        });
-        const data = await response.json();
-        if (!response.ok || !data.ok) throw new Error(data.error || 'Falha na transcrição.');
-        if (result) result.value = data.transcript || '(Nenhuma fala clara detectada)';
-        if (status) { status.textContent = 'Transcrição concluída via ' + (data.provider || 'STT') + '.'; status.className = 'alert-banner alert-success'; }
-      } catch (err) {
-        if (status) { status.textContent = 'Erro na transcrição: ' + err.message; status.className = 'alert-banner alert-error'; }
-      } finally {
-        if (button) { button.disabled = false; button.textContent = 'Transcrever arquivo'; }
+      banner.textContent = message;
+      banner.className = 'alert-banner ' + (isError ? 'alert-error' : 'alert-success');
+      banner.style.display = 'block';
+    }
+
+    function renderSttTranscriptTextarea() {
+      const result = document.getElementById('sttTestResult');
+      if (!result) return;
+      const text = window.SttLiveUtils
+        ? window.SttLiveUtils.formatLiveTranscript(sttLiveState.committedText, sttLiveState.livePartialText)
+        : [sttLiveState.committedText, sttLiveState.livePartialText].filter(Boolean).join(' ').trim();
+      result.value = text;
+      result.scrollTop = result.scrollHeight;
+    }
+
+    function updateSttMicUiState() {
+      const btn = document.getElementById('btnSttMicToggle');
+      const dot = document.getElementById('sttStatusDot');
+      const badge = document.getElementById('sttMicStateBadge');
+      const meter = document.getElementById('sttMicMeterFill');
+      if (btn) {
+        btn.disabled = sttLiveState.starting;
+        if (sttLiveState.starting) {
+          btn.className = 'btn btn-primary';
+          btn.innerHTML = '<span>Iniciando microfone...</span>';
+        } else if (sttLiveState.enabled) {
+          btn.className = 'btn btn-danger-active';
+          btn.innerHTML = '<svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg><span>Parar microfone</span>';
+        } else {
+          btn.className = 'btn btn-primary';
+          btn.innerHTML = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3Z"/><path d="M19 11a7 7 0 0 1-14 0M12 18v4m-4 0h8"/></svg><span>Iniciar microfone</span>';
+        }
       }
+      if (dot) {
+        dot.classList.toggle('is-listening', sttLiveState.enabled && !sttLiveState.isSpeaking);
+        dot.classList.toggle('is-speaking', sttLiveState.enabled && sttLiveState.isSpeaking);
+      }
+      if (meter) {
+        meter.classList.toggle('is-speaking', sttLiveState.enabled && sttLiveState.isSpeaking);
+        if (!sttLiveState.enabled) meter.style.width = '0%';
+      }
+      if (badge) {
+        if (sttLiveState.starting) {
+          badge.textContent = 'Solicitando acesso ao microfone...';
+        } else if (sttLiveState.enabled) {
+          if (sttLiveState.inFlight) {
+            badge.textContent = 'Transcrevendo em tempo real...';
+          } else if (sttLiveState.isSpeaking) {
+            badge.textContent = 'Captando fala...';
+          } else {
+            badge.textContent = sttLiveState.lastStatusNote || 'Ouvindo microfone... Fale para transcrever em tempo real.';
+          }
+        } else if (sttLiveState.inFlight) {
+          badge.textContent = 'Finalizando transcrição...';
+        } else {
+          badge.textContent = sttLiveState.lastStatusNote || 'Microfone desligado';
+        }
+      }
+    }
+
+    function startSttMeterLoop() {
+      if (sttLiveState.meterRaf) cancelAnimationFrame(sttLiveState.meterRaf);
+      const tick = () => {
+        if (!sttLiveState.enabled) {
+          sttLiveState.meterRaf = null;
+          return;
+        }
+        const meter = document.getElementById('sttMicMeterFill');
+        if (meter) {
+          const pct = Math.round(Math.max(0, Math.min(100, sttLiveState.meterLevel * 100)));
+          meter.style.width = pct + '%';
+        }
+        sttLiveState.meterLevel *= 0.85;
+        sttLiveState.meterRaf = requestAnimationFrame(tick);
+      };
+      sttLiveState.meterRaf = requestAnimationFrame(tick);
+    }
+
+    function pushSttPreRoll(chunk) {
+      sttLiveState.preRollChunks.push(chunk);
+      sttLiveState.preRollSamples += chunk.length;
+      while (sttLiveState.preRollSamples > 6400 && sttLiveState.preRollChunks.length > 1) {
+        const removed = sttLiveState.preRollChunks.shift();
+        sttLiveState.preRollSamples -= removed.length;
+      }
+    }
+
+    function enqueueSttJob(job) {
+      sttLiveState.queue = sttLiveState.queue.then(async () => {
+        if (job.epoch !== sttLiveState.clearEpoch) return;
+        if (job.isFinal) {
+          const coveredByPartial =
+            sttLiveState.lastCompletedPartialUtteranceId === job.utteranceId &&
+            (job.samples.length - sttLiveState.lastCompletedPartialSamples) < 2400;
+          if (coveredByPartial) {
+            if (sttLiveState.partialUtteranceId === job.utteranceId && sttLiveState.livePartialText) {
+              sttLiveState.committedText = window.SttLiveUtils.appendCommittedTranscript(
+                sttLiveState.committedText,
+                sttLiveState.livePartialText
+              );
+            }
+            if (sttLiveState.partialUtteranceId <= job.utteranceId) {
+              sttLiveState.livePartialText = '';
+            }
+            renderSttTranscriptTextarea();
+            return;
+          }
+        }
+
+        if (!job.samples || job.samples.length < 2400) return;
+
+        sttLiveState.inFlight = true;
+        updateSttMicUiState();
+        const startedAt = performance.now();
+        try {
+          const audioBase64 = window.SttLiveUtils.encodePcmWavBase64(job.samples, 16000);
+          const response = await fetch('/api/transcribe', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ audioBase64 })
+          });
+          const data = await response.json();
+          if (!response.ok || !data.ok) {
+            throw new Error(data.error || 'Falha na transcrição.');
+          }
+          if (job.epoch !== sttLiveState.clearEpoch) return;
+
+          const transcript = String(data.transcript || '').trim();
+          const elapsedMs = Math.round(performance.now() - startedAt);
+          if (job.isFinal) {
+            if (transcript) {
+              sttLiveState.committedText = window.SttLiveUtils.appendCommittedTranscript(
+                sttLiveState.committedText,
+                transcript
+              );
+              sttLiveState.lastStatusNote = sttLiveState.enabled
+                ? 'Ouvindo microfone... (' + (data.provider || 'STT') + ' · ' + elapsedMs + ' ms)'
+                : 'Microfone desligado · última fala via ' + (data.provider || 'STT') + ' (' + elapsedMs + ' ms)';
+            } else {
+              sttLiveState.lastStatusNote = sttLiveState.enabled
+                ? 'Nenhuma fala clara detectada; microfone continua ouvindo.'
+                : 'Microfone desligado';
+            }
+            if (sttLiveState.partialUtteranceId <= job.utteranceId) {
+              sttLiveState.livePartialText = '';
+            }
+          } else {
+            sttLiveState.partialUtteranceId = job.utteranceId;
+            sttLiveState.livePartialText = transcript;
+            sttLiveState.lastCompletedPartialUtteranceId = job.utteranceId;
+            sttLiveState.lastCompletedPartialSamples = job.samples.length;
+          }
+          renderSttTranscriptTextarea();
+        } catch (err) {
+          if (job.epoch !== sttLiveState.clearEpoch) return;
+          await stopSttMic({ flushPending: false, isError: true, reason: 'Erro na transcrição: ' + err.message });
+        } finally {
+          sttLiveState.inFlight = false;
+          if (!sttLiveState.enabled && sttLiveState.lastStatusNote === '') {
+            sttLiveState.lastStatusNote = 'Microfone desligado';
+          }
+          updateSttMicUiState();
+        }
+      });
+    }
+
+    function finalizeCurrentSttUtterance(opts = {}) {
+      if (!sttLiveState.isSpeaking || sttLiveState.utteranceSampleCount === 0) return;
+      const utteranceId = sttLiveState.utteranceId;
+      const epoch = sttLiveState.clearEpoch;
+      const speechSamples = sttLiveState.speechSampleCount;
+      const silenceMs = opts.forceFinal ? 0 : Math.max(0, performance.now() - sttLiveState.lastVoiceAt);
+      const rawSamples = window.SttLiveUtils.mergeFloat32Chunks(sttLiveState.utteranceChunks);
+      const trimmed = window.SttLiveUtils.trimTrailingSilenceSamples(rawSamples, silenceMs, 16000, 250, 4800);
+
+      sttLiveState.isSpeaking = false;
+      sttLiveState.onsetStreak = 0;
+      sttLiveState.utteranceChunks = [];
+      sttLiveState.utteranceSampleCount = 0;
+      sttLiveState.speechSampleCount = 0;
+      updateSttMicUiState();
+
+      if (speechSamples < 2400) {
+        if (sttLiveState.partialUtteranceId === utteranceId) {
+          sttLiveState.livePartialText = '';
+          renderSttTranscriptTextarea();
+        }
+        return;
+      }
+
+      enqueueSttJob({ samples: trimmed, isFinal: true, utteranceId, epoch });
+    }
+
+    function onSttRawPcmChunk(rawFloat32) {
+      if (!sttLiveState.enabled || !sttLiveState.resampler) return;
+      const pcm16k = sttLiveState.resampler.push(rawFloat32);
+      if (!pcm16k || pcm16k.length === 0) return;
+
+      const rms = window.SttLiveUtils.computeRms(pcm16k);
+      sttLiveState.meterLevel = Math.min(1, Math.max(sttLiveState.meterLevel * 0.6, Math.min(1, rms * 11)));
+      const threshold = Math.max(0.007, Math.min(0.035, sttLiveState.noiseFloor * 2.6));
+      const now = performance.now();
+
+      if (!sttLiveState.isSpeaking) {
+        if (rms > threshold) {
+          const strongOnset = rms > threshold * 1.75;
+          sttLiveState.onsetStreak += 1;
+          if (sttLiveState.onsetStreak >= 2 || strongOnset) {
+            sttLiveState.isSpeaking = true;
+            sttLiveState.utteranceId += 1;
+            sttLiveState.lastVoiceAt = now;
+            sttLiveState.utteranceChunks = [...sttLiveState.preRollChunks, pcm16k];
+            sttLiveState.utteranceSampleCount = sttLiveState.preRollSamples + pcm16k.length;
+            sttLiveState.speechSampleCount = pcm16k.length;
+            sttLiveState.preRollChunks = [];
+            sttLiveState.preRollSamples = 0;
+            sttLiveState.lastPartialSentSamples = 0;
+            sttLiveState.lastPartialSentAt = 0;
+            sttLiveState.onsetStreak = 0;
+            sttLiveState.lastStatusNote = '';
+            updateSttMicUiState();
+            return;
+          }
+        } else {
+          sttLiveState.onsetStreak = 0;
+          if (rms < 0.05) {
+            sttLiveState.noiseFloor = Math.max(0.0015, Math.min(0.015, sttLiveState.noiseFloor * 0.95 + rms * 0.05));
+          }
+        }
+        pushSttPreRoll(pcm16k);
+        return;
+      }
+
+      sttLiveState.utteranceChunks.push(pcm16k);
+      sttLiveState.utteranceSampleCount += pcm16k.length;
+      if (rms > threshold) {
+        sttLiveState.lastVoiceAt = now;
+        sttLiveState.speechSampleCount += pcm16k.length;
+      }
+
+      const silenceMs = now - sttLiveState.lastVoiceAt;
+      const utteranceMs = (sttLiveState.utteranceSampleCount / 16000) * 1000;
+      if (silenceMs >= 850 || (utteranceMs >= 8500 && silenceMs >= 240) || utteranceMs >= 14000) {
+        finalizeCurrentSttUtterance({ silenceMs });
+        return;
+      }
+
+      const partialIntervalMs = savedSttProvider === 'gemini' ? 3200 : 950;
+      const minSpeechSamples = savedSttProvider === 'gemini' ? 16000 : 8000;
+      const newSamples = sttLiveState.utteranceSampleCount - sttLiveState.lastPartialSentSamples;
+      if (
+        !sttLiveState.inFlight &&
+        sttLiveState.speechSampleCount >= minSpeechSamples &&
+        newSamples >= 3200 &&
+        (now - sttLiveState.lastPartialSentAt >= partialIntervalMs)
+      ) {
+        const snapshot = window.SttLiveUtils.mergeFloat32Chunks(sttLiveState.utteranceChunks);
+        sttLiveState.lastPartialSentSamples = sttLiveState.utteranceSampleCount;
+        sttLiveState.lastPartialSentAt = now;
+        enqueueSttJob({
+          samples: snapshot,
+          isFinal: false,
+          utteranceId: sttLiveState.utteranceId,
+          epoch: sttLiveState.clearEpoch
+        });
+      }
+    }
+
+    async function toggleSttMic() {
+      if (sttLiveState.starting) return;
+      if (sttLiveState.enabled) {
+        await stopSttMic({ flushPending: true });
+      } else {
+        await startSttMic();
+      }
+    }
+
+    async function startSttMic() {
+      if (!navigator.mediaDevices?.getUserMedia) {
+        setSttBanner('Este navegador não oferece captura de áudio compatível. Use Chrome ou Edge em http://localhost:3000.', true);
+        return;
+      }
+      const AudioContextCtor = window.AudioContext || window.webkitAudioContext;
+      if (!AudioContextCtor) {
+        setSttBanner('Web Audio API não está disponível neste navegador.', true);
+        return;
+      }
+      if (micEnabled) {
+        await toggleNpcMic();
+      }
+
+      sttLiveState.starting = true;
+      sttLiveState.lastStatusNote = '';
+      setSttBanner('');
+      updateSttMicUiState();
+
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            channelCount: { ideal: 1 },
+            echoCancellation: { ideal: true },
+            noiseSuppression: { ideal: true },
+            autoGainControl: { ideal: true }
+          }
+        });
+        const audioContext = new AudioContextCtor();
+        await audioContext.resume();
+
+        const sourceNode = audioContext.createMediaStreamSource(stream);
+        const silentGainNode = audioContext.createGain();
+        silentGainNode.gain.value = 0;
+
+        let processorNode = null;
+        let workletBlobUrl = null;
+        if (typeof window.AudioWorkletNode === 'function' && audioContext.audioWorklet) {
+          try {
+            const blob = new Blob([STT_WORKLET_PROCESSOR_CODE], { type: 'application/javascript' });
+            workletBlobUrl = URL.createObjectURL(blob);
+            await audioContext.audioWorklet.addModule(workletBlobUrl);
+            processorNode = new AudioWorkletNode(audioContext, 'stt-capture-processor');
+            processorNode.port.onmessage = (ev) => {
+              if (ev.data) onSttRawPcmChunk(ev.data);
+            };
+          } catch (workletErr) {
+            if (workletBlobUrl) {
+              URL.revokeObjectURL(workletBlobUrl);
+              workletBlobUrl = null;
+            }
+            processorNode = null;
+          }
+        }
+        if (!processorNode) {
+          processorNode = audioContext.createScriptProcessor(2048, 1, 1);
+          processorNode.onaudioprocess = (ev) => {
+            const ch = ev.inputBuffer.getChannelData(0);
+            if (ch && ch.length) onSttRawPcmChunk(new Float32Array(ch));
+          };
+        }
+
+        sourceNode.connect(processorNode);
+        processorNode.connect(silentGainNode);
+        silentGainNode.connect(audioContext.destination);
+
+        sttLiveState.stream = stream;
+        sttLiveState.audioContext = audioContext;
+        sttLiveState.sourceNode = sourceNode;
+        sttLiveState.processorNode = processorNode;
+        sttLiveState.silentGainNode = silentGainNode;
+        sttLiveState.workletBlobUrl = workletBlobUrl;
+        sttLiveState.resampler = window.SttLiveUtils.createStreamResampler(audioContext.sampleRate, 16000);
+        sttLiveState.noiseFloor = 0.003;
+        sttLiveState.onsetStreak = 0;
+        sttLiveState.isSpeaking = false;
+        sttLiveState.lastVoiceAt = 0;
+        sttLiveState.speechSampleCount = 0;
+        sttLiveState.preRollChunks = [];
+        sttLiveState.preRollSamples = 0;
+        sttLiveState.utteranceChunks = [];
+        sttLiveState.utteranceSampleCount = 0;
+        sttLiveState.lastPartialSentSamples = 0;
+        sttLiveState.lastPartialSentAt = 0;
+        sttLiveState.meterLevel = 0;
+        sttLiveState.enabled = true;
+        sttLiveState.starting = false;
+
+        const audioTrack = stream.getAudioTracks()[0];
+        if (audioTrack) {
+          audioTrack.onended = () => {
+            if (sttLiveState.enabled) {
+              stopSttMic({ flushPending: false, isError: true, reason: 'O microfone foi desconectado ou perdeu permissão.' });
+            }
+          };
+        }
+
+        updateSttActiveMethodLabel();
+        updateSttMicUiState();
+        startSttMeterLoop();
+      } catch (err) {
+        sttLiveState.starting = false;
+        await stopSttMic({ flushPending: false, isError: true, reason: 'Não foi possível iniciar o microfone: ' + err.message });
+      }
+    }
+
+    async function stopSttMic(opts = {}) {
+      const { flushPending = true, isError = false, reason = '' } = opts;
+      const wasActive = sttLiveState.enabled;
+      sttLiveState.enabled = false;
+      sttLiveState.starting = false;
+
+      if (wasActive && flushPending && sttLiveState.isSpeaking) {
+        finalizeCurrentSttUtterance({ forceFinal: true });
+      } else {
+        sttLiveState.isSpeaking = false;
+        sttLiveState.onsetStreak = 0;
+        sttLiveState.utteranceChunks = [];
+        sttLiveState.utteranceSampleCount = 0;
+        sttLiveState.speechSampleCount = 0;
+      }
+      sttLiveState.preRollChunks = [];
+      sttLiveState.preRollSamples = 0;
+
+      if (sttLiveState.meterRaf) {
+        cancelAnimationFrame(sttLiveState.meterRaf);
+        sttLiveState.meterRaf = null;
+      }
+      sttLiveState.meterLevel = 0;
+
+      try { sttLiveState.sourceNode?.disconnect(); } catch (e) {}
+      try {
+        if (sttLiveState.processorNode) {
+          if (sttLiveState.processorNode.port) sttLiveState.processorNode.port.onmessage = null;
+          sttLiveState.processorNode.onaudioprocess = null;
+          sttLiveState.processorNode.disconnect();
+        }
+      } catch (e) {}
+      try { sttLiveState.silentGainNode?.disconnect(); } catch (e) {}
+      sttLiveState.sourceNode = null;
+      sttLiveState.processorNode = null;
+      sttLiveState.silentGainNode = null;
+
+      if (sttLiveState.workletBlobUrl) {
+        try { URL.revokeObjectURL(sttLiveState.workletBlobUrl); } catch (e) {}
+        sttLiveState.workletBlobUrl = null;
+      }
+      if (sttLiveState.stream) {
+        sttLiveState.stream.getTracks().forEach(t => {
+          t.onended = null;
+          t.stop();
+        });
+        sttLiveState.stream = null;
+      }
+      if (sttLiveState.audioContext && sttLiveState.audioContext.state !== 'closed') {
+        try { await sttLiveState.audioContext.close(); } catch (e) {}
+      }
+      sttLiveState.audioContext = null;
+      sttLiveState.resampler = null;
+
+      if (isError && reason) {
+        sttLiveState.lastStatusNote = 'Microfone interrompido';
+        setSttBanner(reason, true);
+      } else {
+        sttLiveState.lastStatusNote = reason || 'Microfone desligado';
+      }
+      updateSttMicUiState();
+    }
+
+    function clearSttTranscript() {
+      sttLiveState.clearEpoch += 1;
+      sttLiveState.committedText = '';
+      sttLiveState.livePartialText = '';
+      sttLiveState.partialUtteranceId = 0;
+      sttLiveState.lastCompletedPartialUtteranceId = 0;
+      sttLiveState.lastCompletedPartialSamples = 0;
+      sttLiveState.isSpeaking = false;
+      sttLiveState.onsetStreak = 0;
+      sttLiveState.utteranceChunks = [];
+      sttLiveState.utteranceSampleCount = 0;
+      sttLiveState.speechSampleCount = 0;
+      sttLiveState.preRollChunks = [];
+      sttLiveState.preRollSamples = 0;
+      sttLiveState.lastPartialSentSamples = 0;
+      sttLiveState.lastPartialSentAt = 0;
+      sttLiveState.lastStatusNote = sttLiveState.enabled ? 'Transcrição limpa. Ouvindo microfone...' : 'Microfone desligado';
+      setSttBanner('');
+      renderSttTranscriptTextarea();
+      updateSttMicUiState();
     }
 
     function updateProviderGroupsVisibility() {
@@ -208,19 +735,49 @@ let currentProvider = "gemini";
       updateProviderGroupsVisibility();
     }
 
-    async function loadConfig() {
+    function updateKeyStatusHints(data) {
+      const pairs = [
+        ['geminiKeyStatus', data?.hasGeminiKey || Boolean(data?.geminiKey), data?.geminiKey, 'Google Gemini'],
+        ['groqKeyStatus', data?.hasGroqKey || Boolean(data?.groqKey), data?.groqKey, 'Groq'],
+        ['openaiKeyStatus', data?.hasOpenaiKey || Boolean(data?.openaiKey), data?.openaiKey, 'OpenAI']
+      ];
+      for (const [elId, hasKey, masked, label] of pairs) {
+        const el = document.getElementById(elId);
+        if (!el) continue;
+        if (hasKey && masked) {
+          el.textContent = 'Chave ' + label + ' salva no servidor (' + masked + '). Deixe como está para manter ou cole outra para substituir.';
+          el.style.color = '#34d399';
+        } else {
+          el.textContent = 'Nenhuma chave ' + label + ' salva no servidor.';
+          el.style.color = '#94a3b8';
+        }
+      }
+    }
+
+    async function loadConfig(attempt = 0) {
+      if (configRetryTimer) {
+        clearTimeout(configRetryTimer);
+        configRetryTimer = null;
+      }
       try {
-        const res = await fetch('/api/config');
+        const res = await fetch('/api/config', { cache: 'no-store' });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
         const data = await res.json();
+        configLoaded = true;
         if (data.characterProvider) selectCharacterProvider(data.characterProvider);
         if (data.provider) selectProvider(data.provider);
         if (data.geminiKey) document.getElementById('geminiKey').value = data.geminiKey;
         if (data.geminiModel && document.getElementById('geminiModel')) document.getElementById('geminiModel').value = data.geminiModel;
         if (document.getElementById('sttProvider')) {
           const sttSelect = document.getElementById('sttProvider');
-          sttSelect.value = ['local', 'gemini', 'groq', 'openai'].includes(data.sttProvider) ? data.sttProvider : 'local';
+          savedSttProvider = ['local', 'gemini', 'groq', 'openai'].includes(data.sttProvider) ? data.sttProvider : 'local';
+          sttSelect.value = savedSttProvider;
         }
-        if (data.sttLocalUrl && document.getElementById('sttLocalUrl')) document.getElementById('sttLocalUrl').value = data.sttLocalUrl;
+        if (data.sttLocalUrl) {
+          savedSttLocalUrl = data.sttLocalUrl;
+          if (document.getElementById('sttLocalUrl')) document.getElementById('sttLocalUrl').value = data.sttLocalUrl;
+        }
+        updateSttActiveMethodLabel();
         if (data.groqKey) document.getElementById('groqKey').value = data.groqKey;
         if (data.ollamaUrl) document.getElementById('ollamaUrl').value = data.ollamaUrl;
         if (data.ollamaModel) document.getElementById('ollamaModel').value = data.ollamaModel;
@@ -236,6 +793,7 @@ let currentProvider = "gemini";
         await loadQwen3Devices(data.qwen3Gpu);
         if (data.openaiKey) document.getElementById('openaiKey').value = data.openaiKey;
         if (data.hfToken && document.getElementById('hfToken')) document.getElementById('hfToken').value = data.hfToken;
+        updateKeyStatusHints(data);
         const volEl = document.getElementById('voiceVolume');
         if (volEl && typeof data.voiceVolume === 'number') {
           const pct = Math.round(data.voiceVolume * 100);
@@ -245,6 +803,9 @@ let currentProvider = "gemini";
         }
       } catch (e) {
         console.error(e);
+        if (attempt < 15) {
+          configRetryTimer = setTimeout(() => loadConfig(attempt + 1), 1000);
+        }
       }
     }
 
@@ -376,6 +937,13 @@ let currentProvider = "gemini";
     }
 
     async function saveConfiguration() {
+      if (!configLoaded) {
+        await loadConfig();
+        if (!configLoaded) {
+          showAlert('Aguarde o servidor carregar a configuração atual antes de salvar.', true);
+          return;
+        }
+      }
       const volEl = document.getElementById('voiceVolume');
       const kokoroGpu = document.getElementById('kokoroGpu')?.value || 'cpu';
       const chatterboxGpu = document.getElementById('chatterboxGpu')?.value || 'auto';
@@ -419,6 +987,12 @@ let currentProvider = "gemini";
           body: JSON.stringify(payload)
         });
         const data = await res.json();
+        if (res.ok) {
+          savedSttProvider = payload.sttProvider;
+          savedSttLocalUrl = payload.sttLocalUrl;
+          updateSttActiveMethodLabel();
+          await loadConfig();
+        }
         showAlert(data.message || 'Configuração salva!', false);
         loadVoices(ttsProvider);
       } catch (e) {
@@ -1497,6 +2071,9 @@ let currentProvider = "gemini";
         showAlert('Este navegador não oferece captura de áudio compatível. Use Chrome ou Edge em http://localhost:3000.', true);
         return;
       }
+      if (sttLiveState.enabled) {
+        await stopSttMic({ flushPending: true });
+      }
       micEnabled = true;
       updateNpcMicButton();
       setNpcMicStatus('Solicitando acesso ao microfone…');
@@ -1615,23 +2192,7 @@ let currentProvider = "gemini";
         }
         mono[i] = sample / channels.length;
       }
-      const wav = new ArrayBuffer(44 + mono.length * 2);
-      const view = new DataView(wav);
-      const writeAscii = (offset, value) => { for (let i = 0; i < value.length; i++) view.setUint8(offset + i, value.charCodeAt(i)); };
-      writeAscii(0, 'RIFF'); view.setUint32(4, 36 + mono.length * 2, true);
-      writeAscii(8, 'WAVE'); writeAscii(12, 'fmt '); view.setUint32(16, 16, true);
-      view.setUint16(20, 1, true); view.setUint16(22, 1, true);
-      view.setUint32(24, targetRate, true); view.setUint32(28, targetRate * 2, true);
-      view.setUint16(32, 2, true); view.setUint16(34, 16, true);
-      writeAscii(36, 'data'); view.setUint32(40, mono.length * 2, true);
-      for (let i = 0; i < mono.length; i++) {
-        const sample = Math.max(-1, Math.min(1, mono[i]));
-        view.setInt16(44 + i * 2, sample < 0 ? sample * 32768 : sample * 32767, true);
-      }
-      let binary = '';
-      const bytes = new Uint8Array(wav);
-      for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
-      return btoa(binary);
+      return window.SttLiveUtils.encodePcmWavBase64(mono, targetRate);
     }
 
     function queueNpcAudioTranscription(blob, characterId, overlappedNpcPlayback) {
@@ -2317,6 +2878,12 @@ let currentProvider = "gemini";
         txt.textContent = 'Servidor Offline';
       }
     }
+
+    window.addEventListener('beforeunload', () => {
+      if (sttLiveState.enabled) {
+        stopSttMic({ flushPending: false });
+      }
+    });
 
     loadConfig();
     loadVoices();
