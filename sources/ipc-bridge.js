@@ -27,7 +27,8 @@ const { getRelationshipEnumsCatalog } = require("./domain/relationship-enums");
 const { Character } = require("./domain/Character");
 const { resolveVoiceTargetCharacter } = require("./domain/npc-routing");
 const { planLootWithLlm } = require("./loot-planner");
-const { attemptNpcConversation } = require("./domain/npc-social");
+const { attemptNpcConversation, normalizeNpcSocialConfig } = require("./domain/npc-social");
+const { playNpcSocialVoiceCommand } = require("./domain/npc-social-audio");
 const { enrichWorldTelemetry, summarizeWorldTelemetry } = require("./domain/world-telemetry");
 
 const IPC_REQ_NAME = "living_ai_request.json";
@@ -42,6 +43,8 @@ const IPC_HB_NAME = "living_heartbeat.json";
 const IPC_ROSTER_NAME = "living_npc_roster.json";
 const IPC_NPC_SOCIAL_REQ_NAME = "living_npc_social_request.json";
 const IPC_NPC_SOCIAL_RES_NAME = "living_npc_social_response.json";
+const IPC_NPC_SOCIAL_VOICE_REQ_NAME = "living_npc_social_voice_cmd.json";
+const IPC_NPC_SOCIAL_VOICE_RES_NAME = "living_npc_social_voice_status.json";
 const VAD_SILENCE_MS = 3000;
 const syncedEnumDirs = new Set();
 
@@ -291,6 +294,7 @@ let processingStartedAt = 0;
 let isProcessingLoot = false;
 let lootProcessingStartedAt = 0;
 let isProcessingSocial = false;
+let isProcessingSocialVoice = false;
 let socialPollStartedAt = 0;
 let socialPairCursor = 0;
 let socialAttemptCounter = 0;
@@ -325,6 +329,8 @@ function buildRosterPayload(characters) {
 
 function syncNpcRosterToIpc(characters) {
   const payloadObj = buildRosterPayload(characters);
+  const { npcSocial, llmActionSwitches } = getConfig();
+  payloadObj.legacyNpcSettings = { npcSocial, llmActionSwitches };
   const payload = toAsciiJson(payloadObj);
   const dirs = getCandidateIpcDirs(false);
   for (const dir of dirs) {
@@ -414,7 +420,26 @@ function resolveWorldContextForNpc(npcId, sourceData = null) {
 
 function getRuntimeWorldContextForNpc(npcId) {
   if (!isGameActive()) return null;
-  return resolveWorldContextForNpc(npcId, null);
+  const context = resolveWorldContextForNpc(npcId, null);
+  const switches = getModActionSwitches(latestHeartbeatData);
+  return switches ? { ...context, actionSwitches: switches } : context;
+}
+
+function getModActionSwitches(heartbeat) {
+  const switches = heartbeat?.npcSettings?.llmActionSwitches;
+  if (!switches || typeof switches !== "object" || Array.isArray(switches)) return null;
+  const allowedIds = ["CUT_TREES", "GATHER", "LOOT_HOUSE", "FISH", "EAT", "DRINK", "IDLE", "TREAT_INJURIES"];
+  const result = Object.fromEntries(allowedIds.filter((id) => typeof switches[id] === "boolean")
+    .map((id) => [id, switches[id]]));
+  if (result.TREAT_INJURIES === false) result.HEAL = false;
+  return result;
+}
+
+function getModSocialConfig(config, heartbeat = latestHeartbeatData) {
+  const social = heartbeat?.npcSettings?.npcSocial;
+  return social && typeof social === "object" && !Array.isArray(social)
+    ? { ...config, npcSocial: normalizeNpcSocialConfig(social) }
+    : config;
 }
 
 function resolvePlayerAudioEndedAt(rawTs, fallbackMs = Date.now()) {
@@ -490,7 +515,9 @@ async function runCharacterDialogueTurn({
   const storedMem = getMem(charEntity.id);
   const history = Array.isArray(storedMem.history) ? storedMem.history.slice(-12) : [];
   const facts = Array.isArray(storedMem.facts) ? storedMem.facts : [];
-  const resolvedWorldContext = worldContext || resolveWorldContextForNpc(charEntity.id);
+  const context = worldContext || resolveWorldContextForNpc(charEntity.id);
+  const switches = getModActionSwitches(deps?.heartbeat || latestHeartbeatData);
+  const resolvedWorldContext = switches ? { ...context, actionSwitches: switches } : context;
 
   const dialogueText = String(playerText || "");
   logFn(
@@ -1245,11 +1272,13 @@ async function checkNpcSocialConversations(deps = null) {
   const target = reverse ? pair.first : pair.second;
   const zombies = telemetry.zombies && typeof telemetry.zombies === "object" ? telemetry.zombies : {};
   const nearbyThreat = Number(zombies.pursuing) > 0;
+  const baseConfig = getCfg();
+  const config = getModSocialConfig(baseConfig, heartbeat);
 
   isProcessingSocial = true;
   try {
     const result = await attempt({
-      config: getCfg(),
+      config,
       characters: list,
       initiator,
       target,
@@ -1257,7 +1286,11 @@ async function checkNpcSocialConversations(deps = null) {
         inRange: true,
         nearbyThreat,
         playerInCombat: false,
-        worldSummary: summarizeWorldTelemetry(telemetry)
+        gameTime: String(heartbeat?.gameTime || ""),
+        worldSummary: summarizeWorldTelemetry(telemetry),
+        intervalKey: config !== baseConfig
+          ? [config.npcSocial.minIntervalMinutes, config.npcSocial.maxIntervalMinutes].join(":")
+          : null
       },
       saveCharacters: saveChars,
       log: logFn,
@@ -1341,7 +1374,7 @@ async function checkForcedNpcSocialConversation(deps = null) {
     const nearbyThreat = Number(zombies.pursuing) > 0;
     isProcessingSocial = true;
     const result = await attempt({
-      config: getCfg(),
+      config: getModSocialConfig(getCfg(), heartbeat),
       characters: list,
       initiator,
       target,
@@ -1382,6 +1415,61 @@ async function checkForcedNpcSocialConversation(deps = null) {
   }
 }
 
+async function checkNpcSocialVoiceCommands(deps = null) {
+  if (isProcessingSocialVoice) return null;
+  const d = deps && typeof deps === "object" ? deps : null;
+  const findPending = d?.findPendingIpcFile || findPendingIpcFile;
+  const pending = findPending(IPC_NPC_SOCIAL_VOICE_REQ_NAME);
+  if (!pending) return null;
+
+  const readFile = d?.safeReadFileSync || safeReadFileSync;
+  const writeFile = d?.safeWriteFileSync || safeWriteFileSync;
+  const loadChars = d?.loadGeneratedCharacters || loadGeneratedCharacters;
+  const getCfg = d?.getConfig || getConfig;
+  const speak = d?.speakElenaReply || speakElenaReply;
+  const logFn = d?.addLog || addLog;
+  const now = d?.now || Date.now;
+  let command = null;
+  try {
+    const raw = String(readFile(pending.filePath) || "").trim();
+    if (!raw) return null;
+    writeFile(pending.filePath, "");
+    command = JSON.parse(raw);
+  } catch (error) {
+    logFn("ERRO", `Comando de áudio NPC-NPC inválido: ${sanitizeForPzFont(error?.message || error)}`);
+    return { ok: false, error: error?.message || String(error) };
+  }
+
+  isProcessingSocialVoice = true;
+  const statusPath = path.join(pending.dir || activeIpcDir, IPC_NPC_SOCIAL_VOICE_RES_NAME);
+  const publishStatus = (status) => writeFile(statusPath, toAsciiJson(status));
+  try {
+    return await playNpcSocialVoiceCommand({
+      command,
+      config: getModSocialConfig(getCfg(), d?.heartbeat || latestHeartbeatData),
+      characters: loadChars(),
+      speak,
+      publishStatus,
+      wait: d?.wait || ((ms) => new Promise((resolve) => setTimeout(resolve, ms))),
+      log: logFn
+    });
+  } catch (error) {
+    const status = {
+      id: String(command?.id || ""),
+      conversationId: String(command?.conversationId || ""),
+      turnIndex: Math.max(0, Math.floor(Number(command?.turnIndex) || 0)),
+      status: "error",
+      error: sanitizeForPzFont(error?.message || error),
+      ts: now()
+    };
+    publishStatus(status);
+    logFn("ERRO", `[NPC-NPC] Falha no TTS: ${status.error}`);
+    return { ok: false, error: status.error };
+  } finally {
+    isProcessingSocialVoice = false;
+  }
+}
+
 function startIpcPolling() {
   if (ipcPollingStarted) return;
   ipcPollingStarted = true;
@@ -1393,6 +1481,7 @@ function startIpcPolling() {
   setInterval(checkZomboidRequests, 200);
   setInterval(checkLootRequestsFromGame, 200);
   setInterval(checkForcedNpcSocialConversation, 200);
+  setInterval(checkNpcSocialVoiceCommands, 100);
   setInterval(checkNpcSocialConversations, 1000);
 }
 
@@ -1405,6 +1494,7 @@ function getIpcStatus() {
     isProcessing,
     isProcessingLoot,
     isProcessingSocial,
+    isProcessingSocialVoice,
     vadActive: audioIO.isVadActive,
     nearestNpc: latestHeartbeatData?.nearestNpc || null
   };
@@ -1419,6 +1509,7 @@ module.exports = {
   checkZomboidRequests,
   checkLootRequestsFromGame,
   checkForcedNpcSocialConversation,
+  checkNpcSocialVoiceCommands,
   checkNpcSocialConversations,
   buildNpcSocialCandidates,
   buildRelationshipEnumsPayload,
@@ -1427,6 +1518,7 @@ module.exports = {
   syncNpcRosterToIpc,
   resolveWorldContextForNpc,
   getRuntimeWorldContextForNpc,
+  getModSocialConfig,
   resolvePlayerAudioEndedAt,
   computeResponseLatencyMs,
   runCharacterDialogueTurn,

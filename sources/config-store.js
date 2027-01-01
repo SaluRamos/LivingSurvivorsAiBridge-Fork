@@ -61,7 +61,11 @@ let config = {
     minIntervalMinutes: 8,
     maxIntervalMinutes: 20,
     chancePerAttempt: 0.35,
-    maxRounds: 3
+    maxRounds: 3,
+    timeWindowEnabled: false,
+    startHour: 7,
+    endHour: 22,
+    pauseBetweenTurnsSeconds: 0.5
   },
   port: 3000
 };

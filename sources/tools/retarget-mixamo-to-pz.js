@@ -48,6 +48,8 @@ Usage
 
 Options
   --source-clip <name>  Select an FBX clip by name. Defaults to the first clip.
+  --append-input <path> Append another FBX clip to the same output animation (repeatable).
+  --dance-set <name>    Write a dedicated ALife dance AnimSet for this clip and bump type.
   --pz-root <path>      Project Zomboid install. Default is PZ_ROOT or the Steam path.
   --mod-root <path>     Local mod root. Default is PZ_MOD_ROOT or the user's fork.
   --output <path>       Override the output .x file path.
@@ -75,6 +77,8 @@ function parseArguments(argv) {
     modRoot: DEFAULT_MOD_ROOT,
     fps: DEFAULT_FPS,
     dance: false,
+    appendInputs: [],
+    danceSet: null,
     force: false,
     help: false
   };
@@ -88,6 +92,20 @@ function parseArguments(argv) {
     }
     if (argument === '--dance') {
       options.dance = true;
+      continue;
+    }
+    if (argument === '--append-input') {
+      const value = argv[index + 1];
+      if (!value || value.startsWith('--')) throw new Error('--append-input requires a value');
+      options.appendInputs.push(value);
+      index += 1;
+      continue;
+    }
+    if (argument === '--dance-set') {
+      const value = argv[index + 1];
+      if (!value || value.startsWith('--')) throw new Error('--dance-set requires a value');
+      options.danceSet = normalizeClipName(value);
+      index += 1;
       continue;
     }
     if (argument === '--force') {
@@ -245,7 +263,8 @@ async function retarget(options) {
   const modRoot = path.resolve(options.modRoot);
   const targetModelPath = path.join(pzRoot, 'media', 'models_X', 'Skinned', 'MaleBody.x');
   const outputPath = path.resolve(options.output || path.join(modRoot, '42', 'media', 'anims_X', 'Bob', `${options.clipName}.x`));
-  const danceAnimSetPath = path.join(modRoot, '42', 'media', 'AnimSets', 'zombie', 'bumped', 'alife_dance.xml');
+  const danceAnimSetPath = path.join(modRoot, '42', 'media', 'AnimSets', 'zombie', 'bumped',
+    options.danceSet ? `alife_${options.danceSet.replace(/^ALife/i, '').toLowerCase()}.xml` : 'alife_dance.xml');
 
   for (const [label, filePath] of [['FBX', inputPath], ['PZ MaleBody.x', targetModelPath]]) {
     if (!fs.existsSync(filePath)) throw new Error(`${label} file not found: ${filePath}`);
@@ -254,30 +273,42 @@ async function retarget(options) {
     throw new Error(`Output already exists. Use --force to replace it: ${outputPath}`);
   }
 
-  const [source, targetLoaded] = await Promise.all([
-    loadMixamoFbx(inputPath, options.sourceClip),
+  const [sources, targetLoaded] = await Promise.all([
+    Promise.all([inputPath, ...options.appendInputs.map((file) => path.resolve(file))]
+      .map((file, index) => loadMixamoFbx(file, index === 0 ? options.sourceClip : undefined))),
     loadXModel(fs.readFileSync(targetModelPath, 'utf8'))
   ]);
   const targetResult = targetLoaded.result;
   const targetMesh = (targetResult.models || []).find((model) => model.isSkinnedMesh && model.skeleton);
   if (!targetMesh) throw new Error('Could not read the PZ Human skeleton from MaleBody.x');
 
-  const sourceBoneNames = new Set(source.sourceMesh.skeleton.bones.map((bone) => bone.name));
-  const missingSourceBones = Object.values(MIXAMO_TO_PZ_BONES).filter((name) => !sourceBoneNames.has(name));
-  if (missingSourceBones.length) {
-    throw new Error(`FBX is missing expected Mixamo bones: ${missingSourceBones.join(', ')}`);
-  }
-
   targetMesh.skeleton.pose();
   targetMesh.updateMatrixWorld(true);
-  const frameCount = Math.round(source.sourceClip.duration * options.fps);
-  if (frameCount < 2) throw new Error('The source animation is too short to retarget');
-
   const referencePath = path.join(pzRoot, 'media', 'anims_X', 'Bob', 'Bob_Idle_Bag.x');
   const reference = await loadXModel(fs.readFileSync(referencePath, 'utf8'));
   const { sampleHuman } = require('./sample-human');
-  const retargetedClip = sampleHuman(targetMesh, source, MIXAMO_TO_PZ_BONES,
-    reference.result.animations[0], frameCount, options.fps);
+  const retargetedClips = [];
+  for (const source of sources) {
+    const sourceBoneNames = new Set(source.sourceMesh.skeleton.bones.map((bone) => bone.name));
+    const missingSourceBones = Object.values(MIXAMO_TO_PZ_BONES).filter((name) => !sourceBoneNames.has(name));
+    if (missingSourceBones.length) throw new Error(`FBX is missing expected Mixamo bones: ${missingSourceBones.join(', ')}`);
+    const frameCount = Math.round(source.sourceClip.duration * options.fps);
+    if (frameCount < 2) throw new Error('The source animation is too short to retarget');
+    retargetedClips.push({
+      source,
+      frameCount,
+      clip: sampleHuman(targetMesh, source, MIXAMO_TO_PZ_BONES, reference.result.animations[0], frameCount, options.fps)
+    });
+  }
+  const frameCount = retargetedClips.reduce((sum, item) => sum + item.frameCount, 0);
+  const trackNames = retargetedClips[0].clip.tracks.map((track) => track.name);
+  const retargetedClip = { tracks: trackNames.map((name) => ({
+    name,
+    values: new Float32Array(retargetedClips.flatMap((item) => {
+      const track = item.clip.tracks.find((entry) => entry.name === name);
+      return track ? Array.from(track.values) : [];
+    }))
+  })) };
   const animationSet = createAnimationSet(options.clipName, targetMesh.skeleton.bones, retargetedClip, frameCount);
   const modelPrefix = setAnimationTicksPerSecond(
     removeExistingAnimationSets(fs.readFileSync(targetModelPath, 'utf8')),
@@ -298,12 +329,20 @@ async function retarget(options) {
   }
 
   let updatedDanceXml = null;
-  if (options.dance) {
-    if (!fs.existsSync(danceAnimSetPath)) throw new Error(`Dance AnimSet not found: ${danceAnimSetPath}`);
-    const xml = fs.readFileSync(danceAnimSetPath, 'utf8');
+  if (options.dance || options.danceSet) {
+    if (!fs.existsSync(danceAnimSetPath) && !options.danceSet) throw new Error(`Dance AnimSet not found: ${danceAnimSetPath}`);
+    const template = options.danceSet
+      ? fs.readFileSync(path.join(modRoot, '42', 'media', 'AnimSets', 'zombie', 'bumped', 'alife_dance.xml'), 'utf8')
+      : fs.readFileSync(danceAnimSetPath, 'utf8');
+    const bumpName = options.danceSet ? options.danceSet : null;
+    let xml = template;
     const animationNamePattern = /(<m_AnimName>)[^<]*(<\/m_AnimName>)/;
     if (!animationNamePattern.test(xml)) throw new Error(`No m_AnimName field found in ${danceAnimSetPath}`);
     updatedDanceXml = xml.replace(animationNamePattern, `$1${options.clipName}$2`);
+    if (bumpName) {
+      updatedDanceXml = updatedDanceXml.replace(/<m_Name>[^<]*<\/m_Name>/, `<m_Name>${bumpName}</m_Name>`)
+        .replace(/<m_Value>[^<]*<\/m_Value>/, `<m_Value>${bumpName}</m_Value>`);
+    }
   }
 
   fs.mkdirSync(path.dirname(outputPath), { recursive: true });
@@ -312,12 +351,12 @@ async function retarget(options) {
 
   return {
     inputPath,
-    sourceClip: source.sourceClip.name || '(unnamed)',
+    sourceClip: sources.map((source) => source.sourceClip.name || '(unnamed)').join(' + '),
     targetBones: targetMesh.skeleton.bones.length - 1,
     outputPath,
     durationSeconds: parsedClip.duration,
     trackCount: parsedClip.tracks.length,
-    danceAnimSetPath: options.dance ? danceAnimSetPath : null
+    danceAnimSetPath: (options.dance || options.danceSet) ? danceAnimSetPath : null
   };
 }
 
@@ -332,7 +371,7 @@ async function main(argv = process.argv.slice(2)) {
   process.stdout.write(`PZ Human bones: ${result.targetBones}\n`);
   process.stdout.write(`Clip: ${result.durationSeconds.toFixed(3)}s, ${result.trackCount} tracks\n`);
   process.stdout.write(`Output: ${result.outputPath}\n`);
-  if (result.danceAnimSetPath) process.stdout.write(`ALifeDance linked in: ${result.danceAnimSetPath}\n`);
+  if (result.danceAnimSetPath) process.stdout.write(`Dance AnimSet linked in: ${result.danceAnimSetPath}\n`);
 }
 
 if (require.main === module) {

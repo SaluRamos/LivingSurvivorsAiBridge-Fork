@@ -229,6 +229,7 @@ test("npc-initiated player dialogue creates no fake player transcript or user-hi
     romance: 0
   };
   let generatedOptions = null;
+  let generatedContext = null;
   let updatedMemory = null;
   try {
     const response = await runCharacterDialogueTurn({
@@ -239,7 +240,8 @@ test("npc-initiated player dialogue creates no fake player transcript or user-hi
       resDir: tmpDir,
       voiceReplyEnabled: false,
       deps: {
-        getConfig: () => ({ provider: "gemini", ttsProvider: "sapi" }),
+        getConfig: () => ({ provider: "gemini", ttsProvider: "sapi", llmActionSwitches: { EAT: true } }),
+        heartbeat: { npcSettings: { llmActionSwitches: { EAT: false, TREAT_INJURIES: false } } },
         loadGeneratedCharacters: () => [{ ...npc }],
         saveGeneratedCharacters: () => {},
         syncNpcRosterToIpc: () => {},
@@ -248,6 +250,7 @@ test("npc-initiated player dialogue creates no fake player transcript or user-hi
           updatedMemory = updater({ history: [], facts: [] });
         },
         generateCharacterChatReply: async (...args) => {
+          generatedContext = args[5];
           generatedOptions = args[6];
           return {
             reply: "Sabe, eu estava pensando em como proteger melhor a cozinha.",
@@ -262,6 +265,7 @@ test("npc-initiated player dialogue creates no fake player transcript or user-hi
     });
 
     assert.deepEqual(generatedOptions, { npcInitiated: true });
+    assert.deepEqual(generatedContext.actionSwitches, { EAT: false, TREAT_INJURIES: false, HEAL: false });
     assert.equal(response.npcInitiated, true);
     assert.equal(response.playerTranscript, "");
     assert.equal(updatedMemory.history.length, 1);

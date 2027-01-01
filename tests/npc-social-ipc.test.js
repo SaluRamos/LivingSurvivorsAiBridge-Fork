@@ -1,7 +1,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 
-const { buildNpcSocialCandidates, checkNpcSocialConversations, checkForcedNpcSocialConversation } = require("../sources/ipc-bridge");
+const { buildNpcSocialCandidates, checkNpcSocialConversations, checkForcedNpcSocialConversation, checkNpcSocialVoiceCommands } = require("../sources/ipc-bridge");
 
 const makeCharacters = () => [
   { id: "npc-a", uuid: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", fullname: "Ana", age: 28, relationships: [], npcSocial: {} },
@@ -38,6 +38,7 @@ test("IPC social scheduler writes bounded conversation response for nearby UUID-
     isGameActive: () => true,
     activeIpcDir: "C:\\tmp",
     heartbeat: {
+      npcSettings: { npcSocial: { minIntervalMinutes: 2, maxIntervalMinutes: 5, chancePerAttempt: 0.75 } },
       worldTelemetry: {
         observerNpcId: "npc-a",
         center: { x: 10, y: 10, z: 0 },
@@ -48,7 +49,7 @@ test("IPC social scheduler writes bounded conversation response for nearby UUID-
     loadGeneratedCharacters: () => characters,
     saveGeneratedCharacters: () => {},
     syncNpcRosterToIpc: () => {},
-    getConfig: () => ({ npcSocial: { enabled: true } }),
+    getConfig: () => ({ npcSocial: { enabled: false, minIntervalMinutes: 8 } }),
     attemptNpcConversation: async (opts) => {
       attempted = opts;
       return { ok: true, started: true, conversation };
@@ -59,6 +60,9 @@ test("IPC social scheduler writes bounded conversation response for nearby UUID-
 
   assert.equal(attempted.initiator.uuid, characters[0].uuid);
   assert.equal(attempted.target.uuid, characters[1].uuid);
+  assert.equal(attempted.config.npcSocial.enabled, true);
+  assert.equal(attempted.config.npcSocial.chancePerAttempt, 0.75);
+  assert.equal(attempted.context.intervalKey, "2:5");
   assert.equal(result.id, conversation.id);
   assert.equal(files.length, 1);
   assert.match(files[0].filePath, /living_npc_social_response\.json$/);
@@ -118,4 +122,34 @@ test("IPC forced conversation validates a nearby pair and writes the selected co
   assert.match(files[1].filePath, /living_npc_social_response\.json$/);
   const writtenResponse = JSON.parse(files[1].text);
   assert.equal(writtenResponse.conversation.turns[0].text, "Você também ouviu aquele barulho?");
+});
+
+test("IPC NPC social voice command writes status transitions after the selected speaker audio finishes", async () => {
+  const character = { id: "npc-a", uuid: "uuid-a", fullname: "Ana" };
+  const writes = [];
+  const command = {
+    id: "conversation-a_1_1000",
+    conversationId: "conversation-a",
+    turnIndex: 1,
+    command: "SPEAK",
+    speakerId: "npc-a",
+    text: "O abrigo está seguro.",
+    mood: "CALM"
+  };
+  const result = await checkNpcSocialVoiceCommands({
+    findPendingIpcFile: () => ({ filePath: "C:\\tmp\\living_npc_social_voice_cmd.json", dir: "C:\\tmp" }),
+    safeReadFileSync: () => JSON.stringify(command),
+    safeWriteFileSync: (filePath, content) => writes.push({ filePath, content }),
+    loadGeneratedCharacters: () => [character],
+    getConfig: () => ({ npcSocial: { pauseBetweenTurnsSeconds: 0 } }),
+    speakElenaReply: async () => ({ ok: true, durationSec: 0.8, playbackStarted: Promise.resolve() }),
+    wait: async () => {},
+    addLog: () => {}
+  });
+
+  assert.equal(result.ok, true);
+  assert.match(writes[0].filePath, /living_npc_social_voice_cmd\.json$/);
+  const statuses = writes.slice(1).map((entry) => JSON.parse(entry.content).status);
+  assert.deepEqual(statuses, ["started", "finished"]);
+  assert.ok(writes.slice(1).every((entry) => /living_npc_social_voice_status\.json$/.test(entry.filePath)));
 });

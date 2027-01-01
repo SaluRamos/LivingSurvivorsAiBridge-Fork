@@ -164,33 +164,6 @@
         </div>
       </div>
 
-      <div class="form-group" style="margin-top:14px; padding-top:14px; border-top:1px solid rgba(255,255,255,0.08);">
-        <label style="margin-bottom:8px; color:#cbd5e1;">Ações que a LLM pode controlar:</label>
-        <small style="display:block; margin:0 0 10px; color:#94a3b8;">As opções marcadas são enviadas no prompt. A LLM pode ligar ou desligar cada atividade durante uma resposta.</small>
-        <div style="display:grid; grid-template-columns:repeat(auto-fit,minmax(190px,1fr)); gap:8px 14px;">
-          <label style="display:flex;align-items:center;gap:8px;margin:0;"><input type="checkbox" id="llmActionCutTrees" checked> Cortar árvores</label>
-          <label style="display:flex;align-items:center;gap:8px;margin:0;"><input type="checkbox" id="llmActionGather" checked> Coletar recursos</label>
-          <label style="display:flex;align-items:center;gap:8px;margin:0;"><input type="checkbox" id="llmActionLootHouse" checked> Lotear residências</label>
-          <label style="display:flex;align-items:center;gap:8px;margin:0;"><input type="checkbox" id="llmActionFish" checked> Pescar</label>
-          <label style="display:flex;align-items:center;gap:8px;margin:0;"><input type="checkbox" id="llmActionEat" checked> Comer</label>
-          <label style="display:flex;align-items:center;gap:8px;margin:0;"><input type="checkbox" id="llmActionDrink" checked> Beber de lata/garrafa</label>
-          <label style="display:flex;align-items:center;gap:8px;margin:0;"><input type="checkbox" id="llmActionIdle" checked> Ficar sem fazer nada</label>
-          <label style="display:flex;align-items:center;gap:8px;margin:0;"><input type="checkbox" id="llmActionTreatInjuries" checked> Tratar ferimentos</label>
-        </div>
-      </div>
-
-      <div class="form-group" style="margin-top:14px; padding-top:14px; border-top:1px solid rgba(255,255,255,0.08);">
-        <label style="margin-bottom:8px; color:#cbd5e1;">Conversas espontâneas entre NPCs:</label>
-        <label style="display:flex;align-items:center;gap:8px;margin:0 0 10px;"><input type="checkbox" id="npcSocialEnabled" checked> Permitir conversas automáticas entre NPCs próximos</label>
-        <div style="display:grid; grid-template-columns:repeat(auto-fit,minmax(130px,1fr)); gap:10px;">
-          <div><label for="npcSocialMinInterval">Intervalo mínimo (min):</label><input type="number" id="npcSocialMinInterval" min="1" max="1440" step="1" value="8"></div>
-          <div><label for="npcSocialMaxInterval">Intervalo máximo (min):</label><input type="number" id="npcSocialMaxInterval" min="1" max="1440" step="1" value="20"></div>
-          <div><label for="npcSocialChance">Chance por tentativa (%):</label><input type="number" id="npcSocialChance" min="0" max="100" step="1" value="35"></div>
-          <div><label for="npcSocialMaxRounds">Máximo de intercâmbios:</label><input type="number" id="npcSocialMaxRounds" min="1" max="4" step="1" value="3"></div>
-        </div>
-        <small style="display:block;margin-top:6px;color:#94a3b8;">Cada intercâmbio contém duas falas. Uma chamada LLM separada decide se a conversa continua, respeitando o limite configurado.</small>
-      </div>
-
       <!-- Seletor de Motor TTS e GPU -->
       <div class="form-group" style="margin-top: 14px; padding-top: 14px; border-top: 1px solid rgba(255,255,255,0.08);">
         <label for="ttsProviderSelect">Motor de Voz (TTS):</label>

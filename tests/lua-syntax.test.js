@@ -176,7 +176,7 @@ test("all LivingSurvivorsAI-Fork Lua string literals are ASCII-safe for Kahlua U
   );
 });
 
-test("LivingNpcDetailsUI scrollable tickboxes attach parent and disable keepOnScreen before addOption", (t) => {
+test("LivingNpcDetailsUI uses the native scrolling list for information controls", (t) => {
   const detailsUiPath = path.join(FORK_LUA_DIR, "client", "LivingNpcDetailsUI.lua");
   if (!fs.existsSync(detailsUiPath)) {
     t.skip(`LivingNpcDetailsUI.lua not found: ${detailsUiPath}`);
@@ -191,8 +191,13 @@ test("LivingNpcDetailsUI scrollable tickboxes attach parent and disable keepOnSc
   );
   assert.match(
     source,
-    /local function addInfo\(widget\)[\s\S]*?widget\.keepOnScreen = false[\s\S]*?self:addChild\(widget\)/,
-    "addInfo(widget) must disable widget.keepOnScreen before addChild"
+    /local function addInfo\(widget\)[\s\S]*?widget\.keepOnScreen = false[\s\S]*?self\.infoScrollList:addChild\(widget\)/,
+    "addInfo(widget) must disable keepOnScreen and parent controls to the native list"
+  );
+  assert.match(
+    source,
+    /self\.infoScrollList\s*=\s*ISScrollingListBox:new[\s\S]*?self\.infoScrollList\.useStencilForChildren\s*=\s*true/,
+    "information content must use the native list and clip its child controls"
   );
 
   const lines = source.split(/\r?\n/);

@@ -168,6 +168,23 @@ test("forced NPC conversation bypasses auto settings and chance while keeping sa
   assert.equal(blocked.reason, "unsafe_context");
 });
 
+test("automatic NPC conversations do not depend on the in-game clock", async () => {
+  const initiator = Character.create({ id: "window-a", fullname: "Lia", age: 27 });
+  const target = Character.create({ id: "window-b", fullname: "Rui", age: 30 });
+  let starts = 0;
+  const result = await attemptNpcConversation({
+    config: { npcSocial: { enabled: true } },
+    characters: [initiator, target],
+    initiator,
+    target,
+    context: { gameTime: "23:15" },
+    force: true,
+    generateConversation: async () => { starts += 1; return { id: "late", turns: [] }; }
+  });
+  assert.equal(result.started, true);
+  assert.equal(starts, 1);
+});
+
 test("social exchange and continuation use the selected LLM adapter with strict JSON responses", async () => {
   const originalFetch = global.fetch;
   const requests = [];

@@ -10,6 +10,11 @@ const upright = new Quaternion().setFromAxisAngle(new Vector3(1, 0, 0), Math.PI 
 // The X body is Y-up in bind space. Native clips put the hip translation on
 // Bip01 and have valid transforms for unweighted helpers missing from skin data.
 function sampleHuman(target, source, names, reference, frames, fps) {
+  // Each source FBX is sampled into the same target rig when clips are merged.
+  // Restore the target bind pose so a previous segment cannot become the next
+  // segment's retargeting reference.
+  target.skeleton.pose();
+  target.updateMatrixWorld(true);
   const bones = target.skeleton.bones;
   const root = target.skeleton.getBoneByName('Bip01');
   const hips = source.sourceMesh.skeleton.getBoneByName(names.Bip01_Pelvis);

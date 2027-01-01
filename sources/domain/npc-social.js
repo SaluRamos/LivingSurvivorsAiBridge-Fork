@@ -12,7 +12,8 @@ const DEFAULT_NPC_SOCIAL_CONFIG = Object.freeze({
   minIntervalMinutes: 8,
   maxIntervalMinutes: 20,
   chancePerAttempt: 0.35,
-  maxRounds: 3
+  maxRounds: 3,
+  pauseBetweenTurnsSeconds: 0.5
 });
 
 function normalizeNpcSocialConfig(input = {}) {
@@ -23,7 +24,8 @@ function normalizeNpcSocialConfig(input = {}) {
     minIntervalMinutes,
     maxIntervalMinutes,
     chancePerAttempt: clampNumber(input.chancePerAttempt, DEFAULT_NPC_SOCIAL_CONFIG.chancePerAttempt, 0, 1),
-    maxRounds: Math.round(clampNumber(input.maxRounds, DEFAULT_NPC_SOCIAL_CONFIG.maxRounds, 1, 4))
+    maxRounds: Math.round(clampNumber(input.maxRounds, DEFAULT_NPC_SOCIAL_CONFIG.maxRounds, 1, 4)),
+    pauseBetweenTurnsSeconds: Math.round(clampNumber(input.pauseBetweenTurnsSeconds, DEFAULT_NPC_SOCIAL_CONFIG.pauseBetweenTurnsSeconds, 0, 5) * 10) / 10
   };
 }
 
@@ -259,12 +261,13 @@ async function attemptNpcConversation({
   }
 
   const socialState = initiator.npcSocial && typeof initiator.npcSocial === "object" ? initiator.npcSocial : {};
+  const intervalKey = context.intervalKey || null;
   let nextAttemptAt = forced
     ? (settings.enabled ? scheduleNextAttempt(settings, now, random) : 0)
     : (Number(socialState.nextAttemptAt) || 0);
-  if (!forced && !nextAttemptAt) {
+  if (!forced && (!nextAttemptAt || (intervalKey && socialState.intervalKey !== intervalKey))) {
     nextAttemptAt = scheduleNextAttempt(settings, now, random);
-    initiator.npcSocial = { ...socialState, nextAttemptAt };
+    initiator.npcSocial = { ...socialState, intervalKey, nextAttemptAt };
     await saveCharacters(characters);
     return { ok: true, started: false, reason: "scheduled", nextAttemptAt };
   }

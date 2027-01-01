@@ -182,3 +182,11 @@ Ao investigar APIs do Project Zomboid Build 42, assinaturas Java expostas ao Lua
   - Nunca editar arquivos dentro de `D:\pz_decompield` ou `G:\Steam\steamapps\common\ProjectZomboid` a partir de tarefas deste projeto.
   - Não assumir comportamento apenas por assinatura ou nota marcada como `Assinatura inventariada`, `Leitura inicial`, `Parcial` ou `Pendente` em `analysis/` — sempre abrir o `.java` correspondente em `decompiled/game/zombie/` para confirmar argumentos, retorno, validações e lado (`client`/`server`/`shared`).
   - Busca rápida sugerida: `rg -n "<ClasseOuMetodo>" D:\pz_decompield\analysis D:\pz_decompield\decompiled\game\zombie`.
+
+### 12. Animações Mixamo para o Project Zomboid
+- Para adicionar ou substituir animações humanoides provenientes do Mixamo, usar obrigatoriamente o conversor `sources/tools/retarget-mixamo-to-pz.js`. Ele retargeta os FBX para o esqueleto `Human` de Build 42 e grava `.x` em `LivingSurvivorsAI-Fork/42/media/anims_X/Bob/`.
+- Exemplo de conversão e registro de uma dança, executado na raiz do Bridge:
+  `node sources/tools/retarget-mixamo-to-pz.js "C:\Users\SaluC\Downloads\Dance.fbx" Living_Dance --dance-set ALifeDance --force`
+- O argumento `--dance-set <BumpType>` cria/atualiza o AnimSet `alife_<nome-sem-o-prefixo-ALife>.xml` com o `m_AnimName` correspondente e o bump type informado. Para sequências compostas por mais de um FBX, passar `--append-input "<outro-arquivo.fbx>"` uma vez por trecho. O conversor junta os trechos em um único clip `.x`, adequado para animações divididas em partes.
+- Mudanças em animações do mod devem ligar o bump type ao XML correspondente em `42/media/AnimSets/zombie/bumped/` e selecionar o bump type no Lua. Não editar os assets originais do jogo.
+- Ao investigar o comportamento e as APIs de animação, `AnimSets`, rigs, eventos ou chamadas Lua, consultar `D:\pz_decompield` e, quando necessário, confirmar o código nos arquivos Java descompilados. A referência é somente leitura. Para padrões oficiais de Lua/assets, usar também `G:\Steam\steamapps\common\ProjectZomboid\media\`, igualmente somente leitura.

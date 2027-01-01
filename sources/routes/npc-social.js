@@ -1,10 +1,7 @@
-const {
-  DEFAULT_NPC_SOCIAL_CONFIG,
-  normalizeNpcSocialConfig,
-  attemptNpcConversation
-} = require("../domain/npc-social");
+const { attemptNpcConversation } = require("../domain/npc-social");
 const { getTrustLevelInfo, getFriendshipLevelInfo, getRomanceLevelInfo } = require("../relationships");
-const { getConfig, saveConfig, loadGeneratedCharacters, saveGeneratedCharacters, addLog } = require("../config-store");
+const { getConfig, loadGeneratedCharacters, saveGeneratedCharacters, addLog } = require("../config-store");
+const { getModSocialConfig, isGameActive } = require("../ipc-bridge");
 
 const JSON_HEADERS = { "Content-Type": "application/json; charset=utf-8" };
 
@@ -25,10 +22,6 @@ async function readJsonBody(req) {
   return payload;
 }
 
-function getSocialSettings(config) {
-  return normalizeNpcSocialConfig(config.npcSocial || DEFAULT_NPC_SOCIAL_CONFIG);
-}
-
 function findByUuid(characters, uuid) {
   const clean = String(uuid || "").trim().toLowerCase();
   if (!clean) return null;
@@ -36,24 +29,6 @@ function findByUuid(characters, uuid) {
 }
 
 module.exports = async function handleNpcSocialRoutes(req, res, url) {
-  if (url.pathname === "/api/npc-social/config" && req.method === "GET") {
-    const settings = getSocialSettings(getConfig());
-    sendJson(res, 200, { ok: true, settings });
-    return true;
-  }
-
-  if (url.pathname === "/api/npc-social/config" && req.method === "POST") {
-    try {
-      const payload = await readJsonBody(req);
-      const settings = normalizeNpcSocialConfig({ ...getSocialSettings(getConfig()), ...(payload.settings || payload) });
-      saveConfig({ npcSocial: settings });
-      sendJson(res, 200, { ok: true, settings });
-    } catch (error) {
-      sendJson(res, 400, { ok: false, error: error.message || "Configuração inválida." });
-    }
-    return true;
-  }
-
   if (url.pathname === "/api/npc-social/relationships" && req.method === "GET") {
     const uuid = url.searchParams.get("uuid");
     const character = findByUuid(loadGeneratedCharacters(), uuid);
@@ -90,7 +65,8 @@ module.exports = async function handleNpcSocialRoutes(req, res, url) {
       return true;
     }
 
-    const config = getConfig();
+    isGameActive();
+    const config = getModSocialConfig(getConfig());
     const characters = loadGeneratedCharacters();
     const initiator = findByUuid(characters, payload.initiatorUuid);
     const target = findByUuid(characters, payload.targetUuid);
