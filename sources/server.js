@@ -13,11 +13,14 @@ const { getConfig, addLog, loadGeneratedCharacters } = require("./config-store")
 const { getCandidateIpcDirs, isGameActive, syncRelationshipEnumsToIpc, syncNpcRosterToIpc, startIpcPolling } = require("./ipc-bridge");
 const { startKokoroServerIfInstalled, startChatterboxServerIfSelected, startQwen3ServerIfSelected, startNeuTtsMiniServerIfSelected } = require("./tts-servers");
 const { startWhisperServerIfSelected } = require("./stt-server");
+const { resolveStaticAssetPath } = require("./static-assets");
 
 const handleSystemRoutes = require("./routes/system");
 const handleProviderRoutes = require("./routes/providers");
 const handleMapRoutes = require("./routes/map");
 const handleCharacterRoutes = require("./routes/characters");
+const handleAnimationViewerRoutes = require("./routes/animation-viewer");
+const handleNpcSocialRoutes = require("./routes/npc-social");
 
 // Proteção global anti-crash: mantém o servidor online mesmo em erros transitórios
 process.on("uncaughtException", (err) => {
@@ -34,14 +37,24 @@ const STATIC_FILES = {
   "/index.html": { file: "index.html", type: "text/html; charset=utf-8" },
   "/styles.css": { file: "styles.css", type: "text/css; charset=utf-8" },
   "/stt-live.js": { file: "stt-live.js", type: "application/javascript; charset=utf-8" },
+  "/animation-viewer.js": { file: "animation-viewer.js", type: "application/javascript; charset=utf-8" },
+  "/vendor/XLoader.js": { file: "vendor/XLoader.js", type: "application/javascript; charset=utf-8" },
+  "/vendor/THREE-LICENSE.txt": { file: "vendor/THREE-LICENSE.txt", type: "text/plain; charset=utf-8" },
   "/app.js": { file: "app.js", type: "application/javascript; charset=utf-8" }
+};
+
+const VENDOR_FILES = {
+  "/vendor/three.js": { file: require.resolve("three/build/three.js"), type: "application/javascript; charset=utf-8" },
+  "/vendor/OrbitControls.js": { file: require.resolve("three/examples/js/controls/OrbitControls.js"), type: "application/javascript; charset=utf-8" }
 };
 
 const routeHandlers = [
   handleSystemRoutes,
   handleProviderRoutes,
   handleMapRoutes,
-  handleCharacterRoutes
+  handleCharacterRoutes,
+  handleAnimationViewerRoutes,
+  handleNpcSocialRoutes
 ];
 
 const server = http.createServer(async (req, res) => {
@@ -70,9 +83,9 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  const asset = STATIC_FILES[url.pathname];
+  const asset = STATIC_FILES[url.pathname] || VENDOR_FILES[url.pathname];
   if (asset && req.method === "GET") {
-    const filePath = path.join(PUBLIC_DIR, asset.file);
+    const filePath = resolveStaticAssetPath(PUBLIC_DIR, asset.file);
     if (fs.existsSync(filePath)) {
       res.writeHead(200, { "Content-Type": asset.type });
       res.end(fs.readFileSync(filePath));

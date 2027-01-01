@@ -39,3 +39,15 @@ Repositório: `SaluRamos/LivingSurvivorsAiBridge-Fork`
 ## Privacidade e Segurança
 - Chaves de API e configurações locais ficam salvas apenas em `config.json` (ignorado pelo `.gitignore`).
 - Os modelos `.onnx`, `.bin`, `.gguf` e o ambiente Python `.venv` também são ignorados no Git.
+
+## Retarget de animações Mixamo para o PZ
+
+O comando abaixo converte uma animação FBX do Mixamo para o rig `Human` do Project Zomboid Build 42. Ele usa o `MaleBody.x` instalado como referência, transfere os canais do esqueleto Mixamo para `Bip01_*` e grava um `.x` em `LivingSurvivorsAI-Fork/42/media/anims_X/Bob/`.
+
+```powershell
+npm run retarget:mixamo -- "C:\Users\SaluC\Downloads\Hip Hop Dancing.fbx" Living_HipHopDance --dance --force
+```
+
+`--dance` atualiza o `m_AnimName` do `AnimSets/zombie/bumped/alife_dance.xml` para o nome do clip. `--force` permite substituir o `.x` de saída existente. O comando aceita `--source-clip "mixamo.com"`, `--pz-root` e `--mod-root` para instalações ou arquivos diferentes. Sem `--dance`, o comando cria somente o clip.
+
+O conversor reconhece o rig humano padrão do Mixamo e retargeta braços, tronco, cabeça e pernas para o esqueleto humano do PZ. O mesh e os pesos de skinning do FBX são descartados. O modelo do PZ fornece o mesh e o rig usados no arquivo final.

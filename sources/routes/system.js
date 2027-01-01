@@ -75,6 +75,17 @@ function sanitizeConfigUpdates(rawUpdates, currentConfig = {}) {
   if (updates.sttVoiceIsolation !== undefined) {
     updates.sttVoiceIsolation = normalizeIsolationMode(updates.sttVoiceIsolation);
   }
+  if (updates.llmActionSwitches !== undefined) {
+    const knownActions = new Set(["CUT_TREES", "GATHER", "LOOT_HOUSE", "FISH", "EAT", "DRINK", "IDLE", "TREAT_INJURIES"]);
+    const incoming = updates.llmActionSwitches && typeof updates.llmActionSwitches === "object" && !Array.isArray(updates.llmActionSwitches)
+      ? updates.llmActionSwitches
+      : {};
+    const switches = { ...(currentConfig.llmActionSwitches || {}) };
+    for (const [id, enabled] of Object.entries(incoming)) {
+      if (knownActions.has(id) && typeof enabled === "boolean") switches[id] = enabled;
+    }
+    updates.llmActionSwitches = switches;
+  }
 
   const hfTokenChanged = typeof updates.hfToken === "string" && updates.hfToken !== (currentConfig.hfToken || "");
   const sttUrlChanged = updates.sttLocalUrl !== undefined && updates.sttLocalUrl !== currentConfig.sttLocalUrl;

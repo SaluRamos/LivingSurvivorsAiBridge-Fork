@@ -55,3 +55,12 @@ test("sanitizeConfigUpdates saves trimmed new key and allows explicit clear flag
   assert.equal(cleared.updates.geminiKey, "");
   assert.equal("clear_geminiKey" in cleared.updates, false);
 });
+
+test("sanitizeConfigUpdates preserves only boolean values for the LLM action switches", () => {
+  const current = { llmActionSwitches: { CUT_TREES: true, FISH: true, GATHER: true, EAT: true, DRINK: true } };
+  const { updates } = sanitizeConfigUpdates({
+    llmActionSwitches: { CUT_TREES: false, FISH: "true", UNKNOWN_ACTION: true, EAT: false, DRINK: "false" }
+  }, current);
+
+  assert.deepEqual(updates.llmActionSwitches, { CUT_TREES: false, FISH: true, GATHER: true, EAT: false, DRINK: true });
+});

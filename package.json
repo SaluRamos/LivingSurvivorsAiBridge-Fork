@@ -6,9 +6,20 @@
   "scripts": {
     "start": "node sources/server.js",
     "dev": "node --watch sources/server.js",
-    "test": "node --test --test-force-exit tests/*.test.js"
+    "test": "node --test --test-force-exit tests/*.test.js",
+    "retarget:mixamo": "node sources/tools/retarget-mixamo-to-pz.js"
   },
-  "keywords": ["project-zomboid", "ai", "npc", "gemini", "groq", "ollama"],
+  "keywords": [
+    "project-zomboid",
+    "ai",
+    "npc",
+    "gemini",
+    "groq",
+    "ollama"
+  ],
   "author": "Antigravity & acaiteriaJC",
-  "license": "MIT"
+  "license": "MIT",
+  "dependencies": {
+    "three": "^0.130.1"
+  }
 }

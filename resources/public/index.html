@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/styles.css?v=2">
 </head>
 <body>
   <header>
@@ -25,10 +25,11 @@
     </div>
   </header>
 
-  <nav style="display:flex; gap:10px; padding:14px 32px 0; max-width:1400px; width:100%; margin:0 auto;">
+  <nav style="display:flex; flex-wrap:wrap; gap:10px; padding:14px 32px 0; max-width:1400px; width:100%; margin:0 auto;">
     <button type="button" id="tabBtnMain" class="btn btn-primary" style="flex:0 0 auto; padding:10px 20px;" onclick="switchTab('main')">Principal (IA &amp; Monitor)</button>
     <button type="button" id="tabBtnVoices" class="btn btn-secondary" style="flex:0 0 auto; padding:10px 20px;" onclick="switchTab('voices')">NPC's</button>
     <button type="button" id="tabBtnStt" class="btn btn-secondary" style="flex:0 0 auto; padding:10px 20px;" onclick="switchTab('stt')">Testar Transcripter</button>
+    <button type="button" id="tabBtnAnimationViewer" class="btn btn-secondary" style="flex:0 0 auto; padding:10px 20px;" onclick="switchTab('animation-viewer')">Animações 3D</button>
   </nav>
 
   <main id="tabMain">
@@ -161,6 +162,33 @@
         <div style="margin-top:6px; font-size:12px; color:#94a3b8; line-height:1.4;">
           Para modelos com raciocínio (<code>&lt;think&gt;</code>), use <strong>1800+</strong> tokens e timeout maior (ex.: <strong>60s+</strong>) para não cortar o JSON no meio.
         </div>
+      </div>
+
+      <div class="form-group" style="margin-top:14px; padding-top:14px; border-top:1px solid rgba(255,255,255,0.08);">
+        <label style="margin-bottom:8px; color:#cbd5e1;">Ações que a LLM pode controlar:</label>
+        <small style="display:block; margin:0 0 10px; color:#94a3b8;">As opções marcadas são enviadas no prompt. A LLM pode ligar ou desligar cada atividade durante uma resposta.</small>
+        <div style="display:grid; grid-template-columns:repeat(auto-fit,minmax(190px,1fr)); gap:8px 14px;">
+          <label style="display:flex;align-items:center;gap:8px;margin:0;"><input type="checkbox" id="llmActionCutTrees" checked> Cortar árvores</label>
+          <label style="display:flex;align-items:center;gap:8px;margin:0;"><input type="checkbox" id="llmActionGather" checked> Coletar recursos</label>
+          <label style="display:flex;align-items:center;gap:8px;margin:0;"><input type="checkbox" id="llmActionLootHouse" checked> Lotear residências</label>
+          <label style="display:flex;align-items:center;gap:8px;margin:0;"><input type="checkbox" id="llmActionFish" checked> Pescar</label>
+          <label style="display:flex;align-items:center;gap:8px;margin:0;"><input type="checkbox" id="llmActionEat" checked> Comer</label>
+          <label style="display:flex;align-items:center;gap:8px;margin:0;"><input type="checkbox" id="llmActionDrink" checked> Beber de lata/garrafa</label>
+          <label style="display:flex;align-items:center;gap:8px;margin:0;"><input type="checkbox" id="llmActionIdle" checked> Ficar sem fazer nada</label>
+          <label style="display:flex;align-items:center;gap:8px;margin:0;"><input type="checkbox" id="llmActionTreatInjuries" checked> Tratar ferimentos</label>
+        </div>
+      </div>
+
+      <div class="form-group" style="margin-top:14px; padding-top:14px; border-top:1px solid rgba(255,255,255,0.08);">
+        <label style="margin-bottom:8px; color:#cbd5e1;">Conversas espontâneas entre NPCs:</label>
+        <label style="display:flex;align-items:center;gap:8px;margin:0 0 10px;"><input type="checkbox" id="npcSocialEnabled" checked> Permitir conversas automáticas entre NPCs próximos</label>
+        <div style="display:grid; grid-template-columns:repeat(auto-fit,minmax(130px,1fr)); gap:10px;">
+          <div><label for="npcSocialMinInterval">Intervalo mínimo (min):</label><input type="number" id="npcSocialMinInterval" min="1" max="1440" step="1" value="8"></div>
+          <div><label for="npcSocialMaxInterval">Intervalo máximo (min):</label><input type="number" id="npcSocialMaxInterval" min="1" max="1440" step="1" value="20"></div>
+          <div><label for="npcSocialChance">Chance por tentativa (%):</label><input type="number" id="npcSocialChance" min="0" max="100" step="1" value="35"></div>
+          <div><label for="npcSocialMaxRounds">Máximo de intercâmbios:</label><input type="number" id="npcSocialMaxRounds" min="1" max="4" step="1" value="3"></div>
+        </div>
+        <small style="display:block;margin-top:6px;color:#94a3b8;">Cada intercâmbio contém duas falas. Uma chamada LLM separada decide se a conversa continua, respeitando o limite configurado.</small>
       </div>
 
       <!-- Seletor de Motor TTS e GPU -->
@@ -437,7 +465,68 @@
     </div>
   </section>
 
+  <section id="tabAnimationViewer" class="animation-viewer-tab" style="display:none; flex-direction:column; gap:20px; max-width:1400px; width:100%; margin:0 auto; padding:24px 32px;">
+    <div class="animation-viewer-layout">
+      <div class="card animation-list-card">
+        <div class="card-title">Animações do Project Zomboid</div>
+        <p class="card-desc">Lista dos clips DirectX carregados na instalação local do PZ. Use a busca ou filtre por personagem para encontrar uma animação.</p>
+        <label for="animationViewerSearch">Buscar animação</label>
+        <input type="text" id="animationViewerSearch" placeholder="Ex.: walk, attack, idle..." autocomplete="off" />
+        <label for="animationViewerGroup" style="margin-top:10px;">Grupo</label>
+        <select id="animationViewerGroup" class="animation-viewer-select">
+          <option value="">Todos os grupos</option>
+        </select>
+        <div class="animation-list-summary"><span id="animationViewerCount">Indexando clips...</span><span id="animationViewerTotal"></span></div>
+        <div id="animationViewerList" class="animation-viewer-list" aria-label="Lista vertical de animações"></div>
+      </div>
+
+      <div class="card animation-preview-card">
+        <div class="animation-preview-heading">
+          <div>
+            <div class="card-title">Prévia 3D</div>
+            <p class="card-desc" style="margin-bottom:0;">Arraste para girar o modelo e use a roda do mouse para aproximar.</p>
+          </div>
+          <span class="animation-viewer-badge" id="animationViewerEngineBadge">Assets locais do PZ</span>
+        </div>
+        <div class="animation-viewer-controls">
+          <div>
+            <label for="animationViewerGender">Modelo humano</label>
+            <select id="animationViewerGender" class="animation-viewer-select">
+              <option value="male">Masculino</option>
+              <option value="female">Feminino</option>
+            </select>
+          </div>
+          <div class="animation-speed-control">
+            <label for="animationViewerSpeed">Velocidade <span id="animationViewerSpeedLabel">1.00×</span></label>
+            <input type="range" id="animationViewerSpeed" min="0.25" max="2" step="0.25" value="1" />
+          </div>
+          <label class="animation-loop-toggle" for="animationViewerLoop">
+            <input type="checkbox" id="animationViewerLoop" />
+            <span>Repetir clip</span>
+          </label>
+          <button type="button" class="btn btn-secondary animation-play-button" id="animationViewerPlayback" disabled>Reproduzir</button>
+          <button type="button" class="btn btn-secondary animation-reset-button" id="animationViewerReset" disabled>Pose inicial</button>
+        </div>
+        <div id="animationViewerViewport" class="animation-viewer-viewport">
+          <div class="animation-viewer-placeholder" id="animationViewerPlaceholder">
+            <div class="animation-viewer-placeholder-icon">3D</div>
+            <strong>Escolha uma animação na lista</strong>
+            <span>O modelo, o rig e o clip serão carregados da instalação local do Project Zomboid.</span>
+          </div>
+        </div>
+        <div class="animation-viewer-footer">
+          <div><strong id="animationViewerCurrentName">Nenhum clip selecionado</strong><span id="animationViewerCurrentRig">Aguardando seleção</span></div>
+          <span id="animationViewerStatus" role="status">Abrindo o catálogo local ao entrar nesta aba.</span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <script src="/vendor/three.js"></script>
+  <script src="/vendor/OrbitControls.js"></script>
+  <script src="/vendor/XLoader.js"></script>
   <script src="/stt-live.js"></script>
+  <script src="/animation-viewer.js?v=16"></script>
   <script src="/app.js"></script>
 </body>
 </html>

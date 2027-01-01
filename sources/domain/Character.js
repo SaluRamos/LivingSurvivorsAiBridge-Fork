@@ -5,6 +5,7 @@
  * e serialização para persistência (generated-survivors.json) e IPC (living_npc_roster.json).
  */
 
+const crypto = require("crypto");
 const {
   getTrustLevelInfo,
   getFriendshipLevelInfo,
@@ -14,6 +15,12 @@ const {
 const { TrustEnum, FriendshipEnum, RomanceEnum } = require("./relationship-enums");
 
 const CALL_TRUST_THRESHOLD = 0.55;
+const UUID_V4_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+function normalizeUuid(value) {
+  const uuid = String(value || "").trim();
+  return UUID_V4_PATTERN.test(uuid) ? uuid.toLowerCase() : crypto.randomUUID();
+}
 
 function normalizeUnitScore(val, fallback = 0.5) {
   let num = Number(val);
@@ -35,6 +42,9 @@ class Character {
   constructor(data = {}) {
     const rawId = data.id && String(data.id).trim();
     this.id = rawId || `gen_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+    // id remains as a compatibility key for existing IPC and memory files.
+    // uuid is the stable identity used by social relationships when a name changes.
+    this.uuid = normalizeUuid(data.uuid);
     this.fullname = String(data.fullname || "").trim() || "Sobrevivente Sem Nome";
     this.nickname = Character.sanitizeNickname(data.nickname);
     this.age = Math.max(5, Math.min(90, Math.round(Number(data.age) || 30)));
@@ -50,7 +60,10 @@ class Character {
       values: String(data.psychology?.values || "Sobrevivência em Knox County.").trim()
     };
     this.spawnLocation = data.spawnLocation || null;
-    this.relationships = Array.isArray(data.relationships) ? [...data.relationships] : [];
+    this.relationships = Array.isArray(data.relationships)
+      ? data.relationships.map((relationship) => relationship && typeof relationship === "object" ? { ...relationship } : relationship)
+      : [];
+    this.npcSocial = data.npcSocial && typeof data.npcSocial === "object" ? { ...data.npcSocial } : {};
 
     this.kokoroVoice = String(data.kokoroVoice || (this.isFemale() ? "pf_dora" : "pm_alex")).trim();
     this.pitchFactor = Number(data.pitchFactor) || 1.0;
@@ -144,8 +157,28 @@ class Character {
     const trustInfo = this.getTrustInfo();
     const friendshipInfo = this.getFriendshipInfo();
     const romanceInfo = this.getRomanceInfo();
+    const npcRelationships = this.relationships
+      .filter((entry) => entry && typeof entry === "object" && entry.targetUuid)
+      .map((entry) => {
+        const relationshipTrust = getTrustLevelInfo(entry.trust);
+        const relationshipFriendship = getFriendshipLevelInfo(entry.friendship);
+        const relationshipRomance = getRomanceLevelInfo(entry.romance, Math.min(this.age, Number(entry.targetAge) || 30));
+        return {
+          uuid: String(entry.targetUuid),
+          id: String(entry.targetId || ""),
+          fullname: String(entry.targetName || "Sobrevivente"),
+          age: Number(entry.targetAge) || 30,
+          trust: relationshipTrust.score,
+          friendship: relationshipFriendship.score,
+          romance: relationshipRomance.score,
+          trustLabel: relationshipTrust.label,
+          friendshipLabel: relationshipFriendship.label,
+          romanceLabel: relationshipRomance.disabled ? "" : relationshipRomance.label
+        };
+      });
     return {
       id: this.id,
+      uuid: this.uuid,
       fullname: this.fullname,
       nickname: this.nickname || "",
       gender: this.gender,
@@ -161,6 +194,7 @@ class Character {
       trust: this.trust,
       friendship: this.friendship,
       romance: this.isMinor() ? 0 : this.romance,
+      npcRelationships,
       trustLabel: trustInfo.label,
       friendshipLabel: friendshipInfo.label,
       romanceLabel: romanceInfo.disabled ? "" : romanceInfo.label
@@ -170,6 +204,7 @@ class Character {
   toJSON() {
     return {
       id: this.id,
+      uuid: this.uuid,
       fullname: this.fullname,
       nickname: this.nickname || "",
       age: this.age,
@@ -179,6 +214,7 @@ class Character {
       psychology: { ...this.psychology },
       spawnLocation: this.spawnLocation ? { ...this.spawnLocation } : null,
       relationships: [...this.relationships],
+      npcSocial: { ...this.npcSocial },
       kokoroVoice: this.kokoroVoice,
       pitchFactor: this.pitchFactor,
       speed: this.speed,
@@ -207,6 +243,7 @@ module.exports = {
   Character,
   CALL_TRUST_THRESHOLD,
   normalizeUnitScore,
+  normalizeUuid,
   TrustEnum,
   FriendshipEnum,
   RomanceEnum

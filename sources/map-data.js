@@ -563,6 +563,36 @@ function describeCoord(x, y, z = 0) {
   };
 }
 
+function distanceToMapEntry(x, y, entry) {
+  const left = Number(entry?.x) || 0;
+  const top = Number(entry?.y) || 0;
+  const right = left + (Number(entry?.w) || 0);
+  const bottom = top + (Number(entry?.h) || 0);
+  const dx = x < left ? left - x : (x > right ? x - right : 0);
+  const dy = y < top ? top - y : (y > bottom ? y - bottom : 0);
+  return Math.hypot(dx, dy);
+}
+
+function getNearbyMapLocations(x, y, radius = 500, limit = 12) {
+  const px = Number(x);
+  const py = Number(y);
+  if (!Number.isFinite(px) || !Number.isFinite(py)) return [];
+
+  const maxRadius = Math.max(0, Math.min(5000, Number(radius) || 500));
+  const maxItems = Math.max(1, Math.min(50, Math.round(Number(limit) || 12)));
+  const index = getMapIndex();
+  const entries = [
+    ...(Array.isArray(index.landmarks) ? index.landmarks : []).map((entry) => ({ ...entry, mapKind: "landmark" })),
+    ...(Array.isArray(index.residences) ? index.residences : []).map((entry) => ({ ...entry, mapKind: "residence" }))
+  ];
+
+  return entries
+    .map((entry) => ({ ...entry, distance: Math.round(distanceToMapEntry(px, py, entry)) }))
+    .filter((entry) => entry.distance <= maxRadius)
+    .sort((a, b) => a.distance - b.distance)
+    .slice(0, maxItems);
+}
+
 module.exports = {
   buildMapIndex,
   getMapIndex,
@@ -573,5 +603,6 @@ module.exports = {
   getZLevelsData,
   getFloorRooms,
   describeCoord,
+  getNearbyMapLocations,
   FALLBACK_TOWNS
 };

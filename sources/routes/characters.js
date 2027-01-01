@@ -640,6 +640,8 @@ module.exports = async function handleCharacterRoutes(req, res, url) {
           reply: aiRes.reply,
           nickname: character.nickname || "",
           action: aiRes.action,
+          actionArgs: aiRes.actionArgs || {},
+          actionValidationError: aiRes.actionValidationError || null,
           trustLevel: newTrustInfo,
           friendshipLevel: newFriendshipInfo,
           romanceLevel: newRomanceInfo,

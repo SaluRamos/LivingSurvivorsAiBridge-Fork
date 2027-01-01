@@ -11,6 +11,23 @@
   "llmMaxTokens": 1800,
   "llmTemperature": 0.8,
   "llmTimeoutSec": 60,
+  "llmActionSwitches": {
+    "CUT_TREES": true,
+    "GATHER": true,
+    "LOOT_HOUSE": true,
+    "FISH": true,
+    "EAT": true,
+    "DRINK": true,
+    "IDLE": true,
+    "TREAT_INJURIES": true
+  },
+  "npcSocial": {
+    "enabled": true,
+    "minIntervalMinutes": 8,
+    "maxIntervalMinutes": 20,
+    "chancePerAttempt": 0.35,
+    "maxRounds": 3
+  },
   "voiceVolume": 1.5,
   "port": 3000
 }

@@ -215,3 +215,62 @@ test("runCharacterDialogueTurn still records responseLatencyMs when TTS fails or
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("npc-initiated player dialogue creates no fake player transcript or user-history entry", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ls_npc_initiated_"));
+  const npc = {
+    id: "npc_initiated_1",
+    fullname: "Marta Lima",
+    age: 31,
+    gender: "female",
+    profession: "Cozinheira",
+    trust: 0.6,
+    friendship: 0.5,
+    romance: 0
+  };
+  let generatedOptions = null;
+  let updatedMemory = null;
+  try {
+    const response = await runCharacterDialogueTurn({
+      targetRef: { id: npc.id },
+      playerText: "",
+      npcInitiated: true,
+      requestId: "npc-init-1",
+      resDir: tmpDir,
+      voiceReplyEnabled: false,
+      deps: {
+        getConfig: () => ({ provider: "gemini", ttsProvider: "sapi" }),
+        loadGeneratedCharacters: () => [{ ...npc }],
+        saveGeneratedCharacters: () => {},
+        syncNpcRosterToIpc: () => {},
+        getCharacterMemory: () => ({ history: [], facts: [] }),
+        updateCharacterMemory: (_id, updater) => {
+          updatedMemory = updater({ history: [], facts: [] });
+        },
+        generateCharacterChatReply: async (...args) => {
+          generatedOptions = args[6];
+          return {
+            reply: "Sabe, eu estava pensando em como proteger melhor a cozinha.",
+            deltas: { trustDelta: 0.1, friendshipDelta: -0.1, romanceDelta: 0.1 },
+            action: "EAT"
+          };
+        },
+        safeWriteFileSync: () => true,
+        stopPlayback: async () => {},
+        addLog: () => {}
+      }
+    });
+
+    assert.deepEqual(generatedOptions, { npcInitiated: true });
+    assert.equal(response.npcInitiated, true);
+    assert.equal(response.playerTranscript, "");
+    assert.equal(updatedMemory.history.length, 1);
+    assert.equal(updatedMemory.history[0].role, "model");
+    assert.equal(response.action, "NONE");
+    assert.equal(response.trustDelta, 0);
+    assert.equal(response.friendshipDelta, 0);
+    assert.equal(response.romanceDelta, 0);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

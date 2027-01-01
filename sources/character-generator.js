@@ -12,6 +12,8 @@ const {
 } = require("./providers/llm/utils");
 const { Character } = require("./domain/Character");
 const { getTrustLevelInfo, getFriendshipLevelInfo, getRomanceLevelInfo, clampStatusDelta } = require("./relationships");
+const { summarizeWorldTelemetry } = require("./domain/world-telemetry");
+const { buildAvailableActionInstructions, validateLlmGameAction } = require("./domain/llm-game-actions");
 
 function callActiveLlmRaw(config, systemPrompt, userPrompt, temperature = 0.92, maxTokens = 750, expectJson = false, thinking = false) {
   return callLlmComplete(config, { systemPrompt, userPrompt, temperature, maxTokens, expectJson, thinking });
@@ -439,7 +441,8 @@ Diga algo novo e natural que você diria agora, coerente com sua vida e com esse
   return cleaned;
 }
 
-async function generateCharacterChatReply(config, character, message, history = [], longTermFacts = [], worldContext = null) {
+async function generateCharacterChatReply(config, character, message, history = [], longTermFacts = [], worldContext = null, options = {}) {
+  const npcInitiated = options?.npcInitiated === true;
   const name = character?.fullname || "Sobrevivente";
   const currentNickname = Character.sanitizeNickname(character?.nickname);
   const age = character?.age || 30;
@@ -500,6 +503,17 @@ async function generateCharacterChatReply(config, character, message, history = 
       inventoryBlock = `\n- Inventário atual (${worldContext.inventory.length} ${worldContext.inventory.length === 1 ? "item" : "itens"}):\n${lines.join("\n")}`;
     }
   }
+  const worldTelemetryText = worldContext?.worldTelemetry
+    ? summarizeWorldTelemetry(worldContext.worldTelemetry)
+    : "";
+  const worldTelemetryBlock = worldTelemetryText
+    ? `\n\nTELEMETRIA OBSERVADA DO AMBIENTE E DO GRUPO (dados do jogo e mapa):\n${worldTelemetryText}\nUse estes dados recentes para orientar sua fala e planos. Diferencie zumbis que perseguem o grupo daqueles apenas próximos. Não invente nomes de estabelecimentos quando o mapa só informa o tipo do comércio.`
+    : "";
+  const actionContext = {
+    availableActions: worldContext?.availableActions || ["NONE", "REFUSE", "FOLLOW", "WAIT", "HEAL"],
+    actionSwitches: worldContext?.actionSwitches || config?.llmActionSwitches || {}
+  };
+  const actionInstructions = buildAvailableActionInstructions(actionContext);
 
   const { getTtsPromptHint } = require("./tts-models");
   const ttsTagHint = getTtsPromptHint(config?.ttsProvider);
@@ -511,6 +525,7 @@ Sua vida e suas decisões são suas. Tome iniciativa quando houver motivo, avali
 - Profissão antes do surto: ${profession}
 - Personalidade: ${trait}
 - Localização atual: ${loc}${timeContextLine}${inventoryBlock}
+- Conhecimento pessoal de locais e bases: use as áreas visitadas e a familiaridade recebidas na telemetria quando considerar rotinas, rotas ou sugerir um abrigo.
 - Backstory: ${backstory}
 - Valores e limites: ${values}${rels ? `\n- Relações conhecidas: ${rels}` : ""}
 
@@ -518,14 +533,17 @@ STATUS ATUAIS DO RELACIONAMENTO (cada um afeta a fala de forma INDEPENDENTE):
 1) CONFIANÇA (${trustInfo.score.toFixed(2)} / 1.00 — Nível ${trustInfo.level}/20: ${trustInfo.enumName}):
 - Governa segurança e cooperação com a pessoa em contato: ${trustInfo.answersCalls ? "pode atender pedidos razoáveis, avaliando riscos e seus próprios limites." : "não aceite chamados ou pedidos por obrigação; mantenha distância quando necessário."}
 2) AMIZADE (${friendshipInfo.score.toFixed(2)} / 1.00 — Nível ${friendshipInfo.level}/20: ${friendshipInfo.enumName}):
-- Governa tom emocional, paciência e simpatia. Confiança e amizade são independentes: você pode cooperar sem gostar da pessoa, ou ser gentil sem confiar nela.${romanceBlock}${memoryBlock}
+- Governa tom emocional, paciência e simpatia. Confiança e amizade são independentes: você pode cooperar sem gostar da pessoa, ou ser gentil sem confiar nela.${romanceBlock}${memoryBlock}${worldTelemetryBlock}
 
 Regras da conversa:
-- Responda diretamente à mensagem recebida, em PORTUGUÊS DO BRASIL natural e em primeira pessoa, refletindo CONFIANÇA, AMIZADE${!romanceInfo.disabled ? " e ROMANCE" : ""}.
+- ${npcInitiated
+    ? "Você está iniciando a conversa. O jogador ainda não falou. Comece com uma frase breve e natural, adequada ao que você observou e à relação atual, sem fingir que o jogador já fez uma pergunta."
+    : `Responda diretamente à mensagem recebida, em PORTUGUÊS DO BRASIL natural e em primeira pessoa, refletindo CONFIANÇA, AMIZADE${!romanceInfo.disabled ? " e ROMANCE" : ""}.`}
 - NÃO repita frases anteriores nem dê o mesmo discurso novamente. Mantenha uma conversa fluida e real.
 - Seja conciso (1 a 3 frases curtas).
 - No campo "reply", coloque APENAS a fala direta dita em voz alta. PROIBIDO incluir descrições de ações, sentimentos, gestos ou tom de voz entre parênteses (...) ou asteriscos *...*.
 - APELIDO (NICKNAME): Você pode definir ou atualizar seu apelido se a pessoa em contato sugerir ou combinar um com você (por exemplo: "vou te chamar de Doc", "seu apelido agora é X", "pode ser Chico?"). Nesse caso, preencha "nickname" com o apelido curto e confirme na fala em "reply". Caso contrário, retorne "nickname": null.
+${npcInitiated ? 'Como este turno é uma iniciativa sua, retorne "action": "NONE" e deltas de relacionamento iguais a 0.' : actionInstructions}
 ${ttsTagHint}
 
 AVALIAÇÃO DINÂMICA DOS STATUS (delta de -0.10 a +0.10 por turno; use 0.00 quando neutro):
@@ -536,6 +554,8 @@ RESPONDA EXCLUSIVAMENTE EM JSON VÁLIDO (sem blocos markdown \`\`\`json ou texto
 {
   "reply": "Apenas a fala direta",
   "nickname": null,
+  "action": "NONE",
+  "actionArgs": {},
   "trustDelta": 0.00,
   "friendshipDelta": 0.00,
   "romanceDelta": 0.00
@@ -547,7 +567,9 @@ RESPONDA EXCLUSIVAMENTE EM JSON VÁLIDO (sem blocos markdown \`\`\`json ou texto
       ).join("\n") + "\n\n"
     : "";
 
-  const userPrompt = `${histText}Mensagem recebida agora: ${message}\nRetorne o JSON com sua resposta:`;
+  const userPrompt = npcInitiated
+    ? `${histText}Inicie agora uma conversa curta com o jogador. Diga a primeira fala, sem atribuir uma fala ao jogador. Retorne o JSON com sua fala:`
+    : `${histText}Mensagem recebida agora: ${message}\nRetorne o JSON com sua resposta:`;
 
   const raw = await callActiveLlmRaw(config, systemPrompt, userPrompt, 0.82, 900, true, false);
   let parsedReply = "";
@@ -555,14 +577,16 @@ RESPONDA EXCLUSIVAMENTE EM JSON VÁLIDO (sem blocos markdown \`\`\`json ou texto
   let trustDelta = 0;
   let friendshipDelta = 0;
   let romanceDelta = 0;
+  let actionInput = { action: "NONE", actionArgs: {} };
   const obj = extractJsonObject(raw);
   if (obj) {
     parsedReply = obj.reply || obj.fala || obj.message || "";
     const rawNick = obj.nickname !== undefined ? obj.nickname : obj.apelido;
     parsedNickname = Character.sanitizeNickname(rawNick);
-    trustDelta = clampStatusDelta(obj.trustDelta);
-    friendshipDelta = clampStatusDelta(obj.friendshipDelta);
-    romanceDelta = romanceInfo.disabled ? 0 : clampStatusDelta(obj.romanceDelta);
+    trustDelta = npcInitiated ? 0 : clampStatusDelta(obj.trustDelta);
+    friendshipDelta = npcInitiated ? 0 : clampStatusDelta(obj.friendshipDelta);
+    romanceDelta = (npcInitiated || romanceInfo.disabled) ? 0 : clampStatusDelta(obj.romanceDelta);
+    actionInput = { action: obj.action, actionArgs: obj.actionArgs };
   } else {
     const recoveredField = extractJsonStringField(raw, ["reply", "fala", "message"]);
     const recoveredNick = extractJsonStringField(raw, ["nickname", "apelido"]);
@@ -582,10 +606,20 @@ RESPONDA EXCLUSIVAMENTE EM JSON VÁLIDO (sem blocos markdown \`\`\`json ou texto
     String(parsedReply || "").replace(new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*:\\s*`, "i"), "")
   );
   if (!reply) throw new Error("A IA retornou uma resposta vazia.");
+  const validatedAction = npcInitiated
+    ? { action: "NONE", actionArgs: {}, ok: true, error: null }
+    : validateLlmGameAction(actionInput, actionContext);
+  const responseAction = npcInitiated
+    ? "NONE"
+    : (validatedAction.action === "NONE" && !trustInfo.answersCalls
+    ? "REFUSE"
+    : validatedAction.action);
   return {
     reply,
-    nickname: parsedNickname || null,
-    action: trustInfo.answersCalls ? "NONE" : "REFUSE",
+    nickname: npcInitiated ? null : (parsedNickname || null),
+    action: responseAction,
+    actionArgs: validatedAction.actionArgs,
+    actionValidationError: validatedAction.ok ? null : validatedAction.error,
     trustLevel: trustInfo,
     friendshipLevel: friendshipInfo,
     romanceLevel: romanceInfo,

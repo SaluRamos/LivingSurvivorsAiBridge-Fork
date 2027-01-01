@@ -5,6 +5,7 @@
 
 const fs = require("fs");
 const path = require("path");
+const { normalizeUuid } = require("./domain/Character");
 
 const ROOT_DIR = path.join(__dirname, "..");
 const RESOURCES_DIR = path.join(ROOT_DIR, "resources");
@@ -45,6 +46,23 @@ let config = {
   neuttsMiniUrl: "http://127.0.0.1:8883",
   hfToken: "",
   voiceVolume: 1.5,
+  llmActionSwitches: {
+    CUT_TREES: true,
+    GATHER: true,
+    LOOT_HOUSE: true,
+    FISH: true,
+    EAT: true,
+    DRINK: true,
+    IDLE: true,
+    TREAT_INJURIES: true
+  },
+  npcSocial: {
+    enabled: true,
+    minIntervalMinutes: 8,
+    maxIntervalMinutes: 20,
+    chancePerAttempt: 0.35,
+    maxRounds: 3
+  },
   port: 3000
 };
 
@@ -101,7 +119,17 @@ function loadGeneratedCharacters() {
   try {
     if (fs.existsSync(GENERATED_CHARS_FILE)) {
       const data = JSON.parse(fs.readFileSync(GENERATED_CHARS_FILE, "utf8"));
-      if (Array.isArray(data)) return data.map(stripLegacyCharacterFields);
+      if (Array.isArray(data)) {
+        let identityMigrationNeeded = false;
+        const characters = data.map((raw) => {
+          if (!raw || typeof raw !== "object") return raw;
+          const uuid = normalizeUuid(raw.uuid);
+          if (uuid !== raw.uuid) identityMigrationNeeded = true;
+          return stripLegacyCharacterFields({ ...raw, uuid });
+        });
+        if (identityMigrationNeeded) saveGeneratedCharacters(characters);
+        return characters;
+      }
     }
   } catch (e) {}
   return [];
@@ -109,7 +137,11 @@ function loadGeneratedCharacters() {
 
 function saveGeneratedCharacters(list) {
   try {
-    const sanitized = Array.isArray(list) ? list.map(stripLegacyCharacterFields) : [];
+    const sanitized = Array.isArray(list)
+      ? list.map((raw) => raw && typeof raw === "object"
+        ? stripLegacyCharacterFields({ ...raw, uuid: normalizeUuid(raw.uuid) })
+        : raw)
+      : [];
     fs.writeFileSync(GENERATED_CHARS_FILE, JSON.stringify(sanitized, null, 2), "utf8");
   } catch (e) {}
 }

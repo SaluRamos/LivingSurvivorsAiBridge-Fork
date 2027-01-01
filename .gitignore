@@ -25,6 +25,7 @@ whisper-stt/__pycache__/
 *.gguf
 
 # Dados locais gerados em runtime
+resources/animation-previews/
 generated-survivors.json
 character-memories.json
 pz-map-index.json

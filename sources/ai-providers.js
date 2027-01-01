@@ -12,6 +12,100 @@
 
 // Captura de tela (screen-vision) removida — usa apenas telemetria 3D em texto enviada pelo Lua.
 
+const { callLlmComplete } = require("./providers/llm/registry");
+
+function cleanNpcSocialText(value, maxLength = 220) {
+  return String(value || "")
+    .replace(/[\u0000-\u001F\u007F]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, maxLength);
+}
+
+function parseNpcSocialJson(raw, label) {
+  const parsed = extractJsonObject(raw);
+  if (!parsed) throw new Error(`A LLM retornou JSON inválido em ${label}.`);
+  return parsed;
+}
+
+/** Gera um único intercâmbio curto entre dois NPCs usando o provedor LLM selecionado. */
+async function generateNpcSocialExchange(config, payload = {}) {
+  const a = payload.participantA || {};
+  const b = payload.participantB || {};
+  const idA = String(a.uuid || a.id || "npc-a");
+  const idB = String(b.uuid || b.id || "npc-b");
+  const firstSpeakerUuid = String(payload.firstSpeakerUuid || payload.initiatorUuid || idA);
+  const language = String(payload.language || a.lang || "pt-br").toLowerCase();
+  const languageName = language.startsWith("en") ? "inglês natural" : language.startsWith("es") ? "espanhol natural" : "português brasileiro natural";
+  const history = Array.isArray(payload.history) ? payload.history.slice(-6) : [];
+  const topicChoices = ["conhecer o outro", "plano de sobrevivência", "história pessoal", "lembrança", "piada leve", "observação do ambiente"];
+  const systemPrompt = `Você escreve diálogo espontâneo, curto e humano para dois NPCs sobreviventes. Escreva todas as falas em ${languageName}. Retorne somente um objeto JSON válido. Não invente fatos do ambiente que não estejam no contexto. Cada fala deve ter no máximo 180 caracteres. Evite repetir os temas recentes. Não execute ações do jogo.`;
+  const userPrompt = `Crie um intercâmbio entre os participantes abaixo. O personagem com uuid ${firstSpeakerUuid} precisa dizer a primeira fala.
+
+Participante A: ${JSON.stringify({ uuid: idA, name: a.name, age: a.age, profession: a.profession, personality: a.personality, values: a.values })}
+Participante B: ${JSON.stringify({ uuid: idB, name: b.name, age: b.age, profession: b.profession, personality: b.personality, values: b.values })}
+Tópicos possíveis: ${topicChoices.join(", ")}.
+Contexto do mundo: ${cleanNpcSocialText(payload.worldSummary || "sem contexto adicional", 700)}
+Relação atual: ${JSON.stringify(payload.relationship || {})}
+Últimos assuntos e falas: ${JSON.stringify(history)}
+
+Retorne exatamente neste formato:
+{"topic":"tema curto","turns":[{"speakerUuid":"${idA} ou ${idB}","text":"fala","mood":"NEUTRAL"},{"speakerUuid":"${idA} ou ${idB}","text":"resposta","mood":"NEUTRAL"}],"trustDelta":0,"friendshipDelta":0,"romanceDelta":0,"memorySummary":"resumo curto"}
+Os três deltas devem ficar entre -0.10 e 0.10. Romance deve ficar em 0 se qualquer participante tiver menos de 18 anos.`;
+  const raw = await callLlmComplete(config, {
+    systemPrompt,
+    userPrompt,
+    expectJson: true,
+    temperature: 0.88,
+    maxTokens: 650
+  });
+  const parsed = parseNpcSocialJson(raw, "geração de conversa NPC-NPC");
+  const allowedIds = new Set([idA, idB]);
+  const turns = (Array.isArray(parsed.turns) ? parsed.turns : [])
+    .filter((turn) => turn && allowedIds.has(String(turn.speakerUuid || turn.speakerId || "")))
+    .map((turn) => ({
+      speakerUuid: String(turn.speakerUuid || turn.speakerId),
+      text: cleanNpcSocialText(turn.text),
+      mood: cleanNpcSocialText(turn.mood || "NEUTRAL", 24).toUpperCase()
+    }))
+    .filter((turn) => turn.text.length >= 2)
+    .slice(0, 2);
+  if (turns.length !== 2) throw new Error("A LLM precisa retornar exatamente duas falas válidas para a conversa NPC-NPC.");
+  if (turns[0].speakerUuid !== firstSpeakerUuid) {
+    throw new Error("A LLM não colocou o NPC esperado na primeira fala.");
+  }
+  return {
+    topic: cleanNpcSocialText(parsed.topic || "conversa", 48),
+    turns,
+    deltas: {
+      trustDelta: clampStatusDelta(parsed.trustDelta),
+      friendshipDelta: clampStatusDelta(parsed.friendshipDelta),
+      romanceDelta: (Number(a.age) < 18 || Number(b.age) < 18) ? 0 : clampStatusDelta(parsed.romanceDelta)
+    },
+    memorySummary: cleanNpcSocialText(parsed.memorySummary || "Os dois NPCs conversaram brevemente.", 220)
+  };
+}
+
+/** Faz uma chamada LLM separada para encerrar ou continuar o diálogo. */
+async function decideNpcSocialContinuation(config, payload = {}) {
+  const round = Math.max(1, Math.round(Number(payload.round) || 1));
+  const maxRounds = Math.max(1, Math.round(Number(payload.maxRounds) || 1));
+  const systemPrompt = "Você controla a duração de uma conversa curta entre dois NPCs. Decida se cabe mais um intercâmbio natural agora. Retorne somente JSON válido com continue como boolean e reason como frase curta.";
+  const userPrompt = `Decida se a conversa deve continuar por mais um intercâmbio.\nRodada atual: ${round}/${maxRounds}\nAmbiente: ${cleanNpcSocialText(payload.worldSummary || "sem contexto", 500)}\nAmeaça próxima: ${payload.nearbyThreat === true ? "sim" : "não"}\nCombate do jogador: ${payload.playerInCombat === true ? "sim" : "não"}\nÚltimas falas: ${JSON.stringify(Array.isArray(payload.turns) ? payload.turns.slice(-4) : [])}\nContinue apenas se ambos ainda tiverem algo breve e apropriado para dizer. Encerre diante de perigo, urgência ou repetição. No limite de rodadas, retorne false. Retorne {"continue":true|false,"reason":"motivo curto"}.`;
+  const raw = await callLlmComplete(config, {
+    systemPrompt,
+    userPrompt,
+    expectJson: true,
+    temperature: 0.25,
+    maxTokens: 180
+  });
+  const parsed = parseNpcSocialJson(raw, "decisão de continuação de conversa NPC-NPC");
+  return {
+    shouldContinue: parsed.continue === true && round < maxRounds && payload.nearbyThreat !== true && payload.playerInCombat !== true,
+    reason: cleanNpcSocialText(parsed.reason || "fim do intercâmbio", 100)
+  };
+}
+
 function isActOneStage(stage) {
   return !stage || stage === "STAGE_0_BROADCAST" || stage === "STAGE_1_HOUSE_JOURNEY";
 }
@@ -1638,6 +1732,8 @@ module.exports = {
   generateDialogue,
   generateVoiceDialogue,
   generateSocialDialogue,
+  generateNpcSocialExchange,
+  decideNpcSocialContinuation,
   buildRandomCharacterPrompt,
   generateRandomCharacter,
   generateRandomPhraseForNpc,

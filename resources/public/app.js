@@ -143,18 +143,22 @@ let currentProvider = "gemini";
     }
 
     function switchTab(tab) {
-      const activeTab = ['voices', 'stt'].includes(tab) ? tab : 'main';
+      const activeTab = ['voices', 'stt', 'animation-viewer'].includes(tab) ? tab : 'main';
       document.getElementById('tabMain').style.display = activeTab === 'main' ? 'grid' : 'none';
       document.getElementById('tabVoices').style.display = activeTab === 'voices' ? 'flex' : 'none';
       document.getElementById('tabStt').style.display = activeTab === 'stt' ? 'flex' : 'none';
+      document.getElementById('tabAnimationViewer').style.display = activeTab === 'animation-viewer' ? 'flex' : 'none';
       document.getElementById('tabBtnMain').className = 'btn ' + (activeTab === 'main' ? 'btn-primary' : 'btn-secondary');
       document.getElementById('tabBtnVoices').className = 'btn ' + (activeTab === 'voices' ? 'btn-primary' : 'btn-secondary');
       document.getElementById('tabBtnStt').className = 'btn ' + (activeTab === 'stt' ? 'btn-primary' : 'btn-secondary');
+      document.getElementById('tabBtnAnimationViewer').className = 'btn ' + (activeTab === 'animation-viewer' ? 'btn-primary' : 'btn-secondary');
       if (activeTab === 'voices') {
         setTimeout(() => { ensurePzMapLoaded(); resizeAndDrawPzMap(); }, 30);
       } else if (activeTab === 'stt') {
         updateSttActiveMethodLabel();
         updateSttMicUiState();
+      } else if (activeTab === 'animation-viewer') {
+        window.PzAnimationViewer?.open();
       }
     }
 
@@ -848,6 +852,23 @@ let currentProvider = "gemini";
         if (data.llmMaxTokens !== undefined) document.getElementById('llmMaxTokens').value = data.llmMaxTokens;
         if (data.llmTemperature !== undefined) document.getElementById('llmTemperature').value = Number(data.llmTemperature).toFixed(2);
         if (data.llmTimeoutSec !== undefined) document.getElementById('llmTimeoutSec').value = data.llmTimeoutSec;
+        const actionSwitches = data.llmActionSwitches || {};
+        const actionControlMap = {
+          CUT_TREES: 'llmActionCutTrees', GATHER: 'llmActionGather', LOOT_HOUSE: 'llmActionLootHouse',
+          FISH: 'llmActionFish', EAT: 'llmActionEat', DRINK: 'llmActionDrink',
+          IDLE: 'llmActionIdle', TREAT_INJURIES: 'llmActionTreatInjuries'
+        };
+        for (const [actionId, elementId] of Object.entries(actionControlMap)) {
+          const control = document.getElementById(elementId);
+          if (control) control.checked = typeof actionSwitches[actionId] === 'boolean' ? actionSwitches[actionId] : true;
+        }
+        const npcSocial = data.npcSocial || { enabled: true, minIntervalMinutes: 8, maxIntervalMinutes: 20, chancePerAttempt: 0.35, maxRounds: 3 };
+        const socialEnabled = document.getElementById('npcSocialEnabled');
+        if (socialEnabled) socialEnabled.checked = npcSocial.enabled !== false;
+        if (document.getElementById('npcSocialMinInterval')) document.getElementById('npcSocialMinInterval').value = Number(npcSocial.minIntervalMinutes) || 8;
+        if (document.getElementById('npcSocialMaxInterval')) document.getElementById('npcSocialMaxInterval').value = Number(npcSocial.maxIntervalMinutes) || 20;
+        if (document.getElementById('npcSocialChance')) document.getElementById('npcSocialChance').value = Math.round((Number(npcSocial.chancePerAttempt) || 0) * 100);
+        if (document.getElementById('npcSocialMaxRounds')) document.getElementById('npcSocialMaxRounds').value = Number(npcSocial.maxRounds) || 3;
         await loadLmStudioDevices(data.lmstudioGpu, data.lmstudioGgufPath);
         await loadTtsModels(data.ttsProvider || 'kokoro');
         await loadKokoroDevices(data.kokoroGpu);
@@ -1014,6 +1035,16 @@ let currentProvider = "gemini";
       const characterProvider = document.getElementById('characterProviderSelect')?.value || 'same';
       const lmstudioGpu = document.getElementById('lmstudioGpu')?.value || 'app';
       const lmstudioGgufPath = document.getElementById('lmstudioGguf')?.value || '';
+      const llmActionSwitches = {
+        CUT_TREES: document.getElementById('llmActionCutTrees')?.checked === true,
+        GATHER: document.getElementById('llmActionGather')?.checked === true,
+        LOOT_HOUSE: document.getElementById('llmActionLootHouse')?.checked === true,
+        FISH: document.getElementById('llmActionFish')?.checked === true,
+        EAT: document.getElementById('llmActionEat')?.checked === true,
+        DRINK: document.getElementById('llmActionDrink')?.checked === true,
+        IDLE: document.getElementById('llmActionIdle')?.checked === true,
+        TREAT_INJURIES: document.getElementById('llmActionTreatInjuries')?.checked === true
+      };
       const payload = {
         provider: currentProvider,
         characterProvider,
@@ -1033,6 +1064,7 @@ let currentProvider = "gemini";
         llmMaxTokens: Math.max(128, Math.min(32768, Math.round(Number(document.getElementById('llmMaxTokens')?.value) || 1800))),
         llmTemperature: Math.max(0, Math.min(2, Number(document.getElementById('llmTemperature')?.value ?? 0.8))),
         llmTimeoutSec: Math.max(5, Math.min(600, Math.round(Number(document.getElementById('llmTimeoutSec')?.value) || 60))),
+        llmActionSwitches,
         openaiKey: document.getElementById('openaiKey').value.trim(),
         hfToken: document.getElementById('hfToken')?.value.trim() || '',
         kokoroGpu,
@@ -1051,6 +1083,22 @@ let currentProvider = "gemini";
         });
         const data = await res.json();
         if (res.ok) {
+          const npcSocialSettings = {
+            enabled: document.getElementById('npcSocialEnabled')?.checked === true,
+            minIntervalMinutes: Math.max(1, Math.min(1440, Math.round(Number(document.getElementById('npcSocialMinInterval')?.value) || 8))),
+            maxIntervalMinutes: Math.max(1, Math.min(1440, Math.round(Number(document.getElementById('npcSocialMaxInterval')?.value) || 20))),
+            chancePerAttempt: Math.max(0, Math.min(1, Number(document.getElementById('npcSocialChance')?.value ?? 35) / 100)),
+            maxRounds: Math.max(1, Math.min(4, Math.round(Number(document.getElementById('npcSocialMaxRounds')?.value) || 3)))
+          };
+          const socialRes = await fetch('/api/npc-social/config', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ settings: npcSocialSettings })
+          });
+          if (!socialRes.ok) {
+            const socialError = await socialRes.json().catch(() => ({}));
+            throw new Error(socialError.error || 'Não foi possível salvar as opções de conversa NPC-NPC.');
+          }
           savedSttProvider = payload.sttProvider;
           savedSttLocalUrl = payload.sttLocalUrl;
           savedSttVoiceIsolation = payload.sttVoiceIsolation;

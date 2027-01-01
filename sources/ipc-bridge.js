@@ -27,6 +27,8 @@ const { getRelationshipEnumsCatalog } = require("./domain/relationship-enums");
 const { Character } = require("./domain/Character");
 const { resolveVoiceTargetCharacter } = require("./domain/npc-routing");
 const { planLootWithLlm } = require("./loot-planner");
+const { attemptNpcConversation } = require("./domain/npc-social");
+const { enrichWorldTelemetry, summarizeWorldTelemetry } = require("./domain/world-telemetry");
 
 const IPC_REQ_NAME = "living_ai_request.json";
 const IPC_RES_NAME = "living_ai_response.json";
@@ -38,6 +40,8 @@ const IPC_ENUM_REQ_NAME = "living_enum_request.json";
 const IPC_ENUMS_NAME = "living_relationship_enums.json";
 const IPC_HB_NAME = "living_heartbeat.json";
 const IPC_ROSTER_NAME = "living_npc_roster.json";
+const IPC_NPC_SOCIAL_REQ_NAME = "living_npc_social_request.json";
+const IPC_NPC_SOCIAL_RES_NAME = "living_npc_social_response.json";
 const VAD_SILENCE_MS = 3000;
 const syncedEnumDirs = new Set();
 
@@ -286,6 +290,10 @@ let isProcessing = false;
 let processingStartedAt = 0;
 let isProcessingLoot = false;
 let lootProcessingStartedAt = 0;
+let isProcessingSocial = false;
+let socialPollStartedAt = 0;
+let socialPairCursor = 0;
+let socialAttemptCounter = 0;
 
 function buildRelationshipEnumsPayload() {
   return getRelationshipEnumsCatalog();
@@ -374,7 +382,11 @@ function resolveWorldContextForNpc(npcId, sourceData = null) {
     inventory = latestHeartbeatData.nearestNpc.inventory;
   }
 
-  if (typeof hasWristWatch !== "boolean" && !Array.isArray(inventory)) return null;
+  const hasWorldTelemetry = Boolean(
+    sourceData?.worldTelemetry && typeof sourceData.worldTelemetry === "object"
+    || latestHeartbeatData?.worldTelemetry && typeof latestHeartbeatData.worldTelemetry === "object"
+  );
+  if (typeof hasWristWatch !== "boolean" && !Array.isArray(inventory) && !hasWorldTelemetry) return null;
   const ctx = {};
   if (typeof hasWristWatch === "boolean") {
     ctx.hasWristWatch = hasWristWatch;
@@ -382,6 +394,20 @@ function resolveWorldContextForNpc(npcId, sourceData = null) {
   }
   if (Array.isArray(inventory)) {
     ctx.inventory = inventory;
+  }
+  const worldTelemetrySource = sourceData?.worldTelemetry || latestHeartbeatData?.worldTelemetry;
+  if (worldTelemetrySource && typeof worldTelemetrySource === "object") {
+    const enrichedTelemetry = enrichWorldTelemetry(worldTelemetrySource);
+    if (enrichedTelemetry) {
+      const visitSource = sourceData?.visitedAreas || latestHeartbeatData?.visitedAreas;
+      const npcAreas = Array.isArray(visitSource)
+        ? visitSource
+        : (visitSource && id && Array.isArray(visitSource[id]) ? visitSource[id] : []);
+      ctx.worldTelemetry = {
+        ...enrichedTelemetry,
+        visitedAreas: npcAreas
+      };
+    }
   }
   return ctx;
 }
@@ -411,6 +437,7 @@ function computeResponseLatencyMs(playerAudioEndedAt, npcSpeechStartedAt) {
 async function runCharacterDialogueTurn({
   targetRef,
   playerText,
+  npcInitiated = false,
   requestId = null,
   resDir = null,
   voiceReplyEnabled = true,
@@ -465,9 +492,12 @@ async function runCharacterDialogueTurn({
   const facts = Array.isArray(storedMem.facts) ? storedMem.facts : [];
   const resolvedWorldContext = worldContext || resolveWorldContextForNpc(charEntity.id);
 
+  const dialogueText = String(playerText || "");
   logFn(
-    "PZ",
-    `[VOZ -> ${charEntity.fullname}] [Conf ${charEntity.trust.toFixed(2)} | Amiz ${charEntity.friendship.toFixed(2)}]: "${playerText}"`
+    npcInitiated ? "IA" : "PZ",
+    npcInitiated
+      ? `[INICIATIVA -> ${charEntity.fullname}] Iniciando conversa espontânea com o jogador.`
+      : `[VOZ -> ${charEntity.fullname}] [Conf ${charEntity.trust.toFixed(2)} | Amiz ${charEntity.friendship.toFixed(2)}]: "${dialogueText}"`
   );
   logFn("IA", `Processando resposta de ${charEntity.fullname} via [${String(config.provider || "lmstudio").toUpperCase()}]...`);
 
@@ -475,15 +505,19 @@ async function runCharacterDialogueTurn({
   const aiRes = await genReply(
     config,
     charEntity.toJSON(),
-    playerText,
+    dialogueText,
     history,
     facts,
-    resolvedWorldContext
+    resolvedWorldContext,
+    { npcInitiated: npcInitiated === true }
   );
   const llmSec = ((Date.now() - tStart) / 1000).toFixed(2);
+  if (aiRes?.actionValidationError) {
+    logFn("AVISO", `Ação da LLM bloqueada para ${charEntity.fullname}: ${aiRes.actionValidationError}`);
+  }
 
-  const deltaOutcome = charEntity.applyDeltas(aiRes.deltas || {});
-  const nextNickname = aiRes.nickname ? Character.sanitizeNickname(aiRes.nickname) : "";
+  const deltaOutcome = charEntity.applyDeltas(npcInitiated ? {} : (aiRes.deltas || {}));
+  const nextNickname = !npcInitiated && aiRes.nickname ? Character.sanitizeNickname(aiRes.nickname) : "";
   const nicknameChanged = Boolean(nextNickname && nextNickname !== (charEntity.nickname || ""));
   if (nicknameChanged) {
     charEntity.setNickname(nextNickname);
@@ -513,9 +547,11 @@ async function runCharacterDialogueTurn({
     );
   }
 
-  const newFacts = extractQuickFacts(playerText, facts);
+  const newFacts = npcInitiated ? [] : extractQuickFacts(dialogueText, facts);
   updateMem(charEntity.id, (cur) => {
-    cur.history.push({ role: "user", text: playerText, ts: new Date().toISOString() });
+    if (!npcInitiated) {
+      cur.history.push({ role: "user", text: dialogueText, ts: new Date().toISOString() });
+    }
     cur.history.push({ role: "model", text: aiRes.reply, ts: new Date().toISOString(), deltas: deltaOutcome.deltas });
     if (cur.history.length > 40) cur.history = cur.history.slice(-40);
     for (const nf of newFacts) cur.facts.push(nf);
@@ -578,8 +614,12 @@ async function runCharacterDialogueTurn({
     npcId: charEntity.id,
     npcName: charEntity.fullname,
     nickname: sanitizeForPzFont(charEntity.nickname || ""),
-    playerTranscript: sanitizeForPzFont(playerText),
+    playerTranscript: npcInitiated ? "" : sanitizeForPzFont(dialogueText),
+    npcInitiated: npcInitiated === true,
     reply: cleanReply,
+    action: npcInitiated ? "NONE" : (aiRes.action || "NONE"),
+    actionArgs: !npcInitiated && aiRes.actionArgs && typeof aiRes.actionArgs === "object" ? aiRes.actionArgs : {},
+    actionValidationError: npcInitiated ? null : (aiRes.actionValidationError || null),
     trust: charEntity.trust,
     friendship: charEntity.friendship,
     romance: charEntity.romance,
@@ -873,7 +913,8 @@ async function checkZomboidRequests() {
 
     safeWriteFileSync(reqFile, "");
     const playerMsg = String(requestData?.playerMessage || "").trim();
-    if (!playerMsg) return;
+    const npcInitiated = requestData?.npcInitiated === true;
+    if (!playerMsg && !npcInitiated) return;
 
     await audioIO.setVadPaused(true);
     const target = requestData.survivor || latestHeartbeatData?.nearestNpc || null;
@@ -881,6 +922,7 @@ async function checkZomboidRequests() {
     await runCharacterDialogueTurn({
       targetRef: target,
       playerText: playerMsg,
+      npcInitiated,
       requestId: requestData.id || null,
       resDir: pending.dir,
       voiceReplyEnabled: requestData.voiceReplyEnabled !== false,
@@ -1101,6 +1143,245 @@ async function checkLootRequestsFromGame(deps = null) {
   }
 }
 
+function buildNpcSocialCandidates(worldTelemetry, characters) {
+  const telemetry = worldTelemetry && typeof worldTelemetry === "object" ? worldTelemetry : {};
+  const nearby = Array.isArray(telemetry.nearbyNpcs) ? telemetry.nearbyNpcs : [];
+  const list = Array.isArray(characters) ? characters : [];
+  const byId = new Map();
+  for (const character of list) {
+    if (!character || !character.uuid) continue;
+    byId.set(String(character.id || ""), character);
+    byId.set(String(character.uuid), character);
+  }
+  const participantRows = nearby.map((entry) => {
+    const ref = String(entry?.id || entry?.uuid || "");
+    const character = byId.get(ref);
+    if (!character) return null;
+    return {
+      character,
+      x: Number(entry.x),
+      y: Number(entry.y),
+      z: Number(entry.z),
+      distance: Number(entry.distance),
+      distanceFrom: String(entry.distanceFrom || "")
+    };
+  }).filter(Boolean);
+
+  const rows = [];
+  const observerRef = String(telemetry.observerNpcId || "");
+  const observer = observerRef ? byId.get(observerRef) : null;
+  if (observer) {
+    const center = telemetry.center && typeof telemetry.center === "object" ? telemetry.center : {};
+    rows.push({ character: observer, x: Number(center.x), y: Number(center.y), z: Number(center.z) });
+  }
+
+  const candidates = [];
+  const addPair = (left, right, distance) => {
+    if (!left?.character || !right?.character || left.character.uuid === right.character.uuid) return;
+    if (!Number.isFinite(distance) || distance > 10) return;
+    if (Number.isFinite(left.z) && Number.isFinite(right.z) && Math.abs(left.z - right.z) > 1.5) return;
+    const key = [String(left.character.uuid), String(right.character.uuid)].sort().join("|");
+    if (candidates.some((candidate) => candidate.key === key)) return;
+    candidates.push({ key, first: left.character, second: right.character });
+  };
+
+  if (observer) {
+    const center = rows[0];
+    for (const row of participantRows) {
+      let distance = Number(row.distance);
+      if (Number.isFinite(center.x) && Number.isFinite(center.y) && Number.isFinite(row.x) && Number.isFinite(row.y)) {
+        distance = Math.hypot(center.x - row.x, center.y - row.y);
+      }
+      addPair(center, row, distance);
+    }
+  } else {
+    for (let i = 0; i < participantRows.length; i += 1) {
+      for (let j = i + 1; j < participantRows.length; j += 1) {
+        const a = participantRows[i];
+        const b = participantRows[j];
+        const distance = Number.isFinite(a.x) && Number.isFinite(a.y) && Number.isFinite(b.x) && Number.isFinite(b.y)
+          ? Math.hypot(a.x - b.x, a.y - b.y)
+          : Infinity;
+        addPair(a, b, distance);
+      }
+    }
+  }
+  return candidates;
+}
+
+async function checkNpcSocialConversations(deps = null) {
+  const d = deps && typeof deps === "object" ? deps : null;
+  const now = typeof d?.now === "function" ? d.now : () => Date.now();
+  const checkGameActive = d?.isGameActive || isGameActive;
+  if (isProcessingSocial || isProcessing || isProcessingLoot || !checkGameActive()) return null;
+  if (now() - socialPollStartedAt < 12000) return null;
+  socialPollStartedAt = now();
+
+  const heartbeat = d?.heartbeat || latestHeartbeatData;
+  const telemetry = heartbeat?.worldTelemetry;
+  if (!telemetry || typeof telemetry !== "object") return null;
+  const forcedRequest = (d?.findPendingIpcFile || findPendingIpcFile)(IPC_NPC_SOCIAL_REQ_NAME);
+  if (forcedRequest) return null;
+  const outputDir = d?.activeIpcDir || activeIpcDir;
+  const existingSocialResponse = safeStatSync(path.join(outputDir, IPC_NPC_SOCIAL_RES_NAME));
+  if (existingSocialResponse && existingSocialResponse.size > 0) return null;
+  const loadChars = d?.loadGeneratedCharacters || loadGeneratedCharacters;
+  const saveChars = d?.saveGeneratedCharacters || saveGeneratedCharacters;
+  const syncRoster = d?.syncNpcRosterToIpc || syncNpcRosterToIpc;
+  const getCfg = d?.getConfig || getConfig;
+  const attempt = d?.attemptNpcConversation || attemptNpcConversation;
+  const writeFile = d?.safeWriteFileSync || safeWriteFileSync;
+  const logFn = d?.addLog || addLog;
+  const list = loadChars();
+  const pairs = buildNpcSocialCandidates(telemetry, list);
+  if (pairs.length === 0) return null;
+
+  const selectedIndex = socialPairCursor % pairs.length;
+  socialPairCursor = (selectedIndex + 1) % pairs.length;
+  const pair = pairs[selectedIndex];
+  socialAttemptCounter += 1;
+  const reverse = (socialAttemptCounter % 2) === 0;
+  const initiator = reverse ? pair.second : pair.first;
+  const target = reverse ? pair.first : pair.second;
+  const zombies = telemetry.zombies && typeof telemetry.zombies === "object" ? telemetry.zombies : {};
+  const nearbyThreat = Number(zombies.pursuing) > 0;
+
+  isProcessingSocial = true;
+  try {
+    const result = await attempt({
+      config: getCfg(),
+      characters: list,
+      initiator,
+      target,
+      context: {
+        inRange: true,
+        nearbyThreat,
+        playerInCombat: false,
+        worldSummary: summarizeWorldTelemetry(telemetry)
+      },
+      saveCharacters: saveChars,
+      log: logFn,
+      now: now()
+    });
+    if (result?.started === true && result.conversation) {
+      syncRoster(list);
+      const payload = {
+        id: result.conversation.id,
+        ts: now(),
+        conversation: result.conversation
+      };
+      writeFile(path.join(outputDir, IPC_NPC_SOCIAL_RES_NAME), toAsciiJson(payload));
+      return payload;
+    }
+    return result;
+  } catch (error) {
+    logFn("ERRO", `Falha na conversa NPC-NPC: ${sanitizeForPzFont(error?.message || error)}`);
+    return { ok: false, error: error?.message || String(error) };
+  } finally {
+    isProcessingSocial = false;
+  }
+}
+
+async function checkForcedNpcSocialConversation(deps = null) {
+  const d = deps && typeof deps === "object" ? deps : null;
+  const checkGameActive = d?.isGameActive || isGameActive;
+  if (isProcessingSocial || isProcessing || isProcessingLoot || !checkGameActive()) return null;
+  const findPending = d?.findPendingIpcFile || findPendingIpcFile;
+  const pending = findPending(IPC_NPC_SOCIAL_REQ_NAME);
+  if (!pending) return null;
+
+  const readFile = d?.safeReadFileSync || safeReadFileSync;
+  const writeFile = d?.safeWriteFileSync || safeWriteFileSync;
+  const loadChars = d?.loadGeneratedCharacters || loadGeneratedCharacters;
+  const saveChars = d?.saveGeneratedCharacters || saveGeneratedCharacters;
+  const syncRoster = d?.syncNpcRosterToIpc || syncNpcRosterToIpc;
+  const getCfg = d?.getConfig || getConfig;
+  const statFile = d?.safeStatSync || safeStatSync;
+  const attempt = d?.attemptNpcConversation || attemptNpcConversation;
+  const now = d?.now || Date.now;
+  const logFn = d?.addLog || addLog;
+  const heartbeat = d?.heartbeat || latestHeartbeatData;
+  const telemetry = heartbeat?.worldTelemetry;
+  setActiveIpcDir(pending.dir || activeIpcDir);
+  const responseFile = path.join(pending.dir || activeIpcDir, IPC_NPC_SOCIAL_RES_NAME);
+  const existingResponse = statFile(responseFile);
+  if (existingResponse && existingResponse.size > 0) return null;
+
+  let payload = null;
+  let requestId = "";
+  try {
+    const raw = String(readFile(pending.filePath) || "").trim();
+    if (!raw) return null;
+    writeFile(pending.filePath, "");
+    const request = JSON.parse(raw);
+    requestId = String(request.id || "");
+    const initiatorRef = String(request.initiatorId || "");
+    const targetRef = String(request.targetId || "");
+    if (!initiatorRef || !targetRef || initiatorRef === targetRef) {
+      throw new Error("O pedido de conversa contém dois NPCs inválidos.");
+    }
+    if (!telemetry || typeof telemetry !== "object") {
+      throw new Error("A telemetria de proximidade dos NPCs ainda não chegou ao Bridge.");
+    }
+
+    const list = loadChars();
+    const findCharacter = (ref) => list.find((character) => character
+      && (String(character.id || "") === ref || String(character.uuid || "") === ref));
+    const initiator = findCharacter(initiatorRef);
+    const target = findCharacter(targetRef);
+    if (!initiator || !target || String(initiator.uuid || "") === String(target.uuid || "")) {
+      throw new Error("Um dos NPCs da conversa não está no roster atual.");
+    }
+
+    const pairKey = [String(initiator.uuid), String(target.uuid)].sort().join("|");
+    const pairIsNearby = buildNpcSocialCandidates(telemetry, list).some((pair) => pair.key === pairKey);
+    if (!pairIsNearby) throw new Error("O outro NPC não está mais próximo para conversar.");
+
+    const zombies = telemetry.zombies && typeof telemetry.zombies === "object" ? telemetry.zombies : {};
+    const nearbyThreat = Number(zombies.pursuing) > 0;
+    isProcessingSocial = true;
+    const result = await attempt({
+      config: getCfg(),
+      characters: list,
+      initiator,
+      target,
+      context: {
+        inRange: true,
+        nearbyThreat,
+        playerInCombat: false,
+        worldSummary: summarizeWorldTelemetry(telemetry)
+      },
+      saveCharacters: saveChars,
+      log: logFn,
+      now: now(),
+      force: true
+    });
+    if (!result?.started || !result.conversation) {
+      throw new Error(result?.reason === "unsafe_context"
+        ? "Há uma ameaça próxima. A conversa foi cancelada."
+        : "O Bridge não conseguiu iniciar a conversa.");
+    }
+
+    syncRoster(list);
+    payload = {
+      requestId,
+      id: result.conversation.id,
+      ts: now(),
+      conversation: result.conversation
+    };
+    writeFile(responseFile, toAsciiJson(payload));
+    return payload;
+  } catch (error) {
+    const message = sanitizeForPzFont(error?.message || error);
+    logFn("ERRO", `Falha na conversa forçada NPC-NPC: ${message}`);
+    payload = { requestId, id: requestId || `social_error_${now()}`, ts: now(), error: message };
+    if (pending.dir) writeFile(responseFile, toAsciiJson(payload));
+    return { ok: false, error: message };
+  } finally {
+    isProcessingSocial = false;
+  }
+}
+
 function startIpcPolling() {
   if (ipcPollingStarted) return;
   ipcPollingStarted = true;
@@ -1111,6 +1392,8 @@ function startIpcPolling() {
   setInterval(checkStatusUpdatesFromGame, 200);
   setInterval(checkZomboidRequests, 200);
   setInterval(checkLootRequestsFromGame, 200);
+  setInterval(checkForcedNpcSocialConversation, 200);
+  setInterval(checkNpcSocialConversations, 1000);
 }
 
 function getIpcStatus() {
@@ -1121,6 +1404,7 @@ function getIpcStatus() {
     watchedIpcDirs: getCandidateIpcDirs(),
     isProcessing,
     isProcessingLoot,
+    isProcessingSocial,
     vadActive: audioIO.isVadActive,
     nearestNpc: latestHeartbeatData?.nearestNpc || null
   };
@@ -1134,6 +1418,9 @@ module.exports = {
   checkEnumRequestsFromGame,
   checkZomboidRequests,
   checkLootRequestsFromGame,
+  checkForcedNpcSocialConversation,
+  checkNpcSocialConversations,
+  buildNpcSocialCandidates,
   buildRelationshipEnumsPayload,
   syncRelationshipEnumsToIpc,
   buildRosterPayload,

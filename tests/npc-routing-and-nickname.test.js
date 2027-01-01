@@ -213,6 +213,61 @@ test("generateCharacterChatReply parses LLM-assigned nickname alongside spoken c
   );
 });
 
+test("NPC-initiated conversation prompt starts the NPC speaking without inventing player input", async () => {
+  const char = {
+    id: "npc_starts_dialogue",
+    fullname: "Marta Lima",
+    age: 31,
+    gender: "female",
+    profession: "Cozinheira",
+    trust: 0.6,
+    friendship: 0.5,
+    romance: 0
+  };
+  let systemPrompt = "";
+  let userPrompt = "";
+  await withMockFetch(
+    async (_url, init) => {
+      const body = JSON.parse(init.body);
+      systemPrompt = body.systemInstruction.parts[0].text;
+      userPrompt = body.contents.at(-1).parts[0].text;
+      return {
+        ok: true,
+        async json() {
+          return {
+            candidates: [{ content: { parts: [{ text: JSON.stringify({
+              reply: "Você se importa se eu te contar uma ideia?",
+              nickname: "Cozinheira",
+              action: "EAT",
+              trustDelta: 0.08,
+              friendshipDelta: 0.08,
+              romanceDelta: 0.08
+            }) }] } }]
+          };
+        }
+      };
+    },
+    async () => {
+      const result = await generateCharacterChatReply(
+        { provider: "gemini", geminiKey: "test-key", ttsProvider: "sapi" },
+        char,
+        "",
+        [],
+        [],
+        null,
+        { npcInitiated: true }
+      );
+      assert.equal(result.reply, "Você se importa se eu te contar uma ideia?");
+      assert.equal(result.nickname, null);
+      assert.equal(result.action, "NONE");
+      assert.deepEqual(result.deltas, { trustDelta: 0, friendshipDelta: 0, romanceDelta: 0 });
+    }
+  );
+  assert.match(systemPrompt, /Você está iniciando a conversa/);
+  assert.match(userPrompt, /Inicie agora uma conversa curta com o jogador/);
+  assert.doesNotMatch(userPrompt, /Mensagem recebida agora/);
+});
+
 test("generateCharacterChatReply includes game time only when NPC wears a wristwatch and keeps it as secondary info", async () => {
   const char = {
     id: "npc_watch",
