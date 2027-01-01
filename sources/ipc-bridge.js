@@ -26,9 +26,12 @@ const { getTrustLevelInfo, getFriendshipLevelInfo, getRomanceLevelInfo } = requi
 const { getRelationshipEnumsCatalog } = require("./domain/relationship-enums");
 const { Character } = require("./domain/Character");
 const { resolveVoiceTargetCharacter } = require("./domain/npc-routing");
+const { planLootWithLlm } = require("./loot-planner");
 
 const IPC_REQ_NAME = "living_ai_request.json";
 const IPC_RES_NAME = "living_ai_response.json";
+const IPC_LOOT_REQ_NAME = "living_loot_request.json";
+const IPC_LOOT_RES_NAME = "living_loot_response.json";
 const IPC_VOICE_NAME = "living_voice_cmd.json";
 const IPC_STATUS_UPDATE_NAME = "living_status_update.json";
 const IPC_ENUM_REQ_NAME = "living_enum_request.json";
@@ -90,7 +93,8 @@ function getCandidateIpcDirs(forceRefresh = false) {
         if (
           ent.name.toLowerCase().includes("living") ||
           fs.existsSync(path.join(full, IPC_HB_NAME)) ||
-          fs.existsSync(path.join(full, IPC_REQ_NAME))
+          fs.existsSync(path.join(full, IPC_REQ_NAME)) ||
+          fs.existsSync(path.join(full, IPC_LOOT_REQ_NAME))
         ) {
           addDir(full);
         }
@@ -280,6 +284,8 @@ function isGameActive() {
 let gamePreviouslyActive = false;
 let isProcessing = false;
 let processingStartedAt = 0;
+let isProcessingLoot = false;
+let lootProcessingStartedAt = 0;
 
 function buildRelationshipEnumsPayload() {
   return getRelationshipEnumsCatalog();
@@ -904,6 +910,12 @@ async function tickWatchdogAndVad() {
     }
   }
 
+  if (isProcessingLoot && lootProcessingStartedAt > 0 && Date.now() - lootProcessingStartedAt > 75000) {
+    addLog("AVISO", "Watchdog detectou planejamento de loot longo (>75s). Destravando fila de loot IPC.");
+    isProcessingLoot = false;
+    lootProcessingStartedAt = 0;
+  }
+
   if (active && !gamePreviouslyActive) {
     addLog("VOZ", "🎙️ Modo Push-to-Talk ativo: segure [V] no jogo para gravar o microfone e solte para enviar.");
   } else if (gamePreviouslyActive && !active) {
@@ -913,8 +925,12 @@ async function tickWatchdogAndVad() {
     try { await audioIO.stopPlayback(); } catch (e) {}
     isProcessing = false;
     processingStartedAt = 0;
+    isProcessingLoot = false;
+    lootProcessingStartedAt = 0;
     clearFileInAllCandidates(IPC_REQ_NAME);
     clearFileInAllCandidates(IPC_RES_NAME);
+    clearFileInAllCandidates(IPC_LOOT_REQ_NAME);
+    clearFileInAllCandidates(IPC_LOOT_RES_NAME);
   }
 
   gamePreviouslyActive = active;
@@ -980,6 +996,111 @@ function checkStatusUpdatesFromGame() {
   }
 }
 
+async function checkLootRequestsFromGame(deps = null) {
+  if (isProcessingLoot) return null;
+  const d = deps && typeof deps === "object" ? deps : null;
+  const findPending = d?.findPendingIpcFile || (() => findPendingIpcFile(IPC_LOOT_REQ_NAME));
+  const readFile = d?.safeReadFileSync || safeReadFileSync;
+  const writeFile = d?.safeWriteFileSync || safeWriteFileSync;
+  const checkGameActive = d?.isGameActive || isGameActive;
+  const setIpcDir = d?.setActiveIpcDir || setActiveIpcDir;
+  const getCfg = d?.getConfig || getConfig;
+  const planLoot = d?.planLootWithLlm || planLootWithLlm;
+  const logFn = d?.addLog || addLog;
+
+  const pending = findPending(IPC_LOOT_REQ_NAME);
+  if (!pending) return null;
+
+  const reqFile = pending.filePath;
+  let requestData = null;
+  let requestId = "";
+  let npcId = "";
+  let npcName = "NPC";
+
+  try {
+    let raw = readFile(reqFile).trim();
+    if (!raw) return null;
+
+    const reqAgeMs = Date.now() - pending.mtimeMs;
+    if (!checkGameActive() && reqAgeMs > 20000) {
+      writeFile(reqFile, "");
+      return null;
+    }
+
+    setIpcDir(pending.dir);
+    isProcessingLoot = true;
+    lootProcessingStartedAt = Date.now();
+
+    try {
+      requestData = JSON.parse(raw);
+    } catch (e) {
+      await new Promise((r) => setTimeout(r, 60));
+      raw = readFile(reqFile).trim();
+      if (!raw) return null;
+      try {
+        requestData = JSON.parse(raw);
+      } catch (e2) {
+        if (reqAgeMs > 5000) {
+          writeFile(reqFile, "");
+          logFn("ERRO", `Falha ao interpretar ${IPC_LOOT_REQ_NAME}: ${e2.message}`);
+        }
+        return null;
+      }
+    }
+
+    writeFile(reqFile, "");
+    if (!requestData || typeof requestData !== "object" || Array.isArray(requestData)) {
+      throw new Error("Requisição de loot inválida.");
+    }
+
+    requestId = String(requestData.requestId ?? requestData.id ?? "").trim();
+    npcId = String(requestData?.npc?.id || requestData?.npcId || "").trim();
+    npcName = String(requestData?.npc?.fullname || npcId || "NPC").trim();
+
+    const config = getCfg();
+    const itemCount = Array.isArray(requestData.items) ? requestData.items.length : 0;
+    logFn("LOOT", `Planejando loot para ${npcName} (${itemCount} itens) via [${String(config?.provider || "lmstudio").toUpperCase()}]...`);
+
+    const plan = await planLoot({ requestData, config });
+    const responsePayload = {
+      ok: true,
+      requestId,
+      npcId,
+      takeIds: plan.takeIds,
+      dropIds: plan.dropIds,
+      reason: sanitizeForPzFont(plan.reason || ""),
+      ts: Date.now()
+    };
+
+    writeFile(path.join(pending.dir, IPC_LOOT_RES_NAME), toAsciiJson(responsePayload));
+    logFn(
+      "LOOT",
+      `Plano para ${npcName}: pegar [${plan.takeIds.join(", ")}] | largar [${plan.dropIds.join(", ")}]${responsePayload.reason ? ` — ${responsePayload.reason}` : ""}`
+    );
+    return responsePayload;
+  } catch (err) {
+    const errorMsg = sanitizeForPzFont(err?.message || "Erro desconhecido no planejamento de loot.");
+    logFn("ERRO", `Falha ao planejar loot para ${npcName}: ${errorMsg}`);
+    if (pending && pending.dir && requestData) {
+      const errorPayload = {
+        ok: false,
+        requestId,
+        npcId,
+        error: errorMsg,
+        takeIds: [],
+        dropIds: [],
+        ts: Date.now()
+      };
+      writeFile(path.join(pending.dir, IPC_LOOT_RES_NAME), toAsciiJson(errorPayload));
+      return errorPayload;
+    }
+    return null;
+  } finally {
+    isProcessingLoot = false;
+    lootProcessingStartedAt = 0;
+  }
+}
+
 function startIpcPolling() {
   if (ipcPollingStarted) return;
   ipcPollingStarted = true;
@@ -989,6 +1110,7 @@ function startIpcPolling() {
   setInterval(checkEnumRequestsFromGame, 200);
   setInterval(checkStatusUpdatesFromGame, 200);
   setInterval(checkZomboidRequests, 200);
+  setInterval(checkLootRequestsFromGame, 200);
 }
 
 function getIpcStatus() {
@@ -998,6 +1120,7 @@ function getIpcStatus() {
     activeIpcDir,
     watchedIpcDirs: getCandidateIpcDirs(),
     isProcessing,
+    isProcessingLoot,
     vadActive: audioIO.isVadActive,
     nearestNpc: latestHeartbeatData?.nearestNpc || null
   };
@@ -1010,6 +1133,7 @@ module.exports = {
   checkVoiceControlCommands,
   checkEnumRequestsFromGame,
   checkZomboidRequests,
+  checkLootRequestsFromGame,
   buildRelationshipEnumsPayload,
   syncRelationshipEnumsToIpc,
   buildRosterPayload,
