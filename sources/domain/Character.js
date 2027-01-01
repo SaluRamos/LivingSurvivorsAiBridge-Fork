@@ -30,6 +30,197 @@ function normalizeUnitScore(val, fallback = 0.5) {
   return Math.max(0, Math.min(1, Number(num.toFixed(2))));
 }
 
+function normalizeOptionalString(val, maxLen = 120) {
+  if (val === undefined || val === null) return undefined;
+  const trimmed = String(val).trim().slice(0, maxLen);
+  return trimmed || undefined;
+}
+
+function normalizeTraits(val) {
+  if (!Array.isArray(val)) return undefined;
+  const seen = new Set();
+  const out = [];
+  for (const item of val) {
+    const clean = String(item || "").trim();
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+  }
+  return out;
+}
+
+function normalizeSkills(val) {
+  if (!val || typeof val !== "object" || Array.isArray(val)) return undefined;
+  const out = {};
+  for (const [rawKey, rawLvl] of Object.entries(val)) {
+    const key = String(rawKey || "").trim();
+    if (!key) continue;
+    const num = Number(rawLvl);
+    if (!Number.isFinite(num)) continue;
+    out[key] = Math.max(0, Math.min(10, Math.round(num)));
+  }
+  return out;
+}
+
+function normalizeColorRgb(val) {
+  if (!val) return null;
+  let r;
+  let g;
+  let b;
+  if (typeof val === "string") {
+    const hex = val.trim().replace(/^#/, "");
+    if (/^[0-9a-f]{6}$/i.test(hex)) {
+      r = parseInt(hex.slice(0, 2), 16) / 255;
+      g = parseInt(hex.slice(2, 4), 16) / 255;
+      b = parseInt(hex.slice(4, 6), 16) / 255;
+    } else {
+      return null;
+    }
+  } else if (Array.isArray(val) && val.length >= 3) {
+    r = Number(val[0]);
+    g = Number(val[1]);
+    b = Number(val[2]);
+  } else if (typeof val === "object") {
+    r = Number(val.r);
+    g = Number(val.g);
+    b = Number(val.b);
+  } else {
+    return null;
+  }
+  if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) return null;
+  if (r > 1 || g > 1 || b > 1) {
+    r /= 255;
+    g /= 255;
+    b /= 255;
+  }
+  const round4 = (n) => Math.max(0, Math.min(1, Math.round(n * 10000) / 10000));
+  return { r: round4(r), g: round4(g), b: round4(b) };
+}
+
+function normalizeClothingVisualEntry(entry) {
+  if (!entry || typeof entry !== "object") return null;
+  const fullType = String(entry.fullType || "").trim();
+  if (!fullType) return null;
+  const out = { fullType };
+  if (entry.slot !== undefined && entry.slot !== null) {
+    const slot = String(entry.slot).trim();
+    if (slot) out.slot = slot;
+  }
+  const tint = normalizeColorRgb(entry.tint);
+  if (tint) out.tint = tint;
+  if (entry.textureChoice !== undefined && entry.textureChoice !== null && Number.isFinite(Number(entry.textureChoice))) {
+    out.textureChoice = Math.max(0, Math.floor(Number(entry.textureChoice)));
+  }
+  if (entry.baseTexture !== undefined && entry.baseTexture !== null && Number.isFinite(Number(entry.baseTexture))) {
+    out.baseTexture = Math.max(0, Math.floor(Number(entry.baseTexture)));
+  }
+  return out;
+}
+
+function cloneClothingVisualEntry(entry) {
+  const out = { fullType: entry.fullType };
+  if (entry.slot) out.slot = entry.slot;
+  if (entry.tint) out.tint = { ...entry.tint };
+  if (entry.textureChoice !== undefined) out.textureChoice = entry.textureChoice;
+  if (entry.baseTexture !== undefined) out.baseTexture = entry.baseTexture;
+  return out;
+}
+
+function normalizeVisual(val) {
+  if (val === undefined) return undefined;
+  if (val === null) return null;
+  if (typeof val !== "object" || Array.isArray(val)) return undefined;
+
+  const rawSkin = Number(val.skinIndex);
+  const skinIndex = Number.isFinite(rawSkin) ? Math.max(0, Math.min(4, Math.round(rawSkin))) : 0;
+  const rawPitch = Number(val.pzVoicePitch);
+  const pzVoicePitch = Number.isFinite(rawPitch)
+    ? Math.max(0.5, Math.min(2.0, Math.round(rawPitch * 1000) / 1000))
+    : 1.0;
+
+  return {
+    skinIndex,
+    chestHair: Boolean(val.chestHair),
+    hairModel: String(val.hairModel ?? "").trim(),
+    hairColor: normalizeColorRgb(val.hairColor),
+    hairStubble: Boolean(val.hairStubble),
+    beardModel: String(val.beardModel ?? "").trim(),
+    beardColor: normalizeColorRgb(val.beardColor),
+    beardStubble: Boolean(val.beardStubble),
+    pzVoice: String(val.pzVoice ?? "").trim(),
+    pzVoicePitch,
+    clothing: Array.isArray(val.clothing)
+      ? val.clothing.map(normalizeClothingVisualEntry).filter(Boolean)
+      : []
+  };
+}
+
+function cloneVisual(visual) {
+  if (!visual) return visual;
+  return {
+    skinIndex: visual.skinIndex,
+    chestHair: visual.chestHair,
+    hairModel: visual.hairModel,
+    hairColor: visual.hairColor ? { ...visual.hairColor } : null,
+    hairStubble: visual.hairStubble,
+    beardModel: visual.beardModel,
+    beardColor: visual.beardColor ? { ...visual.beardColor } : null,
+    beardStubble: visual.beardStubble,
+    pzVoice: visual.pzVoice,
+    pzVoicePitch: visual.pzVoicePitch,
+    clothing: Array.isArray(visual.clothing) ? visual.clothing.map(cloneClothingVisualEntry) : []
+  };
+}
+
+function normalizeStartingInventory(val) {
+  if (val === undefined) return undefined;
+  if (val === null) return null;
+  if (!Array.isArray(val)) return undefined;
+  const out = [];
+  for (const item of val) {
+    if (!item || typeof item !== "object") continue;
+    const fullType = String(item.fullType || "").trim();
+    if (!fullType) continue;
+    const rawQty = Number(item.quantity);
+    const quantity = Number.isFinite(rawQty) ? Math.max(1, Math.min(999, Math.round(rawQty))) : 1;
+    const hasCond = item.condition !== undefined && item.condition !== null && Number.isFinite(Number(item.condition));
+    const entry = {
+      fullType,
+      quantity,
+      condition: hasCond ? Math.max(0, Number(item.condition)) : null,
+      equipped: Boolean(item.equipped),
+      slot: item.slot !== undefined && item.slot !== null ? String(item.slot).trim() : ""
+    };
+    const tint = normalizeColorRgb(item.tint);
+    if (tint) entry.tint = tint;
+    if (item.textureChoice !== undefined && item.textureChoice !== null && Number.isFinite(Number(item.textureChoice))) {
+      entry.textureChoice = Math.max(0, Math.floor(Number(item.textureChoice)));
+    }
+    if (item.baseTexture !== undefined && item.baseTexture !== null && Number.isFinite(Number(item.baseTexture))) {
+      entry.baseTexture = Math.max(0, Math.floor(Number(item.baseTexture)));
+    }
+    out.push(entry);
+  }
+  return out;
+}
+
+function cloneStartingInventory(list) {
+  if (!Array.isArray(list)) return list;
+  return list.map((item) => {
+    const out = {
+      fullType: item.fullType,
+      quantity: item.quantity,
+      condition: item.condition,
+      equipped: item.equipped,
+      slot: item.slot
+    };
+    if (item.tint) out.tint = { ...item.tint };
+    if (item.textureChoice !== undefined) out.textureChoice = item.textureChoice;
+    if (item.baseTexture !== undefined) out.baseTexture = item.baseTexture;
+    return out;
+  });
+}
+
 class Character {
   static sanitizeNickname(raw) {
     if (raw === null || raw === undefined) return "";
@@ -85,6 +276,12 @@ class Character {
 
     this.frequency = Number.isFinite(Number(data.frequency)) ? Math.round(Number(data.frequency)) : null;
     this.createdAt = data.createdAt || new Date().toISOString();
+
+    this.professionId = normalizeOptionalString(data.professionId, 80);
+    this.traits = normalizeTraits(data.traits);
+    this.skills = normalizeSkills(data.skills);
+    this.visual = normalizeVisual(data.visual);
+    this.startingInventory = normalizeStartingInventory(data.startingInventory);
   }
 
   isMinor() {
@@ -148,6 +345,33 @@ class Character {
     };
   }
 
+  appendCustomizationFields(target, includeNulls = false) {
+    if (this.professionId !== undefined) {
+      target.professionId = this.professionId;
+    }
+    if (this.traits !== undefined) {
+      target.traits = [...this.traits];
+    }
+    if (this.skills !== undefined) {
+      target.skills = { ...this.skills };
+    }
+    if (this.visual !== undefined) {
+      if (this.visual !== null) {
+        target.visual = cloneVisual(this.visual);
+      } else if (includeNulls) {
+        target.visual = null;
+      }
+    }
+    if (this.startingInventory !== undefined) {
+      if (Array.isArray(this.startingInventory)) {
+        target.startingInventory = cloneStartingInventory(this.startingInventory);
+      } else if (includeNulls) {
+        target.startingInventory = null;
+      }
+    }
+    return target;
+  }
+
   toRosterEntry(index = 0) {
     const loc = this.spawnLocation || {};
     const defaultFreq = 100100 + index * 200;
@@ -176,7 +400,7 @@ class Character {
           romanceLabel: relationshipRomance.disabled ? "" : relationshipRomance.label
         };
       });
-    return {
+    return this.appendCustomizationFields({
       id: this.id,
       uuid: this.uuid,
       fullname: this.fullname,
@@ -198,11 +422,11 @@ class Character {
       trustLabel: trustInfo.label,
       friendshipLabel: friendshipInfo.label,
       romanceLabel: romanceInfo.disabled ? "" : romanceInfo.label
-    };
+    }, false);
   }
 
   toJSON() {
-    return {
+    return this.appendCustomizationFields({
       id: this.id,
       uuid: this.uuid,
       fullname: this.fullname,
@@ -227,7 +451,7 @@ class Character {
       romance: this.isMinor() ? 0 : this.romance,
       state: { ...this.state },
       createdAt: this.createdAt
-    };
+    }, true);
   }
 
   static fromJSON(data) {

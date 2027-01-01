@@ -376,6 +376,47 @@
       flex-wrap: wrap;
       gap: 14px;
     }
+    .stt-preview-panel {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      margin-top: 14px;
+      padding: 14px 16px;
+      border-radius: 12px;
+      background: rgba(15, 23, 42, 0.48);
+      border: 1px solid rgba(255, 255, 255, 0.09);
+    }
+    .stt-preview-title {
+      color: #e2e8f0;
+      font-size: 14px;
+      font-weight: 600;
+    }
+    .stt-preview-heading .card-desc {
+      margin: 4px 0 0;
+    }
+    .stt-preview-controls,
+    .stt-preview-mode-buttons {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+    .stt-preview-controls > span {
+      color: var(--text-muted);
+      font-size: 12px;
+    }
+    .stt-preview-playback {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .stt-preview-mode-buttons .btn {
+      flex: 1 1 190px;
+    }
+    .stt-preview-playback audio {
+      width: 100%;
+      min-height: 40px;
+    }
     .stt-isolation-pill {
       display: inline-flex;
       align-items: center;

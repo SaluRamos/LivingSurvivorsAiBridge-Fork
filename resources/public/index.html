@@ -7,7 +7,8 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/styles.css?v=2">
+  <link rel="stylesheet" href="/styles.css?v=3">
+  <link rel="stylesheet" href="/npc-studio.css?v=1">
 </head>
 <body>
   <header>
@@ -27,7 +28,7 @@
 
   <nav style="display:flex; flex-wrap:wrap; gap:10px; padding:14px 32px 0; max-width:1400px; width:100%; margin:0 auto;">
     <button type="button" id="tabBtnMain" class="btn btn-primary" style="flex:0 0 auto; padding:10px 20px;" onclick="switchTab('main')">Principal (IA &amp; Monitor)</button>
-    <button type="button" id="tabBtnVoices" class="btn btn-secondary" style="flex:0 0 auto; padding:10px 20px;" onclick="switchTab('voices')">NPC's</button>
+    <button type="button" id="tabBtnNpcStudio" class="btn btn-secondary" style="flex:0 0 auto; padding:10px 20px;" onclick="switchTab('npc-studio')">NPC's</button>
     <button type="button" id="tabBtnStt" class="btn btn-secondary" style="flex:0 0 auto; padding:10px 20px;" onclick="switchTab('stt')">Testar Transcripter</button>
     <button type="button" id="tabBtnAnimationViewer" class="btn btn-secondary" style="flex:0 0 auto; padding:10px 20px;" onclick="switchTab('animation-viewer')">Animações 3D</button>
   </nav>
@@ -133,13 +134,12 @@
         </select>
         <label for="sttLocalUrl" style="margin-top:10px;">Endpoint local compatível com OpenAI:</label>
         <input type="text" id="sttLocalUrl" value="http://127.0.0.1:8000/v1/audio/transcriptions" />
-        <label for="sttVoiceIsolation" style="margin-top:10px;">Isolamento de voz (redução de som ambiente):</label>
+        <label for="sttVoiceIsolation" style="margin-top:10px;">Supressão de ruído:</label>
         <select id="sttVoiceIsolation" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
-          <option value="standard">Padrão — Isola voz e remove ruído ambiente (recomendado)</option>
-          <option value="aggressive">Forte — Para ambientes barulhentos (ventilador, TV, teclado)</option>
-          <option value="off">Desativado — Áudio bruto do microfone</option>
+          <option value="standard">Supressão de ruído — Reduz som ambiente (recomendado)</option>
+          <option value="off">Sem supressão — Áudio bruto do microfone</option>
         </select>
-        <small style="display:block; margin-top:5px; color:#94a3b8;">Somente o método selecionado será usado. Para uso local, inicie um servidor Whisper compatível. O isolamento de voz limpa ruídos de fundo antes da transcrição. Groq, OpenAI e Gemini enviam o áudio à nuvem.</small>
+        <small style="display:block; margin-top:5px; color:#94a3b8;">Somente o método selecionado será usado. Para uso local, inicie um servidor Whisper compatível. A supressão reduz ruídos de fundo antes da transcrição. Groq, OpenAI e Gemini enviam o áudio à nuvem.</small>
       </div>
 
       <!-- Parâmetros da IA (LLM) -->
@@ -240,158 +240,6 @@
     </div>
   </main>
 
-  <!-- Aba 2: Criador de NPCs -->
-  <section id="tabVoices" style="display:none; flex-direction:column; gap:20px; max-width:1400px; width:100%; margin:0 auto; padding:24px 32px;">
-    <div class="card">
-      <div class="card-title" id="npcCreatorTitle">Criador de NPCs</div>
-      <p class="card-desc">Gere um personagem com a IA e salve-o na lista. As opções de voz e o teste ficam na conversa de cada NPC.</p>
-
-      <div style="display:grid; grid-template-columns: 1.6fr 1fr; gap:12px; margin-bottom:12px;">
-        <div>
-          <label for="npcNameInput">Nome do Personagem:</label>
-          <input type="text" id="npcNameInput" oninput="onNpcNameInput()" placeholder="Ex: Marcos Silva..." />
-        </div>
-        <div>
-          <label for="genCity">Cidade de Spawn (<span id="mapResTotal">5843</span> casas):</label>
-          <select id="genCity" onchange="refreshNpcPromptPreview()" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
-            <option value="random" selected>Aleatória (Todo Knox Country)</option>
-          </select>
-        </div>
-      </div>
-
-      <div style="display:grid; grid-template-columns: 1fr 1fr 1fr; gap:12px; margin-bottom:12px;">
-        <div>
-          <label for="genAgeRange">Faixa de Idade (Aleatório):</label>
-          <select id="genAgeRange" onchange="refreshNpcPromptPreview()" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
-            <option value="random" selected>Aleatório</option>
-            <option value="0-12">0 - 12 anos</option>
-            <option value="12-18">12 - 18 anos</option>
-            <option value="18-25">18 - 25 anos</option>
-            <option value="25-35">25 - 35 anos</option>
-            <option value="35-50">35 - 50 anos</option>
-            <option value="50-65">50 - 65 anos</option>
-            <option value="65-90">65 - 90 anos</option>
-          </select>
-        </div>
-        <div>
-          <label for="genGender">Sexo (Aleatório):</label>
-          <select id="genGender" onchange="refreshNpcPromptPreview()" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
-            <option value="random" selected>Aleatório</option>
-            <option value="male">Masculino</option>
-            <option value="female">Feminino</option>
-          </select>
-        </div>
-        <div>
-          <label for="genProfession">Profissão (Aleatório):</label>
-          <select id="genProfession" onchange="refreshNpcPromptPreview()" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
-            <option value="random" selected>Aleatório</option>
-            <option value="Alfaiate">Alfaiate</option>
-            <option value="Bombeiro">Bombeiro</option>
-            <option value="Carpinteiro">Carpinteiro</option>
-            <option value="Chapista">Chapista</option>
-            <option value="Chef">Chef</option>
-            <option value="Desempregado">Desempregado (Profissão Personalizada)</option>
-            <option value="Eletricista">Eletricista</option>
-            <option value="Enfermeiro">Enfermeiro</option>
-            <option value="Engenheiro">Engenheiro</option>
-            <option value="Fazendeiro">Fazendeiro</option>
-            <option value="Ferreiro">Ferreiro</option>
-            <option value="Guarda Florestal">Guarda Florestal</option>
-            <option value="Guia de Pesca">Guia de Pesca</option>
-            <option value="Ladrão">Ladrão</option>
-            <option value="Lenhador">Lenhador</option>
-            <option value="Mecânico">Mecânico</option>
-            <option value="Médico">Médico</option>
-            <option value="Pecuarista">Pecuarista</option>
-            <option value="Pedreiro">Pedreiro</option>
-            <option value="Personal Trainer">Personal Trainer</option>
-            <option value="Policial">Policial</option>
-            <option value="Segurança">Segurança</option>
-            <option value="Soldador">Soldador</option>
-            <option value="Técnico">Técnico</option>
-            <option value="Veterano">Veterano</option>
-          </select>
-        </div>
-      </div>
-
-      <div style="margin-bottom:12px; padding:10px 12px; border-radius:8px; background:rgba(15,23,42,0.7); border:1px solid rgba(255,255,255,0.1);">
-        <label style="display:flex; align-items:center; gap:9px; cursor:pointer; color:#e2e8f0;">
-          <input type="checkbox" id="genThinkingEnabled" style="accent-color:#38bdf8; width:16px; height:16px;" />
-          <span>Usar modo thinking ao gerar personagens</span>
-        </label>
-        <div style="margin:5px 0 0 25px; font-size:0.78rem; color:#94a3b8;">Aplica aos rascunhos e à geração de NPCs quando o modelo oferece suporte. Conversas usam thinking desligado.</div>
-      </div>
-
-      <div style="margin-bottom:12px;">
-        <label for="npcDescInput">Descrição / Background do NPC:</label>
-        <textarea id="npcDescInput" rows="6" oninput="onNpcDescInput()" placeholder="História, profissão, personalidade, aparência, estilo caricato ou base para gerar com 'Aleatório'..." style="width:100%; min-height:150px; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14); font-family:inherit; resize:vertical;"></textarea>
-      </div>
-
-      <div style="margin-bottom:12px;">
-        <label for="npcPromptPreview">Prompt enviado para a LLM (prévia antes de gerar):</label>
-        <textarea id="npcPromptPreview" rows="20" readonly style="width:100%; padding:10px; border-radius:8px; background:rgba(2,6,23,0.75); color:#94a3b8; border:1px solid rgba(255,255,255,0.1); font-family:'JetBrains Mono', monospace; font-size:11.5px; line-height:1.45; resize:vertical;"></textarea>
-      </div>
-
-      <div class="btn-row" style="margin-top:14px;">
-        <button type="button" class="btn btn-secondary" id="btnRandomNpc" onclick="generateDraftNpc()">Aleatório</button>
-        <button type="button" class="btn btn-secondary" style="border:1px solid rgba(52,211,153,0.45); color:#34d399;" onclick="saveCurrentNpcToList()">Salvar</button>
-      </div>
-      <div class="alert-banner" id="voiceAlertBox"></div>
-    </div>
-
-    <!-- Card: Mapa Interativo do Project Zomboid (Build 42) -->
-    <div class="card">
-      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:10px;">
-        <div>
-          <div class="card-title" style="margin-bottom:2px;">Mapa Interativo do Project Zomboid (Build 42)</div>
-          <div style="font-size:0.82rem; color:var(--text-muted);">Arraste para mover &bull; Scroll para zoom &bull; Clique para marcar ponto vermelho e capturar coordenadas reais</div>
-        </div>
-        <div style="display:flex; gap:8px; align-items:center;">
-          <select id="mapJumpCity" onchange="jumpMapToSelectedCity()" style="padding:8px 10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14); font-size:0.84rem;">
-            <option value="">Ir para cidade...</option>
-          </select>
-          <button type="button" class="btn btn-secondary" style="padding:8px 12px; font-size:0.84rem; flex:0 0 auto;" onclick="resetPzMapView()">Resetar Visão</button>
-        </div>
-      </div>
-
-      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:10px; padding:8px 12px; border-radius:8px; background:rgba(15,23,42,0.7); border:1px solid rgba(255,255,255,0.08); font-size:0.84rem;">
-        <div id="mapClickedInfo" style="color:#f87171; font-weight:600;">Clique no mapa para marcar um ponto vermelho (X, Y, Z=0).</div>
-        <div id="mapHoverCoord" style="font-family:'JetBrains Mono', monospace; color:#94a3b8;">Cursor: X=--, Y=--</div>
-      </div>
-
-      <div style="position:relative; width:100%;">
-        <canvas id="pzMapCanvas" style="width:100%; height:460px; display:block; border-radius:10px; background:#09111a; cursor:grab; border:1px solid rgba(255,255,255,0.12);"></canvas>
-
-        <!-- Controle vertical de Andares (Eixo Z: Poroes/Bunkers <-> Arranha-ceus) -->
-        <div style="position:absolute; right:14px; top:50%; transform:translateY(-50%); display:flex; flex-direction:column; align-items:center; width:46px; background:rgba(15,23,42,0.88); border:1px solid rgba(255,255,255,0.18); border-radius:999px; box-shadow:0 8px 24px rgba(0,0,0,0.45); backdrop-filter:blur(8px); overflow:hidden; user-select:none;">
-          <button type="button" title="Subir andar (+Z)" onclick="changePzFloor(1)" style="width:100%; height:44px; background:transparent; border:none; color:#f8fafc; font-size:22px; font-weight:600; cursor:pointer; line-height:1;">+</button>
-          <div onclick="setPzFloor(0)" title="Clique para voltar ao Térreo (Z=0)" style="width:100%; padding:6px 2px; text-align:center; border-top:1px solid rgba(255,255,255,0.1); border-bottom:1px solid rgba(255,255,255,0.1); cursor:pointer;">
-            <div style="font-size:10px; color:#94a3b8; letter-spacing:0.5px;">ANDAR</div>
-            <div id="mapFloorLabel" style="font-size:13px; font-weight:700; color:#38bdf8; font-family:'JetBrains Mono', monospace;">Z=0</div>
-          </div>
-          <button type="button" title="Descer andar (-Z)" onclick="changePzFloor(-1)" style="width:100%; height:44px; background:transparent; border:none; color:#f8fafc; font-size:22px; font-weight:600; cursor:pointer; line-height:1;">&minus;</button>
-        </div>
-      </div>
-    </div>
-
-    <!-- Card: Lista de NPCs Salvos -->
-    <div class="card">
-      <div class="card-title">NPCs Salvos (<span id="genCountLabel">0</span>)</div>
-      <p class="card-desc">Clique em um personagem salvo para ver o background completo, coordenadas no mapa Build 42, relações e conversar com ele.</p>
-
-      <div style="display:grid; grid-template-columns: 280px 1fr; gap:16px;">
-        <div>
-          <div id="genList" style="max-height:340px; overflow-y:auto; display:flex; flex-direction:column; gap:6px;">
-            <div style="font-size:0.84rem; color:var(--text-muted);">Nenhum NPC salvo ainda.</div>
-          </div>
-        </div>
-        <div id="genDetailBox" style="background:rgba(15,23,42,0.65); border:1px solid rgba(255,255,255,0.08); border-radius:10px; padding:14px;">
-          <div style="color:var(--text-muted); font-size:0.9rem;">Use <strong>Aleatório</strong> ou preencha os campos acima e clique em <strong>Salvar</strong>.</div>
-        </div>
-      </div>
-    </div>
-  </section>
-
   <section id="tabStt" style="display:none; flex-direction:column; gap:20px; max-width:1400px; width:100%; margin:0 auto; padding:24px 32px;">
     <div class="card">
       <div class="card-title">Transcrição de voz em tempo real</div>
@@ -407,11 +255,10 @@
         </div>
         <div class="stt-live-controls">
           <label for="sttIsolationQuickSelect" class="stt-isolation-pill">
-            <span>Isolamento de voz</span>
+            <span>Supressão de ruído</span>
             <select id="sttIsolationQuickSelect" onchange="onQuickIsolationChange(this.value)">
-              <option value="standard">Padrão</option>
-              <option value="aggressive">Forte</option>
-              <option value="off">Desativado</option>
+              <option value="standard">Com supressão</option>
+              <option value="off">Sem supressão</option>
             </select>
           </label>
           <div class="stt-meter-wrap" title="Nível do microfone">
@@ -420,6 +267,24 @@
               <div class="stt-meter-fill" id="sttMicMeterFill"></div>
             </div>
           </div>
+        </div>
+      </div>
+
+      <div class="stt-preview-panel">
+        <div class="stt-preview-heading">
+          <div class="stt-preview-title">Ouvir supressão de ruído</div>
+          <p class="card-desc">Grave até 30 segundos e compare o mesmo áudio sem supressão e com supressão de ruído.</p>
+        </div>
+        <div class="stt-preview-controls">
+          <button type="button" class="btn btn-secondary" id="btnSttAudioPreviewRecord" onclick="toggleSttAudioPreviewRecording()">Gravar áudio de teste</button>
+          <span id="sttAudioPreviewStatus" role="status">A gravação será usada somente para esta comparação.</span>
+        </div>
+        <div id="sttAudioPreviewPlayback" class="stt-preview-playback" style="display:none;">
+          <div class="stt-preview-mode-buttons">
+            <button type="button" class="btn btn-secondary" id="btnSttPreviewOff" onclick="playSttAudioPreview('off')" disabled>Ouvir sem supressão</button>
+            <button type="button" class="btn btn-secondary" id="btnSttPreviewSuppressed" onclick="playSttAudioPreview('standard')" disabled>Ouvir com supressão</button>
+          </div>
+          <audio id="sttAudioPreviewPlayer" controls preload="none" aria-label="Reprodução do áudio de teste"></audio>
         </div>
       </div>
 
@@ -495,11 +360,15 @@
     </div>
   </section>
 
+  <section id="tabNpcStudio" class="npc-studio-tab" style="display:none; flex-direction:column; gap:20px; max-width:1440px; width:100%; margin:0 auto; padding:24px 32px;"></section>
+
   <script src="/vendor/three.js"></script>
   <script src="/vendor/OrbitControls.js"></script>
   <script src="/vendor/XLoader.js"></script>
   <script src="/stt-live.js"></script>
   <script src="/animation-viewer.js?v=16"></script>
-  <script src="/app.js"></script>
+  <script src="/npc-studio-3d.js?v=1"></script>
+  <script src="/npc-studio.js?v=1"></script>
+  <script src="/app.js?v=4"></script>
 </body>
 </html>

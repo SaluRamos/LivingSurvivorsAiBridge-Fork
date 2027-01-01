@@ -11,6 +11,7 @@ const { getConfig, saveConfig, recentLogs, addLog } = require("../config-store")
 const { getIpcStatus } = require("../ipc-bridge");
 const { transcribeWavBuffer } = require("../stt-engine");
 const { normalizeIsolationMode } = require("../voice-isolation");
+const { processSttAudioPreview } = require("../stt-audio-preview");
 const {
   startKokoroServerIfInstalled,
   startChatterboxServerIfSelected,
@@ -191,6 +192,47 @@ async function handleSystemRoutes(req, res, url) {
         addLog("ERRO", `Erro no teste de texto: ${err.message}`);
         res.writeHead(500, { "Content-Type": "application/json; charset=utf-8" });
         res.end(JSON.stringify({ success: false, error: err.message }));
+      }
+    });
+    return true;
+  }
+
+  // Prévia de áudio do microfone do painel (WAV PCM 16-bit, sem persistência).
+  if (url.pathname === "/api/stt-audio-preview" && req.method === "POST") {
+    const chunks = [];
+    const maxBytes = 8 * 1024 * 1024;
+    let totalBytes = 0;
+    let tooLarge = false;
+    req.on("data", chunk => {
+      totalBytes += chunk.length;
+      if (totalBytes > maxBytes) {
+        tooLarge = true;
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      if (tooLarge) {
+        res.writeHead(413, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: "A gravação excedeu o limite de 8 MB." }));
+        return;
+      }
+      try {
+        const wavBuffer = Buffer.concat(chunks, totalBytes);
+        const result = processSttAudioPreview(wavBuffer, url.searchParams.get("mode"));
+        addLog("TESTE", `Prévia de áudio processada com supressão [${result.mode}]${result.mode === "off" ? "" : `, redução medida ${result.noiseReductionDb} dB`}.`);
+        res.writeHead(200, {
+          "Content-Type": "audio/wav",
+          "Content-Length": String(result.wavBuffer.length),
+          "Cache-Control": "no-store",
+          "X-Stt-Preview-Mode": result.mode,
+          "X-Stt-Preview-Noise-Reduction-Db": String(result.noiseReductionDb)
+        });
+        res.end(result.wavBuffer);
+      } catch (err) {
+        addLog("ERRO", `Falha na prévia de áudio STT: ${err.message}`);
+        res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
       }
     });
     return true;

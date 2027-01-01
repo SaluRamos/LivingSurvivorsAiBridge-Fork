@@ -2,7 +2,7 @@
  * Living Survivors AI - sources/voice-isolation.js
  * Isolamento de voz por DSP (sem dependências nativas) para reduzir erros de transcrição
  * causados por som ambiente (ventoinha, ruído de fundo, zumbido 50/60Hz, chiado, cliques):
- *   1. Remoção de DC + Filtro Passa-Alta Butterworth 4ª ordem (95–115 Hz) + Passa-Baixa (7.2 kHz)
+ *   1. Remoção de DC + Filtro Passa-Alta Butterworth 4ª ordem (95 Hz) + Passa-Baixa (7.2 kHz)
  *   2. Supressão espectral Wiener Decision-Directed (Ephraim-Malah) em STFT com ponderação na banda vocal
  *   3. Gate suave de atividade vocal com hangover pré/pós-fala (evita cortes de consoantes e cliques)
  *   4. Normalização segura pós-isolamento (amplifica apenas fala real, nunca ruído ambiente)
@@ -28,16 +28,6 @@ const ISOLATION_PRESETS = {
     ddAlpha: 0.9,
     gateFloor: 0.12,
     noiseFrameRatio: 0.18
-  },
-  aggressive: {
-    mode: "aggressive",
-    highPassHz: 115,
-    lowPassHz: 6800,
-    overSub: 1.8,
-    spectralFloor: 0.04,
-    ddAlpha: 0.92,
-    gateFloor: 0.05,
-    noiseFrameRatio: 0.22
   }
 };
 
@@ -48,7 +38,6 @@ function normalizeIsolationMode(value) {
   if (value === true) return "standard";
   const norm = String(value || "standard").trim().toLowerCase();
   if (norm === "off" || norm === "none" || norm === "disabled" || norm === "desativado") return "off";
-  if (norm === "aggressive" || norm === "high" || norm === "strong" || norm === "forte") return "aggressive";
   return "standard";
 }
 

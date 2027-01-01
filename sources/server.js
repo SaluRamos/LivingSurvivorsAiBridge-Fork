@@ -21,6 +21,7 @@ const handleMapRoutes = require("./routes/map");
 const handleCharacterRoutes = require("./routes/characters");
 const handleAnimationViewerRoutes = require("./routes/animation-viewer");
 const handleNpcSocialRoutes = require("./routes/npc-social");
+const handlePzAssetsRoutes = require("./routes/pz-assets");
 
 // Proteção global anti-crash: mantém o servidor online mesmo em erros transitórios
 process.on("uncaughtException", (err) => {
@@ -36,8 +37,11 @@ const STATIC_FILES = {
   "/": { file: "index.html", type: "text/html; charset=utf-8" },
   "/index.html": { file: "index.html", type: "text/html; charset=utf-8" },
   "/styles.css": { file: "styles.css", type: "text/css; charset=utf-8" },
+  "/npc-studio.css": { file: "npc-studio.css", type: "text/css; charset=utf-8" },
   "/stt-live.js": { file: "stt-live.js", type: "application/javascript; charset=utf-8" },
   "/animation-viewer.js": { file: "animation-viewer.js", type: "application/javascript; charset=utf-8" },
+  "/npc-studio-3d.js": { file: "npc-studio-3d.js", type: "application/javascript; charset=utf-8" },
+  "/npc-studio.js": { file: "npc-studio.js", type: "application/javascript; charset=utf-8" },
   "/vendor/XLoader.js": { file: "vendor/XLoader.js", type: "application/javascript; charset=utf-8" },
   "/vendor/THREE-LICENSE.txt": { file: "vendor/THREE-LICENSE.txt", type: "text/plain; charset=utf-8" },
   "/app.js": { file: "app.js", type: "application/javascript; charset=utf-8" }
@@ -54,7 +58,8 @@ const routeHandlers = [
   handleMapRoutes,
   handleCharacterRoutes,
   handleAnimationViewerRoutes,
-  handleNpcSocialRoutes
+  handleNpcSocialRoutes,
+  handlePzAssetsRoutes
 ];
 
 const server = http.createServer(async (req, res) => {

@@ -625,33 +625,31 @@ test("generateRandomCharacter keeps explicit fullname when JSON omits fullname",
   );
 });
 
-test("NPC creator UI removes personality dropdown, includes all 25 PZ B42 professions, and provides inline name editing", () => {
+test("NPC UI consolidates into NPC's tab (#tabBtnNpcStudio), includes all 25 PZ B42 professions, and supports identity/profile editing", () => {
   const fs = require("node:fs");
   const path = require("node:path");
   const html = fs.readFileSync(path.join(__dirname, "..", "resources", "public", "index.html"), "utf8");
   const appJs = fs.readFileSync(path.join(__dirname, "..", "resources", "public", "app.js"), "utf8");
+  const studioJs = fs.readFileSync(path.join(__dirname, "..", "resources", "public", "npc-studio.js"), "utf8");
   const charactersRoute = fs.readFileSync(path.join(__dirname, "..", "sources", "routes", "characters.js"), "utf8");
 
   assert.doesNotMatch(html, /genPersonality/);
   assert.doesNotMatch(appJs, /genPersonality/);
-  assert.match(html, /id="genProfession"/);
-  assert.match(appJs, /genProfession/);
+  assert.doesNotMatch(html, /id="tabBtnVoices"/);
+  assert.doesNotMatch(html, /id="tabVoices"/);
+  assert.doesNotMatch(appJs, /tabVoices|tabBtnVoices|genProfession/);
+  assert.match(html, /id="tabBtnNpcStudio"[^>]*>NPC's<\/button>/);
+  assert.doesNotMatch(html, /Edição de NPC's/);
+  assert.doesNotMatch(studioJs, /Edição Avançada de NPCs/);
   assert.equal(PZ_B42_PROFESSIONS.length, 25);
   for (const prof of PZ_B42_PROFESSIONS) {
-    assert.ok(html.includes(`<option value="${prof.value}">`), `missing profession option ${prof.value}`);
+    assert.ok(studioJs.includes(`legacyValue: "${prof.value}"`), `missing profession ${prof.value} in npc-studio.js`);
   }
-  assert.match(html, /id="npcNameInput"[^>]*oninput="onNpcNameInput\(\)"/);
-  assert.match(appJs, /getDraftFullnameSeed/);
-  assert.match(appJs, /id="btnNpcNameEditToggle"/);
-  assert.match(appJs, /id="btnNpcAgeEditToggle"/);
-  assert.match(appJs, /id="btnNpcGenderEditToggle"/);
-  assert.match(appJs, /id="btnNpcBackstoryEditToggle"/);
-  assert.match(appJs, /Relacionamento \(Confiança, Amizade/);
-  assert.doesNotMatch(appJs, /Aparência:/);
-  assert.doesNotMatch(appJs, /<strong>Valores:<\/strong>/);
-  assert.doesNotMatch(appJs, /Teimosia|Empatia|Coragem/);
-  assert.match(appJs, /toggleNpcFieldEdit/);
-  assert.match(appJs, /\/api\/characters\/profile/);
+  assert.match(studioJs, /id="nsStep1Name"/);
+  assert.match(studioJs, /id="nsStep1ExactAge"/);
+  assert.match(studioJs, /id="nsStep1Gender"/);
+  assert.match(studioJs, /id="nsStep1Desc"/);
+  assert.match(studioJs, /\/api\/characters\/save/);
   assert.match(charactersRoute, /\/api\/characters\/profile/);
 });
 

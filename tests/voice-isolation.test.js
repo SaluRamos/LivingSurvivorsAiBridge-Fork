@@ -2,6 +2,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
+const { PassThrough } = require("node:stream");
 
 const {
   normalizeIsolationMode,
@@ -11,7 +12,9 @@ const {
 } = require("../sources/voice-isolation");
 const { enhanceCapturedMicWav } = require("../sources/audio-io");
 const { transcribeWavBuffer } = require("../sources/stt-engine");
-const { sanitizeConfigUpdates } = require("../sources/routes/system");
+const { processSttAudioPreview } = require("../sources/stt-audio-preview");
+const handleSystemRoutes = require("../sources/routes/system");
+const { sanitizeConfigUpdates } = handleSystemRoutes;
 const sttLive = require("../resources/public/stt-live");
 
 function segmentRms(samples, startSec, endSec, sampleRate = 16000) {
@@ -62,8 +65,8 @@ test("normalizeIsolationMode maps modes and booleans cleanly", () => {
   assert.equal(normalizeIsolationMode(undefined), "standard");
   assert.equal(normalizeIsolationMode(true), "standard");
   assert.equal(normalizeIsolationMode("standard"), "standard");
-  assert.equal(normalizeIsolationMode("aggressive"), "aggressive");
-  assert.equal(normalizeIsolationMode("forte"), "aggressive");
+  assert.equal(normalizeIsolationMode("aggressive"), "standard");
+  assert.equal(normalizeIsolationMode("forte"), "standard");
   assert.equal(normalizeIsolationMode("off"), "off");
   assert.equal(normalizeIsolationMode(false), "off");
 });
@@ -88,10 +91,9 @@ test("isolateVoiceFromWav suppresses 60Hz hum and ambient hiss while preserving 
   const cleanSnr = cleanSpeechRms / Math.max(1e-6, cleanNoiseRms);
   assert.ok(cleanSnr > rawSnr * 3, `Expected SNR to improve >=3x (raw=${rawSnr.toFixed(2)}, clean=${cleanSnr.toFixed(2)})`);
 
-  const resAgg = isolateVoiceFromWav(noisyWav, { mode: "aggressive" });
-  const aggParsed = parseWavPcm16(resAgg.wavBuffer);
-  const aggNoiseRms = segmentRms(aggParsed.samples, 0.05, 0.30);
-  assert.ok(aggNoiseRms <= cleanNoiseRms * 1.1);
+  const legacyMode = isolateVoiceFromWav(noisyWav, { mode: "aggressive" });
+  assert.equal(legacyMode.mode, "standard");
+  assert.deepEqual(legacyMode.wavBuffer, resStandard.wavBuffer);
 });
 
 test("isolateVoiceFromWav suppresses pure sub-bass rumble without amplifying it", () => {
@@ -104,6 +106,51 @@ test("isolateVoiceFromWav suppresses pure sub-bass rumble without amplifying it"
   assert.equal(res.applied, true);
   assert.equal(res.hasSpeech, false);
   assert.ok(res.boostedPeak < res.rawPeak * 0.4, `Expected rumble peak to drop sharply (${res.rawPeak} -> ${res.boostedPeak})`);
+});
+
+test("STT audio preview preserves raw audio and processes one noise-suppression mode", () => {
+  const noisyWav = createNoisySpeechWav();
+  const raw = processSttAudioPreview(noisyWav, "off");
+  const suppressed = processSttAudioPreview(noisyWav, "standard");
+  const legacyHeavy = processSttAudioPreview(noisyWav, "aggressive");
+
+  assert.equal(raw.mode, "off");
+  assert.equal(raw.applied, false);
+  assert.strictEqual(raw.wavBuffer, noisyWav);
+  assert.equal(suppressed.mode, "standard");
+  assert.equal(legacyHeavy.mode, "standard");
+  assert.equal(parseWavPcm16(suppressed.wavBuffer).sampleRate, 16000);
+  assert.ok(suppressed.applied);
+  assert.deepEqual(legacyHeavy.wavBuffer, suppressed.wavBuffer);
+  assert.throws(() => processSttAudioPreview(Buffer.from("not a wav"), "standard"), /WAV válido/);
+});
+
+test("POST /api/stt-audio-preview serves the raw WAV for the no-suppression mode", async () => {
+  const wavBuffer = createNoisySpeechWav();
+  const req = new PassThrough();
+  req.method = "POST";
+  let responseStatus = 0;
+  let responseHeaders = {};
+  let responseBody = null;
+  const responseDone = new Promise((resolve) => {
+    const res = {
+      writeHead(status, headers) {
+        responseStatus = status;
+        responseHeaders = headers;
+      },
+      end(body) {
+        responseBody = body;
+        resolve();
+      }
+    };
+    handleSystemRoutes(req, res, new URL("http://localhost/api/stt-audio-preview?mode=off"));
+  });
+
+  req.end(wavBuffer);
+  await responseDone;
+  assert.equal(responseStatus, 200);
+  assert.equal(responseHeaders["Content-Type"], "audio/wav");
+  assert.deepEqual(responseBody, wavBuffer);
 });
 
 test("enhanceCapturedMicWav and transcribeWavBuffer integrate voice isolation without breaking non-WAV tests", async () => {
@@ -161,11 +208,14 @@ test("stt-live speech-band filter rejects 50Hz ambient rumble relative to 1kHz s
 });
 
 test("sanitizeConfigUpdates validates sttVoiceIsolation and UI exposes isolation controls", () => {
-  assert.equal(sanitizeConfigUpdates({ sttVoiceIsolation: "aggressive" }, {}).updates.sttVoiceIsolation, "aggressive");
+  assert.equal(sanitizeConfigUpdates({ sttVoiceIsolation: "aggressive" }, {}).updates.sttVoiceIsolation, "standard");
   assert.equal(sanitizeConfigUpdates({ sttVoiceIsolation: "off" }, {}).updates.sttVoiceIsolation, "off");
   assert.equal(sanitizeConfigUpdates({ sttVoiceIsolation: "invalid" }, {}).updates.sttVoiceIsolation, "standard");
 
   const html = fs.readFileSync(path.join(__dirname, "..", "resources", "public", "index.html"), "utf8");
   assert.match(html, /id="sttVoiceIsolation"/);
   assert.match(html, /id="sttIsolationQuickSelect"/);
+  assert.match(html, /id="btnSttPreviewOff"/);
+  assert.match(html, /id="btnSttPreviewSuppressed"/);
+  assert.doesNotMatch(html, /id="btnSttPreviewHeavy"/);
 });

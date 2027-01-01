@@ -687,19 +687,6 @@
     { key: "combat", label: "Combate", patterns: ["bob_attack", "bob_aim", "attack", "combat"] }
   ];
 
-  const ITEM_TYPE_FILTERS = [
-    { id: "all", label: "Todos" },
-    { id: "weapon", label: "Armas" },
-    { id: "clothing", label: "Roupas" },
-    { id: "container", label: "Bolsas/Mochilas" },
-    { id: "food", label: "Comida" },
-    { id: "literature", label: "Literatura" },
-    { id: "drainable", label: "Consumíveis" },
-    { id: "radio", label: "Rádio/Eletrônicos" },
-    { id: "moveable", label: "Móveis" },
-    { id: "normal", label: "Geral" }
-  ];
-
   /* --------------------------------------------------------------------------
    * 2. Utilitários de Formatação, Cor e Segurança HTML
    * -------------------------------------------------------------------------- */
@@ -831,7 +818,7 @@
 
   const state = {
     initialized: false,
-    screen: 0, // 0=gallery, 1=identity, 2=profession, 3=appearance, 4=inventory
+    screen: 0, // 0=gallery, 1=identity, 2=profession, 3=appearance, 4=inventory, 5=spawn
     editingExisting: false,
     maxStepReached: 1,
     saving: false,
@@ -887,16 +874,47 @@
     step4InvView: "grid",
     step4CatSearch: "",
     step4CatCategory: "all",
-    step4CatType: "all",
     step4CatView: "grid",
     step4CatLimit: 120,
     step4WeightResult: null,
-    step4Notice: null
+    step4Notice: null,
+
+    step5Notice: null,
+    map: {
+      data: null,
+      loading: false,
+      cam: { x: 8500, y: 8000, scale: 0.055 },
+      z: 0,
+      zMeta: { minZ: -17, maxZ: 27, floorCounts: {} },
+      roomsCache: {},
+      cleanup: null,
+      resizeObserver: null
+    },
+
+    relEnums: null,
+    chatTargetId: null,
+    chatSenderKey: "player",
+    chatFilter: "all",
+    chatTtsEnabled: false,
+    chatDetailed: false,
+    chatContactSearch: "",
+    chatShowRelPanel: true,
+    chatSending: false,
+    chatError: null,
+    groupChat: { history: [], facts: [], loaded: false },
+    chatRelationships: {},
+    chatInputByTarget: {},
+    chatSttMsByTarget: {},
+    chatPending: null,
+    chatOpenMenuGroupIdx: null,
+    chatEditing: null,
+    chatPreserveScrollTop: null
   };
 
   let promptPreviewTimer = null;
   let serverWeightTimer = null;
   let activePopoverCleanup = null;
+  let chatMenuDismissCleanup = null;
   let tooltipEl = null;
 
   /* --------------------------------------------------------------------------
@@ -1218,11 +1236,12 @@
 
   async function ensureSupportingData() {
     await ensureCatalogLoaded();
-    const [charsRes, townsRes, voicesRes, animRes] = await Promise.all([
+    const [charsRes, townsRes, voicesRes, animRes, enumsRes] = await Promise.all([
       ApiClient.getJson("/api/characters", { ok: false, characters: [] }),
       ApiClient.getJson("/api/map/towns", null),
       ApiClient.getJson("/api/voices", null),
-      ApiClient.getJson("/api/animation-viewer/catalog", null)
+      ApiClient.getJson("/api/animation-viewer/catalog", null),
+      ApiClient.getJson("/api/relationships/enums", null)
     ]);
 
     if (charsRes && Array.isArray(charsRes.characters)) {
@@ -1239,6 +1258,9 @@
     }
     if (animRes?.ok && Array.isArray(animRes.animations)) {
       state.animationsCatalog = animRes.animations;
+    }
+    if (enumsRes?.ok) {
+      state.relEnums = enumsRes;
     }
     // Pré-carrega catálogo completo de itens em segundo plano
     ensureItemsLoaded();
@@ -2219,8 +2241,14 @@
     if (state.screen === 3 && nextScreen !== 3) {
       disposeViewport3D();
     }
+    if (state.screen === 5 && nextScreen !== 5) {
+      disposeSpawnMap();
+    }
+    if (state.screen === "chat" && nextScreen !== "chat") {
+      window.LivingTranscripter?.stopExternal?.({ flushPending: false });
+    }
     state.screen = nextScreen;
-    if (nextScreen > 0) {
+    if (typeof nextScreen === "number" && nextScreen > 0) {
       state.maxStepReached = Math.max(state.maxStepReached, nextScreen);
     }
     renderCurrentScreen();
@@ -2232,7 +2260,8 @@
       { n: 1, label: "1. Identidade" },
       { n: 2, label: "2. Profissão e Traços" },
       { n: 3, label: "3. Aparência e Vestuário" },
-      { n: 4, label: "4. Inventário Inicial" }
+      { n: 4, label: "4. Inventário Inicial" },
+      { n: 5, label: "5. Local de Spawn" }
     ];
     const genderLabel = d?.gender === "female" ? "Feminino" : "Masculino";
     const ageLabel = Number.isFinite(Number(d?.age)) ? `${d.age}a` : "Idade aleat.";
@@ -2281,7 +2310,7 @@
           if (!ok) return;
           return;
         }
-        if (state.screen === 3 && targetStep === 4) {
+        if (state.screen === 3 && targetStep >= 4) {
           syncClothingToInventory(state.draft);
         }
         navigateToScreen(targetStep);
@@ -2367,10 +2396,10 @@
         <div class="ns-gallery-header">
           <div class="ns-gallery-title-wrap">
             <div class="ns-gallery-title">
-              <span>Edição Avançada de NPCs</span>
+              <span>NPC's</span>
               <span class="ns-badge">${state.characters.length} NPCs</span>
             </div>
-            <div class="ns-gallery-sub">Crie um novo sobrevivente em 4 etapas (Identidade, Profissão & Traços, Aparência 3D e Inventário) ou clique em um card para editar.</div>
+            <div class="ns-gallery-sub">Crie um novo sobrevivente em 5 etapas (Identidade, Profissão &amp; Traços, Aparência 3D, Inventário e Spawn) ou use o chat/edição em qualquer card.</div>
           </div>
           <div class="ns-gallery-toolbar">
             <div class="ns-search-wrap">
@@ -2389,7 +2418,7 @@
         <div class="ns-npc-card ns-npc-card-create" id="nsCardCreateNew" role="button" tabindex="0" aria-label="Criar Novo NPC">
           <div class="ns-create-plus">+</div>
           <div class="ns-create-title">Criar Novo NPC</div>
-          <div class="ns-create-sub">Editor em 4 etapas</div>
+          <div class="ns-create-sub">Editor em 5 etapas</div>
         </div>
         ${filtered.map((c) => {
           const profLabel = findProfessionByIdOrLabel(c.professionId || c.profession)?.label || c.profession || "Sobrevivente";
@@ -2403,6 +2432,9 @@
               </div>
               ${town ? `<span class="ns-card-top-badge">${esc(town)}</span>` : ""}
               <div class="ns-card-actions">
+                <button type="button" class="ns-icon-btn is-chat" data-card-chat="${esc(c.id)}" title="Conversar com ${esc(c.fullname)}" aria-label="Chat com ${esc(c.fullname)}">
+                  <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+                </button>
                 <button type="button" class="ns-icon-btn" data-card-edit="${esc(c.id)}" title="Editar NPC" aria-label="Editar ${esc(c.fullname)}">
                   <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
                 </button>
@@ -2459,6 +2491,8 @@
       state.step3Notice = null;
       state.step3ClothesTouched = false;
       state.step4Notice = null;
+      state.step5Notice = null;
+      state.map.z = 0;
       state.step1PromptPreview = "";
       navigateToScreen(1);
     };
@@ -2472,47 +2506,34 @@
       }
     });
 
-    const openExistingNpc = (id) => {
-      const found = state.characters.find((c) => c.id === id);
-      if (!found) return;
-      state.draft = hydrateDraftFromNpc(found);
-      state.editingExisting = true;
-      state.maxStepReached = 4;
-      state.step1City = found.spawnLocation?.baseTown || found.spawnLocation?.town || "random";
-      state.step1Gender = state.draft.gender;
-      state.step1AgeRange = "random";
-      const prof = findProfessionByIdOrLabel(state.draft.professionId || state.draft.profession);
-      state.step1Profession = prof?.legacyValue || prof?.label || "random";
-      state.step1Notice = null;
-      state.galleryNotice = null;
-      state.step2Notice = null;
-      state.step3Notice = null;
-      state.step3ClothesTouched = true;
-      state.step4Notice = null;
-      navigateToScreen(1);
-    };
-
     container.querySelectorAll("[data-npc-id]").forEach((card) => {
       const npcId = card.dataset.npcId;
       const npcObj = state.characters.find((c) => c.id === npcId);
       if (npcObj) populateNpcCardThumbnail(card, npcObj);
 
       card.addEventListener("click", (e) => {
-        if (e.target.closest("[data-card-delete]") || e.target.closest("[data-card-edit]")) return;
-        openExistingNpc(npcId);
+        if (e.target.closest("[data-card-chat]") || e.target.closest("[data-card-delete]") || e.target.closest("[data-card-edit]")) return;
+        openExistingNpcById(npcId);
       });
       card.addEventListener("keydown", (e) => {
         if (e.key === "Enter" || e.key === " ") {
           e.preventDefault();
-          openExistingNpc(npcId);
+          openExistingNpcById(npcId);
         }
+      });
+    });
+
+    container.querySelectorAll("[data-card-chat]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        openNpcChat(btn.dataset.cardChat);
       });
     });
 
     container.querySelectorAll("[data-card-edit]").forEach((btn) => {
       btn.addEventListener("click", (e) => {
         e.stopPropagation();
-        openExistingNpc(btn.dataset.cardEdit);
+        openExistingNpcById(btn.dataset.cardEdit);
       });
     });
 
@@ -2533,7 +2554,6 @@
           if (data?.ok) {
             state.characters = Array.isArray(data.characters) ? data.characters : state.characters.filter((c) => c.id !== npcId);
             renderScreenGallery(container);
-            if (typeof window.loadCharacters === "function") window.loadCharacters();
           }
         } catch (err) {
           await showConfirmModal({ title: "Erro ao excluir", message: err.message, confirmLabel: "OK", confirmDanger: false });
@@ -2546,18 +2566,26 @@
    * 11. TELA 1: Identidade & Background (Etapa 1)
    * -------------------------------------------------------------------------- */
 
+  function autoFitTextareaHeight(el, minHeight = 140) {
+    if (!el) return;
+    el.style.height = "auto";
+    const h = el.scrollHeight > 0 ? Math.max(minHeight, el.scrollHeight + 6) : minHeight;
+    el.style.height = `${h}px`;
+  }
+
   async function refreshStep1PromptPreview(container) {
     const box = container?.querySelector("#nsPromptPreview");
     if (!state.draft) return;
+    const loc = state.draft.spawnLocation;
     const payload = {
-      city: state.step1City || "random",
+      city: loc?.baseTown || loc?.town || "random",
       gender: state.step1Gender || "random",
       ageRange: state.step1AgeRange || "random",
-      profession: state.step1Profession || "random",
+      profession: "random",
       fullname: state.draft.fullname || "",
       description: state.draft.personality?.backstory || "",
-      z: state.draft.spawnLocation?.z ?? 0,
-      fixedLocation: state.draft.spawnLocation || null
+      z: loc?.z ?? 0,
+      fixedLocation: loc || null
     };
     const data = await ApiClient.postJson("/api/characters/preview-prompt", payload).catch(() => null);
     if (data?.ok && data.fullPrompt) {
@@ -2678,16 +2706,10 @@
       d.visual.beardStubble = false;
     }
 
-    // Garante spawnLocation preenchido
-    if (!d.spawnLocation) {
-      d.spawnLocation = await resolveSpawnLocationForStep1();
+    // Mantém a profissão escolhida na Etapa 2 (ou padrão inicial) sem sobrescrever na Etapa 1
+    if (!d.professionId) {
+      applyProfessionSelection("unemployed", true);
     }
-
-    // Sincroniza profissão escolhida para Etapa 2
-    const nextProfId = (state.step1Profession && state.step1Profession !== "random")
-      ? (findProfessionByIdOrLabel(state.step1Profession)?.id || "unemployed")
-      : (d.professionId || "unemployed");
-    applyProfessionSelection(nextProfId, nextProfId !== d.professionId);
 
     state.step1Notice = null;
     navigateToScreen(targetStep);
@@ -2696,40 +2718,19 @@
 
   function renderScreenIdentity(container) {
     const d = state.draft;
-    const cat = state.catalog || buildCatalogFromApi(null);
-    const profOptions = [...cat.professions].sort((a, b) => a.label.localeCompare(b.label, "pt-BR"));
-    const loc = d.spawnLocation;
 
     container.innerHTML = `
       ${renderWizardTopBar(1)}
       <div class="ns-panel">
         <div class="card-title" style="margin-bottom:4px;">Criador de NPCs</div>
-        <p class="card-desc" style="margin-bottom:16px;">Defina a identidade, cidade de spawn e histórico do sobrevivente ou gere um rascunho aleatório com a IA.</p>
+        <p class="card-desc" style="margin-bottom:16px;">Defina a identidade e o histórico do sobrevivente ou gere um rascunho aleatório com a IA.</p>
 
-        <div class="ns-form-grid-2">
-          <div>
-            <label class="ns-label" for="nsStep1Name">Nome do Personagem:</label>
-            <input type="text" id="nsStep1Name" class="ns-input" value="${esc(d.fullname)}" placeholder="Ex: Marcos Silva..." />
-          </div>
-          <div>
-            <label class="ns-label" for="nsStep1City">Cidade de Spawn (${state.totalResidences} casas):</label>
-            <select id="nsStep1City" class="ns-select">
-              <option value="random" ${state.step1City === "random" ? "selected" : ""}>Aleatória (Todo Knox Country)</option>
-              ${state.towns.map((t) => `
-                <option value="${esc(t.name)}" ${normKey(state.step1City) === normKey(t.name) ? "selected" : ""}>
-                  ${esc(t.name)} (${t.residenceCount || 0} casas)
-                </option>
-              `).join("")}
-            </select>
-            ${loc ? `
-              <div class="ns-spawn-chip">
-                <span>${esc(loc.town || "Knox")} &middot; ${esc(loc.street || "Local")} (${Math.round(loc.x)}, ${Math.round(loc.y)}, Z=${loc.z || 0})</span>
-              </div>
-            ` : ""}
-          </div>
+        <div style="margin-bottom:12px;">
+          <label class="ns-label" for="nsStep1Name">Nome do Personagem:</label>
+          <input type="text" id="nsStep1Name" class="ns-input" value="${esc(d.fullname)}" placeholder="Ex: Marcos Silva..." />
         </div>
 
-        <div class="ns-form-grid-3">
+        <div class="ns-form-grid-2">
           <div>
             <label class="ns-label" for="nsStep1AgeRange">Faixa de Idade (Aleatório):</label>
             <div class="ns-age-pair">
@@ -2749,18 +2750,6 @@
               <option value="female" ${state.step1Gender === "female" ? "selected" : ""}>Feminino</option>
             </select>
           </div>
-          <div>
-            <label class="ns-label" for="nsStep1Profession">Profissão (Aleatório):</label>
-            <select id="nsStep1Profession" class="ns-select">
-              <option value="random" ${state.step1Profession === "random" ? "selected" : ""}>Aleatório</option>
-              ${profOptions.map((p) => {
-                const val = p.legacyValue || p.label;
-                const sel = normKey(state.step1Profession) === normKey(val) || normKey(state.step1Profession) === normKey(p.id);
-                const disp = p.id === "unemployed" ? "Desempregado (Profissão Personalizada)" : p.label;
-                return `<option value="${esc(val)}" ${sel ? "selected" : ""}>${esc(disp)}</option>`;
-              }).join("")}
-            </select>
-          </div>
         </div>
 
         <div class="ns-thinking-box">
@@ -2773,7 +2762,7 @@
 
         <div style="margin-bottom:12px;">
           <label class="ns-label" for="nsStep1Desc">Descrição / Background do NPC:</label>
-          <textarea id="nsStep1Desc" class="ns-textarea" rows="6" placeholder="História, profissão, personalidade, aparência, estilo caricato ou base para gerar com 'Aleatório'...">${esc(d.personality?.backstory || "")}</textarea>
+          <textarea id="nsStep1Desc" class="ns-textarea ns-textarea-autosize" rows="6" placeholder="História, personalidade, aparência, estilo caricato ou base para gerar com 'Aleatório'...">${esc(d.personality?.backstory || "")}</textarea>
         </div>
 
         <div>
@@ -2795,15 +2784,13 @@
     `;
 
     bindWizardTopBar(container);
+    const descEl = container.querySelector("#nsStep1Desc");
+    autoFitTextareaHeight(descEl, 140);
+    requestAnimationFrame(() => autoFitTextareaHeight(descEl, 140));
     if (!state.step1PromptPreview) scheduleStep1PromptPreview(container);
 
     container.querySelector("#nsStep1Name")?.addEventListener("input", (e) => {
       state.draft.fullname = e.target.value;
-      scheduleStep1PromptPreview(container);
-    });
-    container.querySelector("#nsStep1City")?.addEventListener("change", (e) => {
-      state.step1City = e.target.value;
-      state.draft.spawnLocation = null;
       scheduleStep1PromptPreview(container);
     });
     container.querySelector("#nsStep1AgeRange")?.addEventListener("change", (e) => {
@@ -2829,21 +2816,11 @@
       }
       scheduleStep1PromptPreview(container);
     });
-    container.querySelector("#nsStep1Profession")?.addEventListener("change", (e) => {
-      state.step1Profession = e.target.value;
-      if (e.target.value !== "random") {
-        const p = findProfessionByIdOrLabel(e.target.value);
-        if (p) {
-          state.draft.professionId = p.id;
-          state.draft.profession = p.label;
-        }
-      }
-      scheduleStep1PromptPreview(container);
-    });
     container.querySelector("#nsStep1Thinking")?.addEventListener("change", (e) => {
       state.step1Thinking = e.target.checked;
     });
-    container.querySelector("#nsStep1Desc")?.addEventListener("input", (e) => {
+    descEl?.addEventListener("input", (e) => {
+      autoFitTextareaHeight(e.target, 140);
       state.draft.personality = { ...(state.draft.personality || {}), backstory: e.target.value };
       scheduleStep1PromptPreview(container);
     });
@@ -2856,10 +2833,10 @@
 
       try {
         const data = await ApiClient.postJson("/api/characters/generate-draft", {
-          city: state.step1City || "random",
+          city: "random",
           gender: state.step1Gender || "random",
           ageRange: state.step1AgeRange || "random",
-          profession: state.step1Profession || "random",
+          profession: "random",
           fullname: String(state.draft.fullname || "").trim(),
           description: String(state.draft.personality?.backstory || "").trim(),
           z: state.draft.spawnLocation?.z ?? 0,
@@ -3913,10 +3890,8 @@
   function getFilteredCatalogItems() {
     const q = normKey(state.step4CatSearch);
     const cat = state.step4CatCategory;
-    const typ = state.step4CatType;
     return state.items.filter((it) => {
       if (cat !== "all" && it.category !== cat) return false;
-      if (typ !== "all" && it.filterType !== typ) return false;
       if (q && !normKey(it.name).includes(q) && !normKey(it.fullType).includes(q)) return false;
       return true;
     });
@@ -4212,9 +4187,6 @@
                   <option value="all" ${state.step4CatCategory === "all" ? "selected" : ""}>Todas as categorias</option>
                   ${state.itemCategories.map((c) => `<option value="${esc(c)}" ${state.step4CatCategory === c ? "selected" : ""}>${esc(c)}</option>`).join("")}
                 </select>
-                <select id="nsCatType" class="ns-select" style="padding:7px 9px; font-size:12px;">
-                  ${ITEM_TYPE_FILTERS.map((tf) => `<option value="${tf.id}" ${state.step4CatType === tf.id ? "selected" : ""}>${esc(tf.label)}</option>`).join("")}
-                </select>
                 <div class="ns-view-toggle">
                   <button type="button" class="${state.step4CatView === "grid" ? "is-active" : ""}" data-cat-view="grid" title="Grade">&#8862;</button>
                   <button type="button" class="${state.step4CatView === "list" ? "is-active" : ""}" data-cat-view="list" title="Lista">&equiv;</button>
@@ -4234,9 +4206,7 @@
           <button type="button" class="ns-btn" id="nsBtnStep4Back">&larr; Voltar</button>
         </div>
         <div class="ns-footer-right">
-          <button type="button" class="ns-btn ns-btn-success" id="nsBtnStep4Save" ${state.saving ? "disabled" : ""}>
-            ${state.saving ? "Salvando NPC..." : "Salvar NPC"}
-          </button>
+          <button type="button" class="ns-btn ns-btn-primary" id="nsBtnStep4Next">Avançar &rarr;</button>
         </div>
       </div>
     `;
@@ -4333,11 +4303,6 @@
       state.step4CatLimit = 120;
       renderCatalogListPane(container);
     });
-    container.querySelector("#nsCatType")?.addEventListener("change", (e) => {
-      state.step4CatType = e.target.value;
-      state.step4CatLimit = 120;
-      renderCatalogListPane(container);
-    });
     container.querySelectorAll("[data-cat-view]").forEach((btn) => {
       btn.addEventListener("click", () => {
         state.step4CatView = btn.dataset.catView;
@@ -4348,16 +4313,677 @@
 
     // Footer Etapa 4
     container.querySelector("#nsBtnStep4Back")?.addEventListener("click", () => navigateToScreen(3));
-    container.querySelector("#nsBtnStep4Save")?.addEventListener("click", () => saveNpcFromStudio(container));
+    container.querySelector("#nsBtnStep4Next")?.addEventListener("click", () => navigateToScreen(5));
+  }
+
+  /* --------------------------------------------------------------------------
+   * 15. TELA 5: Local de Spawn — Mapa Interativo do Project Zomboid (Build 42)
+   * -------------------------------------------------------------------------- */
+
+  function disposeSpawnMap() {
+    if (state.map.resizeObserver) {
+      state.map.resizeObserver.disconnect();
+      state.map.resizeObserver = null;
+    }
+    if (typeof state.map.cleanup === "function") {
+      try { state.map.cleanup(); } catch {}
+      state.map.cleanup = null;
+    }
+  }
+
+  function formatSpawnSummaryText(loc) {
+    if (!loc || !Number.isFinite(Number(loc.x)) || !Number.isFinite(Number(loc.y))) {
+      return "Clique no mapa para marcar um ponto vermelho (X, Y, Z=0).";
+    }
+    const x = Math.round(Number(loc.x));
+    const y = Math.round(Number(loc.y));
+    const z = Math.round(Number(loc.z ?? 0));
+    const town = loc.town || loc.baseTown || "Knox Country";
+    const street = loc.street || "Localização manual";
+    const bLabel = loc.buildingLabel || loc.buildingType || "";
+    const bNum = loc.houseNumber ? ` #${loc.houseNumber}` : "";
+    const extra = bLabel ? ` [${bLabel}${bNum}]` : "";
+    return `Ponto Vermelho: X=${x}, Y=${y}, Z=${z} — ${town} · ${street}${extra}`;
+  }
+
+  function updateSpawnFloorBadge(container) {
+    const z = state.map.z;
+    const lbl = container?.querySelector("#nsMapFloorLabel") || document.querySelector("#nsMapFloorLabel");
+    if (lbl) {
+      lbl.textContent = `Z=${z}`;
+      lbl.style.color = z < 0 ? "#22d3ee" : (z > 0 ? "#fbbf24" : "#38bdf8");
+    }
+  }
+
+  async function loadSpawnFloorRooms(z) {
+    const zi = Math.round(Number(z) || 0);
+    if (state.map.roomsCache[zi]) return state.map.roomsCache[zi];
+    const d = await ApiClient.getJson(`/api/map/floor?z=${zi}`, null);
+    if (d?.ok && Array.isArray(d.rooms)) {
+      state.map.roomsCache[zi] = d.rooms;
+      return d.rooms;
+    }
+    return [];
+  }
+
+  function resetSpawnMapView() {
+    const canvas = document.getElementById("nsPzMapCanvas");
+    const mapData = state.map.data;
+    if (!canvas || !mapData) return;
+    const w = canvas.clientWidth || 900;
+    const h = canvas.clientHeight || 500;
+    const b = mapData.bounds || { minX: 0, minY: 0, maxX: 19800, maxY: 15900 };
+    const bw = Math.max(1, b.maxX - b.minX);
+    const bh = Math.max(1, b.maxY - b.minY);
+    state.map.cam.scale = Math.min(w / bw, h / bh) * 0.92;
+    state.map.cam.x = (b.minX + b.maxX) / 2;
+    state.map.cam.y = (b.minY + b.maxY) / 2;
+    resizeAndDrawSpawnMap();
+  }
+
+  function focusSpawnMapOn(wx, wy, zoomScale) {
+    state.map.cam.x = Number(wx) || 8500;
+    state.map.cam.y = Number(wy) || 8000;
+    if (zoomScale) state.map.cam.scale = zoomScale;
+    resizeAndDrawSpawnMap();
+  }
+
+  async function setSpawnMapFloor(newZ, container, updateMarkerZ = true) {
+    const minZ = state.map.zMeta.minZ ?? -17;
+    const maxZ = state.map.zMeta.maxZ ?? 27;
+    const clamped = Math.max(minZ, Math.min(maxZ, Math.round(newZ)));
+    state.map.z = clamped;
+    updateSpawnFloorBadge(container);
+    await loadSpawnFloorRooms(clamped);
+    resizeAndDrawSpawnMap();
+    if (updateMarkerZ && state.draft?.spawnLocation && Number.isFinite(Number(state.draft.spawnLocation.x))) {
+      await setSpawnMapMarker(state.draft.spawnLocation.x, state.draft.spawnLocation.y, clamped, container);
+    }
+  }
+
+  async function setSpawnMapMarker(wx, wy, wz = null, container = null) {
+    if (!state.draft) return;
+    const x = Math.round(wx);
+    const y = Math.round(wy);
+    const z = wz !== null ? Math.round(Number(wz) || 0) : state.map.z;
+    const prev = state.draft.spawnLocation || {};
+    state.draft.spawnLocation = {
+      ...prev,
+      x,
+      y,
+      z
+    };
+    const infoEl = container?.querySelector("#nsMapClickedInfo") || document.querySelector("#nsMapClickedInfo");
+    if (infoEl) infoEl.textContent = `Ponto Vermelho: X=${x}, Y=${y}, Z=${z} (consultando...)`;
+    resizeAndDrawSpawnMap();
+
+    const d = await ApiClient.getJson(`/api/map/describe?x=${x}&y=${y}&z=${z}`, null);
+    if (d?.ok && state.draft) {
+      state.draft.spawnLocation = {
+        town: d.town,
+        baseTown: d.baseTown || d.town,
+        street: d.street || "",
+        x,
+        y,
+        z,
+        buildingType: d.buildingLabel || "Local",
+        buildingLabel: d.buildingLabel || "Local",
+        houseNumber: d.houseNumber ?? null
+      };
+      if (d.baseTown || d.town) {
+        state.step1City = d.baseTown || d.town;
+      }
+      if (infoEl) infoEl.textContent = formatSpawnSummaryText(state.draft.spawnLocation);
+      resizeAndDrawSpawnMap();
+    }
+  }
+
+  function resizeAndDrawSpawnMap() {
+    const canvas = document.getElementById("nsPzMapCanvas");
+    if (!canvas || canvas.offsetParent === null) return;
+    const dpr = window.devicePixelRatio || 1;
+    const cw = canvas.clientWidth || 900;
+    const ch = canvas.clientHeight || 500;
+    if (canvas.width !== Math.round(cw * dpr) || canvas.height !== Math.round(ch * dpr)) {
+      canvas.width = Math.round(cw * dpr);
+      canvas.height = Math.round(ch * dpr);
+    }
+    const ctx = canvas.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    // Fundo Knox Country
+    ctx.fillStyle = "#0c1614";
+    ctx.fillRect(0, 0, cw, ch);
+
+    const mapData = state.map.data;
+    if (!mapData) return;
+
+    const s = state.map.cam.scale;
+    const curZ = state.map.z;
+    const halfW = (cw / 2) / s;
+    const halfH = (ch / 2) / s;
+    const vMinX = state.map.cam.x - halfW;
+    const vMaxX = state.map.cam.x + halfW;
+    const vMinY = state.map.cam.y - halfH;
+    const vMaxY = state.map.cam.y + halfH;
+
+    const toSX = (wx) => (wx - state.map.cam.x) * s + cw / 2;
+    const toSY = (wy) => (wy - state.map.cam.y) * s + ch / 2;
+
+    // Grade de células (300x300) quando houver zoom médio
+    if (s >= 0.08) {
+      ctx.strokeStyle = "rgba(255,255,255,0.04)";
+      ctx.lineWidth = 1;
+      const gx0 = Math.floor(vMinX / 300) * 300;
+      const gy0 = Math.floor(vMinY / 300) * 300;
+      ctx.beginPath();
+      for (let x = gx0; x <= vMaxX; x += 300) {
+        const sx = toSX(x);
+        ctx.moveTo(sx, 0); ctx.lineTo(sx, ch);
+      }
+      for (let y = gy0; y <= vMaxY; y += 300) {
+        const sy = toSY(y);
+        ctx.moveTo(0, sy); ctx.lineTo(cw, sy);
+      }
+      ctx.stroke();
+    }
+
+    // Rios e Água
+    ctx.fillStyle = "#153a5b";
+    ctx.strokeStyle = "#153a5b";
+    ctx.lineWidth = 1;
+    for (const poly of (mapData.water || [])) {
+      ctx.beginPath();
+      for (let i = 0; i < poly.length; i += 2) {
+        const sx = toSX(poly[i]);
+        const sy = toSY(poly[i + 1]);
+        if (i === 0) ctx.moveTo(sx, sy);
+        else ctx.lineTo(sx, sy);
+      }
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    // Ruas locais (streets.xml) em zoom médio/alto
+    if (s >= 0.22 && Array.isArray(mapData.streetLines)) {
+      ctx.strokeStyle = "rgba(71, 85, 105, 0.55)";
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      for (const st of mapData.streetLines) {
+        const pts = st[1];
+        if (!pts || pts.length < 4) continue;
+        ctx.lineWidth = Math.max(1.2, (st[0] || 8) * s * 0.65);
+        ctx.beginPath();
+        for (let i = 0; i < pts.length; i += 2) {
+          const sx = toSX(pts[i]);
+          const sy = toSY(pts[i + 1]);
+          if (i === 0) ctx.moveTo(sx, sy);
+          else ctx.lineTo(sx, sy);
+        }
+        ctx.stroke();
+      }
+    }
+
+    // Estradas e Ferrovias
+    for (const r of (mapData.roads || [])) {
+      const t = r[0];
+      const pts = r[1];
+      const isLine = r[2] === 1;
+      if (s < 0.05 && t === "l") continue;
+      const color = t === "p" ? "#7c5f34" : (t === "r" ? "#475569" : (t === "s" ? "#4b5563" : "#334155"));
+      ctx.beginPath();
+      for (let i = 0; i < pts.length; i += 2) {
+        const sx = toSX(pts[i]);
+        const sy = toSY(pts[i + 1]);
+        if (i === 0) ctx.moveTo(sx, sy);
+        else ctx.lineTo(sx, sy);
+      }
+      if (isLine) {
+        ctx.strokeStyle = color;
+        ctx.lineWidth = Math.max(1.5, 4 * s);
+        ctx.lineCap = "round";
+        ctx.lineJoin = "round";
+        ctx.stroke();
+      } else {
+        ctx.closePath();
+        ctx.fillStyle = color;
+        ctx.fill();
+      }
+    }
+
+    // Prédios e Residências
+    const isGround = curZ === 0;
+    const visibleBuildingLabels = [];
+    for (const b of (mapData.buildings || [])) {
+      const bx = b[0], by = b[1], bw = b[2], bh = b[3], cat = b[4], houseNum = b[5], bKind = b[6];
+      if (bx + bw < vMinX || bx > vMaxX || by + bh < vMinY || by > vMaxY) continue;
+      const sx = toSX(bx);
+      const sy = toSY(by);
+      const sw = Math.max(1.4, bw * s);
+      const sh = Math.max(1.4, bh * s);
+      ctx.fillStyle = isGround
+        ? (cat === 0 ? "#d97706" : (cat === 1 ? "#38bdf8" : "#94a3b8"))
+        : "rgba(148, 163, 184, 0.14)";
+      ctx.fillRect(sx, sy, sw, sh);
+      if (houseNum !== undefined && houseNum !== null && s >= 0.85 && sw >= 10 && sh >= 8) {
+        const isGar = bKind === "garagem";
+        visibleBuildingLabels.push({
+          x: sx + sw / 2,
+          y: sy + sh / 2 + 3.5,
+          num: isGar ? `G${houseNum}` : String(houseNum)
+        });
+      }
+    }
+
+    // Salas e Cômodos do Andar Atual
+    const floorRooms = state.map.roomsCache[curZ] || [];
+    if (floorRooms.length > 0 && (curZ !== 0 || s >= 0.45)) {
+      const roomFill = curZ < 0 ? "rgba(34, 211, 238, 0.55)" : (curZ > 0 ? "rgba(250, 204, 21, 0.52)" : "rgba(251, 191, 36, 0.25)");
+      const roomStroke = curZ < 0 ? "#67e8f9" : (curZ > 0 ? "#fde047" : "rgba(255,255,255,0.22)");
+      for (const rm of floorRooms) {
+        const rx = rm[0], ry = rm[1], rw = rm[2], rh = rm[3];
+        if (rx + rw < vMinX || rx > vMaxX || ry + rh < vMinY || ry > vMaxY) continue;
+        const sx = toSX(rx);
+        const sy = toSY(ry);
+        const sw = Math.max(curZ !== 0 ? 4 : 1.5, rw * s);
+        const sh = Math.max(curZ !== 0 ? 4 : 1.5, rh * s);
+        ctx.fillStyle = roomFill;
+        ctx.fillRect(sx, sy, sw, sh);
+        if (s >= 0.6) {
+          ctx.strokeStyle = roomStroke;
+          ctx.lineWidth = 1;
+          ctx.strokeRect(sx, sy, sw, sh);
+        }
+      }
+    }
+
+    // Numeração das casas/garagens
+    if (visibleBuildingLabels.length > 0) {
+      ctx.font = "700 11px JetBrains Mono, monospace";
+      ctx.textAlign = "center";
+      for (const lbl of visibleBuildingLabels) {
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = "rgba(2, 6, 23, 0.9)";
+        ctx.strokeText(lbl.num, lbl.x, lbl.y);
+        ctx.fillStyle = curZ === 0 ? "#ffffff" : (curZ < 0 ? "#67e8f9" : "#fde047");
+        ctx.fillText(lbl.num, lbl.x, lbl.y);
+      }
+    }
+
+    // Nomes de Ruas
+    if (s >= 0.45) {
+      ctx.font = "11px Outfit, sans-serif";
+      ctx.fillStyle = "rgba(226,232,240,0.72)";
+      ctx.textAlign = "center";
+      for (const st of (mapData.streets || [])) {
+        if (st.x < vMinX || st.x > vMaxX || st.y < vMinY || st.y > vMaxY) continue;
+        ctx.fillText(st.name, toSX(st.x), toSY(st.y));
+      }
+    }
+
+    // Nomes das Cidades
+    ctx.font = "600 13px Outfit, sans-serif";
+    ctx.textAlign = "center";
+    for (const t of (mapData.towns || [])) {
+      const sx = toSX(t.x);
+      const sy = toSY(t.y);
+      if (sx < -80 || sx > cw + 80 || sy < -30 || sy > ch + 30) continue;
+      ctx.fillStyle = "rgba(0,0,0,0.65)";
+      ctx.fillText(t.name, sx + 1, sy + 1);
+      ctx.fillStyle = "#f8fafc";
+      ctx.fillText(t.name, sx, sy);
+    }
+
+    // Marcadores de outros NPCs já salvos
+    for (const c of state.characters) {
+      if (!c.spawnLocation || (state.draft?.id && c.id === state.draft.id)) continue;
+      const sx = toSX(c.spawnLocation.x);
+      const sy = toSY(c.spawnLocation.y);
+      if (sx < -20 || sx > cw + 20 || sy < -20 || sy > ch + 20) continue;
+      const cz = Number(c.spawnLocation.z ?? 0);
+      const sameZ = cz === curZ;
+      ctx.beginPath();
+      ctx.arc(sx, sy, sameZ ? 4.5 : 5, 0, Math.PI * 2);
+      ctx.fillStyle = sameZ ? "#34d399" : "#22d3ee";
+      ctx.fill();
+      ctx.strokeStyle = sameZ ? "#064e3b" : "#ffffff";
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+      if (!sameZ && s >= 0.2) {
+        ctx.font = "600 10px JetBrains Mono, monospace";
+        ctx.fillStyle = "#67e8f9";
+        ctx.textAlign = "left";
+        ctx.fillText(`Z=${cz}`, sx + 7, sy + 3);
+      }
+    }
+
+    // Marcador Vermelho do Spawn Atual deste NPC
+    const loc = state.draft?.spawnLocation;
+    if (loc && Number.isFinite(Number(loc.x)) && Number.isFinite(Number(loc.y))) {
+      const mx = toSX(loc.x);
+      const my = toSY(loc.y);
+      const mz = Number(loc.z ?? 0);
+      const diffZ = mz !== curZ;
+
+      ctx.beginPath();
+      ctx.arc(mx, my, 13, 0, Math.PI * 2);
+      ctx.fillStyle = diffZ ? "rgba(34, 211, 238, 0.22)" : "rgba(239, 68, 68, 0.22)";
+      ctx.fill();
+      if (diffZ) {
+        ctx.save();
+        ctx.setLineDash([3, 3]);
+        ctx.strokeStyle = mz < 0 ? "#22d3ee" : "#fbbf24";
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      ctx.beginPath();
+      ctx.arc(mx, my, 6, 0, Math.PI * 2);
+      ctx.fillStyle = "#ef4444";
+      ctx.fill();
+      ctx.strokeStyle = "#ffffff";
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      const coordTag = `(${Math.round(loc.x)}, ${Math.round(loc.y)}, Z=${mz})`;
+      ctx.font = "600 11px JetBrains Mono, monospace";
+      const tw = ctx.measureText(coordTag).width;
+      ctx.fillStyle = "rgba(15, 23, 42, 0.85)";
+      ctx.fillRect(mx + 8, my - 9, tw + 8, 17);
+      ctx.fillStyle = diffZ ? "#67e8f9" : "#fca5a5";
+      ctx.textAlign = "left";
+      ctx.fillText(coordTag, mx + 12, my + 3);
+    }
+  }
+
+  function bindSpawnMapEvents(container) {
+    disposeSpawnMap();
+    const canvas = container.querySelector("#nsPzMapCanvas");
+    if (!canvas) return;
+
+    let dragging = false;
+    let startClientX = 0;
+    let startClientY = 0;
+    let startCamX = 0;
+    let startCamY = 0;
+    let maxMoved = 0;
+
+    const screenToWorld = (clientX, clientY) => {
+      const rect = canvas.getBoundingClientRect();
+      const sx = clientX - rect.left;
+      const sy = clientY - rect.top;
+      const wx = state.map.cam.x + (sx - rect.width / 2) / state.map.cam.scale;
+      const wy = state.map.cam.y + (sy - rect.height / 2) / state.map.cam.scale;
+      return { wx, wy, sx, sy, rect };
+    };
+
+    const onMouseDown = (e) => {
+      if (e.button !== 0) return;
+      dragging = true;
+      startClientX = e.clientX;
+      startClientY = e.clientY;
+      startCamX = state.map.cam.x;
+      startCamY = state.map.cam.y;
+      maxMoved = 0;
+      canvas.style.cursor = "grabbing";
+    };
+
+    const onMouseMove = (e) => {
+      const hoverEl = container.querySelector("#nsMapHoverCoord");
+      const rect = canvas.getBoundingClientRect();
+      if (hoverEl && e.clientX >= rect.left && e.clientX <= rect.right && e.clientY >= rect.top && e.clientY <= rect.bottom) {
+        const p = screenToWorld(e.clientX, e.clientY);
+        hoverEl.textContent = `Cursor: X=${Math.round(p.wx)}, Y=${Math.round(p.wy)}`;
+      }
+      if (!dragging) return;
+      const dx = e.clientX - startClientX;
+      const dy = e.clientY - startClientY;
+      maxMoved = Math.max(maxMoved, Math.hypot(dx, dy));
+      state.map.cam.x = startCamX - dx / state.map.cam.scale;
+      state.map.cam.y = startCamY - dy / state.map.cam.scale;
+      resizeAndDrawSpawnMap();
+    };
+
+    const onMouseUp = (e) => {
+      if (!dragging) return;
+      dragging = false;
+      canvas.style.cursor = "grab";
+      if (maxMoved < 5) {
+        const rect = canvas.getBoundingClientRect();
+        if (e.clientX >= rect.left && e.clientX <= rect.right && e.clientY >= rect.top && e.clientY <= rect.bottom) {
+          const p = screenToWorld(e.clientX, e.clientY);
+          setSpawnMapMarker(p.wx, p.wy, state.map.z, container);
+        }
+      }
+    };
+
+    const onWheel = (e) => {
+      e.preventDefault();
+      const pBefore = screenToWorld(e.clientX, e.clientY);
+      const zoomFactor = e.deltaY < 0 ? 1.22 : (1 / 1.22);
+      const nextScale = Math.max(0.03, Math.min(14.0, state.map.cam.scale * zoomFactor));
+      state.map.cam.scale = nextScale;
+      state.map.cam.x = pBefore.wx - (pBefore.sx - pBefore.rect.width / 2) / nextScale;
+      state.map.cam.y = pBefore.wy - (pBefore.sy - pBefore.rect.height / 2) / nextScale;
+      resizeAndDrawSpawnMap();
+    };
+
+    canvas.addEventListener("mousedown", onMouseDown);
+    canvas.addEventListener("wheel", onWheel, { passive: false });
+    window.addEventListener("mousemove", onMouseMove);
+    window.addEventListener("mouseup", onMouseUp);
+    window.addEventListener("resize", resizeAndDrawSpawnMap);
+
+    if (typeof ResizeObserver !== "undefined") {
+      state.map.resizeObserver = new ResizeObserver(() => resizeAndDrawSpawnMap());
+      state.map.resizeObserver.observe(canvas);
+    }
+
+    state.map.cleanup = () => {
+      canvas.removeEventListener("mousedown", onMouseDown);
+      canvas.removeEventListener("wheel", onWheel);
+      window.removeEventListener("mousemove", onMouseMove);
+      window.removeEventListener("mouseup", onMouseUp);
+      window.removeEventListener("resize", resizeAndDrawSpawnMap);
+    };
+  }
+
+  function populateMapCitySelect(container) {
+    const jumpSel = container.querySelector("#nsMapJumpCity");
+    const mapData = state.map.data;
+    if (!jumpSel || !mapData) return;
+    const prevVal = jumpSel.value;
+    jumpSel.innerHTML = `<option value="">Ir para cidade...</option>` +
+      (Array.isArray(mapData.towns)
+        ? mapData.towns.map((t) => `<option value="${t.x},${t.y}|${esc(t.name)}">${esc(t.name)} (${t.x}, ${t.y})</option>`).join("")
+        : "") +
+      `<option value="5578,12463,-17|Bunker">Bunker Militar Secreto (Z=-17)</option>` +
+      `<option value="12640,1750,27|Louisville">Edifício Bateman Louisville (Z=27)</option>`;
+    if (prevVal) jumpSel.value = prevVal;
+  }
+
+  async function initSpawnMapForScreen(container) {
+    const infoEl = container.querySelector("#nsMapClickedInfo");
+    const loc = state.draft?.spawnLocation;
+    if (loc && Number.isFinite(Number(loc.x))) {
+      state.map.z = Math.round(Number(loc.z ?? 0));
+      updateSpawnFloorBadge(container);
+    }
+
+    if (!state.map.data && !state.map.loading) {
+      state.map.loading = true;
+      if (infoEl && !loc) infoEl.textContent = "Carregando vetor e andares do mapa Build 42...";
+      try {
+        const [vData, zData] = await Promise.all([
+          ApiClient.getJson("/api/map/vector", null),
+          ApiClient.getJson("/api/map/zlevels", null)
+        ]);
+        if (zData?.ok) {
+          state.map.zMeta = {
+            minZ: zData.minZ ?? -17,
+            maxZ: zData.maxZ ?? 27,
+            floorCounts: zData.floorCounts || {}
+          };
+        }
+        if (vData?.ok) {
+          state.map.data = vData;
+        } else if (infoEl) {
+          infoEl.textContent = "Erro ao carregar mapa Build 42.";
+        }
+      } finally {
+        state.map.loading = false;
+      }
+    }
+
+    if (state.screen !== 5) return;
+    populateMapCitySelect(container);
+    await loadSpawnFloorRooms(state.map.z);
+    if (state.screen !== 5) return;
+
+    bindSpawnMapEvents(container);
+    if (infoEl) infoEl.textContent = formatSpawnSummaryText(state.draft?.spawnLocation);
+    const activeLoc = state.draft?.spawnLocation;
+    if (activeLoc && Number.isFinite(Number(activeLoc.x)) && Number.isFinite(Number(activeLoc.y))) {
+      focusSpawnMapOn(activeLoc.x, activeLoc.y, 1.8);
+    } else {
+      resetSpawnMapView();
+    }
+  }
+
+  function renderScreenSpawn(container) {
+    const d = state.draft;
+    const curZ = Number(d.spawnLocation?.z ?? state.map.z ?? 0);
+    state.map.z = curZ;
+    const floorColor = curZ < 0 ? "#22d3ee" : (curZ > 0 ? "#fbbf24" : "#38bdf8");
+
+    container.innerHTML = `
+      ${renderWizardTopBar(5)}
+      <div class="ns-panel">
+        <div class="ns-spawn-topbar">
+          <div>
+            <div class="card-title" style="margin-bottom:2px;">Local de Spawn &mdash; Mapa Interativo do Project Zomboid (Build 42)</div>
+            <div class="card-desc">Arraste para mover &bull; Scroll para zoom &bull; Clique para marcar ponto vermelho e capturar coordenadas reais do spawn</div>
+          </div>
+          <div class="ns-spawn-controls">
+            <select id="nsMapJumpCity" class="ns-select" style="width:auto; min-width:210px;">
+              <option value="">Ir para cidade...</option>
+            </select>
+            <button type="button" class="ns-btn" id="nsBtnMapRandomHouse" title="Escolher casa aleatória na cidade selecionada (ou Knox Country)">Casa Aleatória</button>
+            <button type="button" class="ns-btn" id="nsBtnMapReset">Resetar Visão</button>
+          </div>
+        </div>
+
+        <div class="ns-spawn-status-bar">
+          <div id="nsMapClickedInfo" class="ns-spawn-clicked-info">${esc(formatSpawnSummaryText(d.spawnLocation))}</div>
+          <div id="nsMapHoverCoord" class="ns-spawn-hover-coord">Cursor: X=--, Y=--</div>
+        </div>
+
+        <div class="ns-map-stage">
+          <canvas id="nsPzMapCanvas" class="ns-map-canvas"></canvas>
+
+          <div class="ns-map-floor-ctrl">
+            <button type="button" class="ns-map-floor-btn" id="nsBtnFloorUp" title="Subir andar (+Z)">+</button>
+            <div class="ns-map-floor-mid" id="nsBtnFloorZero" title="Clique para voltar ao Térreo (Z=0)">
+              <div class="ns-map-floor-caption">ANDAR</div>
+              <div id="nsMapFloorLabel" class="ns-map-floor-label" style="color:${floorColor};">Z=${curZ}</div>
+            </div>
+            <button type="button" class="ns-map-floor-btn" id="nsBtnFloorDown" title="Descer andar (-Z)">&minus;</button>
+          </div>
+        </div>
+
+        <div class="ns-map-legend">
+          <span class="ns-map-legend-item"><span class="ns-map-dot ns-map-dot-red"></span> Spawn atual deste NPC</span>
+          <span class="ns-map-legend-item"><span class="ns-map-dot ns-map-dot-green"></span> Outros NPCs (mesmo andar Z)</span>
+          <span class="ns-map-legend-item"><span class="ns-map-dot ns-map-dot-cyan"></span> Outros NPCs (outro andar Z)</span>
+        </div>
+
+        ${state.step5Notice ? `<div class="ns-alert ns-alert-${state.step5Notice.type}" style="margin-top:12px;"><span>${esc(state.step5Notice.text)}</span></div>` : ""}
+      </div>
+
+      <div class="ns-wizard-footer">
+        <div class="ns-footer-left">
+          <button type="button" class="ns-btn" id="nsBtnStep5Back">&larr; Voltar</button>
+        </div>
+        <div class="ns-footer-right">
+          <button type="button" class="ns-btn ns-btn-success" id="nsBtnStep5Save" ${state.saving ? "disabled" : ""}>
+            ${state.saving ? "Salvando NPC..." : "Salvar NPC"}
+          </button>
+        </div>
+      </div>
+    `;
+
+    bindWizardTopBar(container);
+    populateMapCitySelect(container);
+
+    container.querySelector("#nsMapJumpCity")?.addEventListener("change", (e) => {
+      const val = e.target.value;
+      if (!val) return;
+      const [coordsPart, townName] = val.split("|");
+      const parts = (coordsPart || "").split(",");
+      if (parts.length >= 2) {
+        const x = Number(parts[0]);
+        const y = Number(parts[1]);
+        const targetZ = parts.length >= 3 ? Number(parts[2]) : 0;
+        if (townName && townName !== "Bunker") state.step1City = townName;
+        setSpawnMapFloor(targetZ, container, false);
+        focusSpawnMapOn(x, y, parts.length >= 3 ? 1.8 : 0.42);
+      }
+    });
+
+    container.querySelector("#nsBtnMapRandomHouse")?.addEventListener("click", async () => {
+      const jumpVal = container.querySelector("#nsMapJumpCity")?.value || "";
+      const [, selectedTown] = jumpVal.split("|");
+      const townQuery = (selectedTown && selectedTown !== "Bunker")
+        ? selectedTown
+        : (state.step1City && state.step1City !== "random" ? state.step1City : "");
+      const res = await ApiClient.getJson(`/api/map/residences?town=${encodeURIComponent(townQuery)}&limit=50`, null);
+      if (res?.ok && Array.isArray(res.residences) && res.residences.length > 0) {
+        const r = pickRandom(res.residences);
+        const z = Number(r.z ?? 0);
+        state.draft.spawnLocation = {
+          town: r.town,
+          baseTown: r.baseTown || r.town,
+          street: r.street || "",
+          x: r.x,
+          y: r.y,
+          z,
+          buildingType: r.type || r.buildingLabel || "Residential",
+          buildingLabel: r.buildingLabel || r.type || "Residência",
+          houseNumber: r.houseNumber ?? null
+        };
+        if (r.baseTown || r.town) state.step1City = r.baseTown || r.town;
+        await setSpawnMapFloor(z, container, false);
+        const infoEl = container.querySelector("#nsMapClickedInfo");
+        if (infoEl) infoEl.textContent = formatSpawnSummaryText(state.draft.spawnLocation);
+        focusSpawnMapOn(r.x, r.y, 1.8);
+      }
+    });
+
+    container.querySelector("#nsBtnMapReset")?.addEventListener("click", () => resetSpawnMapView());
+    container.querySelector("#nsBtnFloorUp")?.addEventListener("click", () => setSpawnMapFloor(state.map.z + 1, container, true));
+    container.querySelector("#nsBtnFloorDown")?.addEventListener("click", () => setSpawnMapFloor(state.map.z - 1, container, true));
+    container.querySelector("#nsBtnFloorZero")?.addEventListener("click", () => setSpawnMapFloor(0, container, true));
+
+    container.querySelector("#nsBtnStep5Back")?.addEventListener("click", () => navigateToScreen(4));
+    container.querySelector("#nsBtnStep5Save")?.addEventListener("click", () => saveNpcFromStudio(container));
+
+    initSpawnMapForScreen(container);
   }
 
   async function saveNpcFromStudio(container) {
     if (state.saving) return;
     state.saving = true;
-    state.step4Notice = { type: "info", text: "Salvando NPC e sincronizando com o jogo..." };
+    state.step4Notice = null;
+    state.step5Notice = { type: "info", text: "Salvando NPC e sincronizando com o jogo..." };
     renderCurrentScreen();
 
     try {
+      if (!state.draft.spawnLocation || !Number.isFinite(Number(state.draft.spawnLocation.x))) {
+        const fallbackLoc = await resolveSpawnLocationForStep1();
+        if (fallbackLoc) state.draft.spawnLocation = fallbackLoc;
+      }
       const payload = buildSavePayload(state.draft);
       const data = await ApiClient.postJson("/api/characters/save", payload);
       if (!data?.ok) throw new Error(data?.error || "Falha ao salvar NPC.");
@@ -4378,12 +5004,9 @@
         }
       }
 
-      if (typeof window.loadCharacters === "function") {
-        window.loadCharacters();
-      }
-
       state.saving = false;
       state.step4Notice = null;
+      state.step5Notice = null;
       state.galleryNotice = {
         type: "success",
         text: `NPC "${savedNpc.fullname}" salvo e sincronizado com o roster do jogo!`
@@ -4391,16 +5014,1270 @@
       navigateToScreen(0);
     } catch (err) {
       state.saving = false;
-      state.step4Notice = { type: "error", text: `Erro ao salvar NPC: ${err.message}` };
+      state.step5Notice = { type: "error", text: `Erro ao salvar NPC: ${err.message}` };
       renderCurrentScreen();
     }
   }
 
   /* --------------------------------------------------------------------------
-   * 15. Orquestração & Exportação Global (window.NpcStudio)
+   * 16. TELA CHAT ESTILO WHATSAPP + RELAÇÕES COM PLAYER E OUTROS NPCS
+   * -------------------------------------------------------------------------- */
+
+  function openExistingNpcById(id) {
+    const found = state.characters.find((c) => c.id === id);
+    if (!found) return;
+    state.draft = hydrateDraftFromNpc(found);
+    state.editingExisting = true;
+    state.maxStepReached = 5;
+    state.step1City = found.spawnLocation?.baseTown || found.spawnLocation?.town || "random";
+    state.step1Gender = state.draft.gender;
+    state.step1AgeRange = "random";
+    state.step1Notice = null;
+    state.galleryNotice = null;
+    state.step2Notice = null;
+    state.step3Notice = null;
+    state.step3ClothesTouched = true;
+    state.step4Notice = null;
+    state.step5Notice = null;
+    state.map.z = Number(state.draft.spawnLocation?.z ?? 0) || 0;
+    navigateToScreen(1);
+  }
+
+  function lookupEnumLabel(kind, rawScore, age = 30) {
+    let score = Number(rawScore);
+    if (!Number.isFinite(score)) score = kind === "romance" ? 0 : 0.5;
+    if (score > 2) score = score / 100;
+    score = Math.round(Math.max(0, Math.min(1, score)) * 100) / 100;
+    if (kind === "romance" && Number.isFinite(Number(age)) && Number(age) > 0 && Number(age) < 18) {
+      return { score: 0, level: 1, total: 10, label: "Bloq. (<18)", enumName: "DESCONHECIDO", disabled: true };
+    }
+    const list = Array.isArray(state.relEnums?.[kind]) ? state.relEnums[kind] : null;
+    const total = list ? list.length : (kind === "romance" ? 10 : 20);
+    const level = Math.min(total, Math.floor(score * total) + 1);
+    const entry = list ? (list[level - 1] || list[0]) : null;
+    return {
+      score,
+      level,
+      total,
+      label: entry?.label || `${Math.round(score * 100)}%`,
+      enumName: entry?.enumName || "",
+      disabled: false
+    };
+  }
+
+  function buildChatAvatarHtml(npc, isPlayer = false, small = false) {
+    const cls = `ns-wa-avatar ${small ? "ns-wa-avatar-sm" : ""}`;
+    if (isPlayer) {
+      return `<div class="${cls}" style="background:rgba(14,165,233,0.2); border-color:rgba(56,189,248,0.5); color:#7dd3fc;">P</div>`;
+    }
+    const key = getThumbnailCacheKey(npc);
+    const cachedUrl = state.thumbnailCache.get(key);
+    const initials = String(npc?.fullname || "?")
+      .trim()
+      .split(/\s+/)
+      .slice(0, 2)
+      .map((w) => w[0]?.toUpperCase() || "")
+      .join("") || "?";
+    return `<div class="${cls}" data-wa-avatar-id="${esc(npc?.id || "")}">${cachedUrl ? `<img src="${cachedUrl}" alt="${esc(npc?.fullname || "")}" />` : esc(initials)}</div>`;
+  }
+
+  function hydrateChatAvatars(container) {
+    if (!window.NpcStudio3D || typeof window.NpcStudio3D.renderThumbnail !== "function") return;
+    const seen = new Set();
+    container.querySelectorAll("[data-wa-avatar-id]").forEach(async (el) => {
+      const id = el.dataset.waAvatarId;
+      if (!id || seen.has(id)) return;
+      const npc = state.characters.find((c) => c.id === id);
+      if (!npc) return;
+      const key = getThumbnailCacheKey(npc);
+      let url = state.thumbnailCache.get(key);
+      if (!url) {
+        seen.add(id);
+        try {
+          const res = await window.NpcStudio3D.renderThumbnail({ ...npc, visual: buildVisualFor3D(npc) }, state.catalog);
+          url = typeof res === "string" ? res : (res?.dataUrl || res?.url || "");
+          if (url) state.thumbnailCache.set(key, url);
+        } catch {}
+      }
+      if (url && document.body.contains(container)) {
+        container.querySelectorAll(`[data-wa-avatar-id="${id}"]`).forEach((box) => {
+          if (!box.querySelector("img")) {
+            box.innerHTML = `<img src="${url}" alt="${esc(npc.fullname || "")}" />`;
+          }
+        });
+      }
+    });
+  }
+
+  function getActiveRelSummaryForSender(targetNpc, senderKey) {
+    const relBundle = state.chatRelationships[targetNpc.id];
+    if (senderKey === "player") {
+      const pr = relBundle?.playerRelationship;
+      const t = pr ? pr.trust : targetNpc.trust;
+      const f = pr ? pr.friendship : targetNpc.friendship;
+      const r = pr ? pr.romance : targetNpc.romance;
+      return {
+        key: "player",
+        type: "player",
+        name: "Jogador (Player)",
+        trustInfo: lookupEnumLabel("trust", t, targetNpc.age),
+        friendInfo: lookupEnumLabel("friendship", f, targetNpc.age),
+        romInfo: lookupEnumLabel("romance", r, targetNpc.age)
+      };
+    }
+    const other = state.characters.find((c) => c.id === senderKey);
+    const pairRec = (relBundle?.relationships || []).find((r) => r.id === senderKey || (other && r.uuid === other.uuid));
+    const minAge = Math.min(Number(targetNpc.age) || 30, Number(other?.age) || 30);
+    return {
+      key: senderKey,
+      type: "npc",
+      id: other?.id || senderKey,
+      uuid: other?.uuid || pairRec?.uuid || "",
+      name: other?.fullname || pairRec?.name || "Outro NPC",
+      trustInfo: lookupEnumLabel("trust", pairRec?.trust ?? 0.5, minAge),
+      friendInfo: lookupEnumLabel("friendship", pairRec?.friendship ?? 0.5, minAge),
+      romInfo: lookupEnumLabel("romance", pairRec?.romance ?? 0, minAge),
+      conversationCount: pairRec?.conversationCount || 0
+    };
+  }
+
+  function formatChatTime(ts) {
+    if (!ts) return "";
+    const d = new Date(ts);
+    if (Number.isNaN(d.getTime())) return "";
+    return d.toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
+  }
+
+  async function loadChatTargetData(npc) {
+    if (!npc) return;
+    const [memRes, relRes] = await Promise.all([
+      ApiClient.getJson(`/api/characters/memory?characterId=${encodeURIComponent(npc.id)}&group=1`, null),
+      ApiClient.getJson(`/api/npc-social/relationships?uuid=${encodeURIComponent(npc.uuid || npc.id)}&includeAll=1`, null)
+    ]);
+    if (memRes?.ok) {
+      state.groupChat = {
+        history: Array.isArray(memRes.history) ? memRes.history : [],
+        facts: Array.isArray(memRes.facts) ? memRes.facts : [],
+        loaded: true
+      };
+    }
+    if (relRes?.ok) {
+      state.chatRelationships[npc.id] = {
+        playerRelationship: relRes.playerRelationship || null,
+        relationships: Array.isArray(relRes.relationships) ? relRes.relationships : [],
+        loaded: true
+      };
+    }
+    if (state.screen === "chat" && state.chatTargetId === npc.id) {
+      renderCurrentScreen();
+    }
+  }
+
+  async function openNpcChat(npcId) {
+    const target = state.characters.find((c) => c.id === npcId) || state.characters[0];
+    if (!target) return;
+    if (state.chatTargetId && state.chatTargetId !== target.id) {
+      window.LivingTranscripter?.stopExternal?.({ flushPending: false });
+    }
+    state.chatTargetId = target.id;
+    if (state.chatSenderKey === target.id) {
+      state.chatSenderKey = "player";
+    }
+    state.chatError = null;
+    state.chatOpenMenuGroupIdx = null;
+    state.chatEditing = null;
+    state.chatPreserveScrollTop = null;
+    navigateToScreen("chat");
+    await loadChatTargetData(target);
+  }
+
+  function applyChatMicDomState(container, targetNpc) {
+    const st = window.LivingTranscripter?.getState?.() || {};
+    const active = Boolean(st.externalActive && (st.enabled || st.starting || st.inFlight));
+    const btn = container?.querySelector("#nsChatMicBtn") || document.querySelector("#nsChatMicBtn");
+    const statusEl = container?.querySelector("#nsChatMicStatus") || document.querySelector("#nsChatMicStatus");
+    if (btn) {
+      btn.classList.toggle("is-starting", Boolean(st.externalActive && st.starting));
+      btn.classList.toggle("is-recording", Boolean(st.externalActive && st.enabled));
+      btn.classList.toggle("is-speaking", Boolean(st.externalActive && st.enabled && st.isSpeaking));
+      btn.classList.toggle("is-transcribing", Boolean(st.externalActive && st.inFlight));
+      btn.title = (st.externalActive && st.enabled)
+        ? "Parar microfone (Transcripter)"
+        : "Gravar áudio com Transcripter para preencher o texto";
+    }
+    if (statusEl) {
+      if (!active) {
+        statusEl.style.display = "none";
+        statusEl.textContent = "";
+      } else {
+        statusEl.style.display = "flex";
+        if (st.starting) statusEl.textContent = "Iniciando microfone (Transcripter)...";
+        else if (st.inFlight) statusEl.textContent = "Transcrevendo áudio no Transcripter para o campo de texto...";
+        else if (st.isSpeaking) statusEl.textContent = "Captando voz... o texto aparecerá abaixo (não envia sozinho).";
+        else statusEl.textContent = "Ouvindo microfone (Transcripter)... fale ou clique no microfone para parar.";
+      }
+    }
+  }
+
+  async function toggleChatMicForTarget(targetNpc, container) {
+    if (!targetNpc) return;
+    if (!window.LivingTranscripter || typeof window.LivingTranscripter.toggleForExternal !== "function") {
+      state.chatError = "Transcripter indisponível neste navegador.";
+      renderCurrentScreen();
+      return;
+    }
+    const basePrefix = String(state.chatInputByTarget[targetNpc.id] || "").trim();
+    state.chatError = null;
+    await window.LivingTranscripter.toggleForExternal({
+      onTranscript(spokenText, _committed, _partial, meta) {
+        const cleanSpoken = String(spokenText || "").trim();
+        const combined = basePrefix
+          ? (cleanSpoken ? `${basePrefix} ${cleanSpoken}` : basePrefix)
+          : cleanSpoken;
+        state.chatInputByTarget[targetNpc.id] = combined;
+        if (meta && Number.isFinite(Number(meta.sttMs))) {
+          state.chatSttMsByTarget[targetNpc.id] = Math.max(0, Math.round(Number(meta.sttMs)));
+        }
+        const inp = document.querySelector("#nsChatInput");
+        if (inp) {
+          inp.value = combined;
+          inp.scrollTop = inp.scrollHeight;
+        }
+      },
+      onStateChange() {
+        applyChatMicDomState(container, targetNpc);
+      },
+      onError(errMsg) {
+        state.chatError = errMsg || "Erro no microfone/Transcripter.";
+        renderCurrentScreen();
+      }
+    });
+    applyChatMicDomState(container, targetNpc);
+  }
+
+  async function persistRelSliderChange(targetNpc, whoKey, field, rawVal) {
+    const val = Math.round(Math.max(0, Math.min(1, Number(rawVal) || 0)) * 100) / 100;
+    if (whoKey === "player") {
+      const endpoint = `/api/characters/${field}`;
+      const res = await ApiClient.postJson(endpoint, { characterId: targetNpc.id, [field]: val }).catch(() => null);
+      if (res?.ok) {
+        const nextVal = Number(res[field] ?? val);
+        targetNpc[field] = nextVal;
+        const bundle = state.chatRelationships[targetNpc.id];
+        if (bundle?.playerRelationship) {
+          bundle.playerRelationship[field] = nextVal;
+          bundle.playerRelationship[`${field}Info`] = res.levelInfo || bundle.playerRelationship[`${field}Info`];
+        }
+      }
+      return;
+    }
+
+    const otherNpc = state.characters.find((c) => c.id === whoKey);
+    if (!otherNpc) return;
+    const res = await ApiClient.postJson("/api/npc-social/relationship", {
+      initiatorUuid: targetNpc.uuid || targetNpc.id,
+      targetUuid: otherNpc.uuid || otherNpc.id,
+      [field]: val
+    }).catch(() => null);
+    if (res?.ok && res.pair) {
+      const bundle = state.chatRelationships[targetNpc.id];
+      const rec = (bundle?.relationships || []).find((r) => r.id === otherNpc.id || r.uuid === otherNpc.uuid);
+      if (rec) {
+        rec.trust = res.pair.trust;
+        rec.friendship = res.pair.friendship;
+        rec.romance = res.pair.romance;
+        rec.trustInfo = res.pair.trustInfo;
+        rec.friendshipInfo = res.pair.friendshipInfo;
+        rec.romanceInfo = res.pair.romanceInfo;
+      }
+      // Invalida cache de relações do outro NPC para refletir atualização simétrica
+      delete state.chatRelationships[otherNpc.id];
+    }
+  }
+
+  function rerenderChatPreservingScroll() {
+    const scroller = document.querySelector("#nsWaMessages");
+    state.chatPreserveScrollTop = scroller ? scroller.scrollTop : null;
+    renderCurrentScreen();
+  }
+
+  function applyChatResponseStats(recipientNpc, senderType, senderId, senderUuid, data) {
+    if (!recipientNpc || !data) return;
+    if (data.nickname !== undefined) recipientNpc.nickname = data.nickname;
+    if (!data.stats) return;
+    if (senderType === "player") {
+      recipientNpc.trust = data.stats.trust;
+      recipientNpc.friendship = data.stats.friendship;
+      recipientNpc.romance = data.stats.romance;
+      const bundle = state.chatRelationships[recipientNpc.id];
+      if (bundle?.playerRelationship) {
+        bundle.playerRelationship.trust = data.stats.trust;
+        bundle.playerRelationship.friendship = data.stats.friendship;
+        bundle.playerRelationship.romance = data.stats.romance;
+      }
+    } else {
+      const bundle = state.chatRelationships[recipientNpc.id];
+      const rec = (bundle?.relationships || []).find((r) => r.id === senderId || (senderUuid && r.uuid === senderUuid));
+      if (rec) {
+        rec.trust = data.stats.trust;
+        rec.friendship = data.stats.friendship;
+        rec.romance = data.stats.romance;
+        rec.conversationCount = (Number(rec.conversationCount) || 0) + 1;
+      }
+      if (senderId) delete state.chatRelationships[senderId];
+    }
+  }
+
+  async function deleteSingleChatMessage(groupIdx) {
+    const entry = state.groupChat?.history?.[groupIdx];
+    if (!entry || state.chatSending) return;
+    state.chatOpenMenuGroupIdx = null;
+    if (chatMenuDismissCleanup) {
+      chatMenuDismissCleanup();
+      chatMenuDismissCleanup = null;
+    }
+    const confirmed = await showConfirmModal({
+      title: "Apagar Mensagem",
+      message: "Apagar esta mensagem do histórico unificado?",
+      confirmLabel: "Apagar",
+      confirmDanger: true
+    });
+    if (!confirmed) {
+      rerenderChatPreservingScroll();
+      return;
+    }
+    const res = await ApiClient.postJson("/api/characters/memory/message", {
+      action: "delete",
+      index: groupIdx,
+      msgId: entry.msgId,
+      ts: entry.ts,
+      role: entry.role
+    }).catch((err) => ({ ok: false, error: err?.message || "Erro ao apagar mensagem." }));
+    if (!res?.ok) {
+      state.chatError = res?.error || "Erro ao apagar mensagem.";
+      rerenderChatPreservingScroll();
+      return;
+    }
+    state.groupChat = {
+      history: Array.isArray(res.history) ? res.history : [],
+      facts: Array.isArray(res.facts) ? res.facts : (state.groupChat?.facts || []),
+      loaded: true
+    };
+    if (state.chatEditing) {
+      if (state.chatEditing.groupIdx === groupIdx) state.chatEditing = null;
+      else if (state.chatEditing.groupIdx > groupIdx) state.chatEditing.groupIdx -= 1;
+    }
+    state.chatError = null;
+    rerenderChatPreservingScroll();
+  }
+
+  async function truncateChatFromMessage(groupIdx) {
+    const hist = state.groupChat?.history || [];
+    const entry = hist[groupIdx];
+    if (!entry || state.chatSending) return;
+    state.chatOpenMenuGroupIdx = null;
+    if (chatMenuDismissCleanup) {
+      chatMenuDismissCleanup();
+      chatMenuDismissCleanup = null;
+    }
+    const followingCount = Math.max(0, hist.length - 1 - groupIdx);
+    const confirmed = await showConfirmModal({
+      title: "Apagar Conversa Daqui Pra Frente",
+      message: followingCount > 0
+        ? `Apagar esta mensagem e todas as ${followingCount} mensagem(ns) seguintes do histórico unificado?`
+        : "Apagar esta última mensagem do histórico unificado?",
+      confirmLabel: "Apagar daqui pra frente",
+      confirmDanger: true
+    });
+    if (!confirmed) {
+      rerenderChatPreservingScroll();
+      return;
+    }
+    const res = await ApiClient.postJson("/api/characters/memory/message", {
+      action: "truncate",
+      index: groupIdx,
+      msgId: entry.msgId,
+      ts: entry.ts,
+      role: entry.role,
+      inclusive: true
+    }).catch((err) => ({ ok: false, error: err?.message || "Erro ao apagar conversa." }));
+    if (!res?.ok) {
+      state.chatError = res?.error || "Erro ao apagar conversa.";
+      rerenderChatPreservingScroll();
+      return;
+    }
+    state.groupChat = {
+      history: Array.isArray(res.history) ? res.history : [],
+      facts: Array.isArray(res.facts) ? res.facts : (state.groupChat?.facts || []),
+      loaded: true
+    };
+    if (state.chatEditing && state.chatEditing.groupIdx >= groupIdx) {
+      state.chatEditing = null;
+    }
+    state.chatError = null;
+    rerenderChatPreservingScroll();
+  }
+
+  function startInlineMessageEdit(groupIdx, mode) {
+    const entry = state.groupChat?.history?.[groupIdx];
+    if (!entry || state.chatSending) return;
+    state.chatOpenMenuGroupIdx = null;
+    state.chatError = null;
+    state.chatEditing = {
+      groupIdx,
+      msgId: entry.msgId || null,
+      ts: entry.ts || null,
+      role: entry.role || "user",
+      mode: mode === "edit-continue" ? "edit-continue" : "edit",
+      draftText: String(entry.text || "")
+    };
+    rerenderChatPreservingScroll();
+    setTimeout(() => {
+      const ta = document.querySelector("#nsChatInlineEditTextarea");
+      if (ta) {
+        autoFitTextareaHeight(ta, 64);
+        ta.focus();
+        const len = ta.value.length;
+        try { ta.setSelectionRange(len, len); } catch {}
+      }
+    }, 15);
+  }
+
+  async function submitInlineMessageEdit(targetNpc) {
+    const edit = state.chatEditing;
+    if (!edit || state.chatSending) return;
+    const entry = state.groupChat?.history?.[edit.groupIdx];
+    if (!entry) {
+      state.chatEditing = null;
+      rerenderChatPreservingScroll();
+      return;
+    }
+    const newText = String(edit.draftText || "").trim();
+    if (!newText) {
+      state.chatError = "O texto da mensagem não pode ficar em branco.";
+      rerenderChatPreservingScroll();
+      return;
+    }
+
+    state.chatError = null;
+    if (edit.mode === "edit") {
+      const res = await ApiClient.postJson("/api/characters/memory/message", {
+        action: "edit",
+        index: edit.groupIdx,
+        msgId: edit.msgId,
+        ts: edit.ts,
+        role: edit.role,
+        text: newText
+      }).catch((err) => ({ ok: false, error: err?.message || "Erro ao editar mensagem." }));
+      if (!res?.ok) {
+        state.chatError = res?.error || "Erro ao editar mensagem.";
+        rerenderChatPreservingScroll();
+        return;
+      }
+      state.groupChat = {
+        history: Array.isArray(res.history) ? res.history : [],
+        facts: Array.isArray(res.facts) ? res.facts : (state.groupChat?.facts || []),
+        loaded: true
+      };
+      state.chatEditing = null;
+      rerenderChatPreservingScroll();
+      return;
+    }
+
+    // Mode: "edit-continue"
+    if (entry.role === "user") {
+      const recipientNpc = state.characters.find((c) => c.id === entry.targetId) || targetNpc;
+      if (!recipientNpc) {
+        state.chatError = "NPC destinatário desta mensagem não encontrado.";
+        rerenderChatPreservingScroll();
+        return;
+      }
+      const origSenderType = (entry.senderType || entry.authorType) === "npc" ? "npc" : "player";
+      const origSenderId = origSenderType === "npc" ? (entry.senderId || entry.authorId || "") : "player";
+      const origSenderChar = origSenderType === "npc"
+        ? state.characters.find((c) => c.id === origSenderId || (entry.senderUuid && c.uuid === entry.senderUuid))
+        : null;
+      if (origSenderType === "npc" && !origSenderChar) {
+        state.chatError = "O NPC remetente original desta mensagem não existe mais.";
+        rerenderChatPreservingScroll();
+        return;
+      }
+
+      const origSenderRel = getActiveRelSummaryForSender(
+        recipientNpc,
+        origSenderType === "npc" ? origSenderChar.id : "player"
+      );
+
+      state.chatEditing = null;
+      state.chatSending = true;
+      state.chatPreserveScrollTop = null;
+
+      try {
+        const truncRes = await ApiClient.postJson("/api/characters/memory/message", {
+          action: "truncate",
+          index: edit.groupIdx,
+          msgId: edit.msgId,
+          ts: edit.ts,
+          role: edit.role,
+          inclusive: true
+        });
+        if (!truncRes?.ok) throw new Error(truncRes?.error || "Falha ao reiniciar conversa a partir da mensagem.");
+
+        state.groupChat = {
+          history: Array.isArray(truncRes.history) ? truncRes.history : [],
+          facts: Array.isArray(truncRes.facts) ? truncRes.facts : (state.groupChat?.facts || []),
+          loaded: true
+        };
+        state.chatPending = {
+          role: "user",
+          text: newText,
+          ts: new Date().toISOString(),
+          authorType: origSenderType,
+          authorId: origSenderType === "npc" ? origSenderChar.id : "player",
+          authorName: origSenderRel.name,
+          targetType: "npc",
+          targetId: recipientNpc.id,
+          targetName: recipientNpc.fullname,
+          senderType: origSenderType,
+          senderId: origSenderType === "npc" ? origSenderChar.id : "player",
+          senderUuid: origSenderType === "npc" ? origSenderChar.uuid : null,
+          senderName: origSenderRel.name,
+          sttMs: Number(entry.sttMs) || 0
+        };
+        renderCurrentScreen();
+
+        const chatRes = await ApiClient.postJson("/api/characters/chat", {
+          characterId: recipientNpc.id,
+          senderType: origSenderType,
+          senderCharacterId: origSenderType === "npc" ? origSenderChar.id : undefined,
+          message: newText,
+          sttMs: Number(entry.sttMs) || 0,
+          speak: Boolean(state.chatTtsEnabled),
+          trust: origSenderRel.trustInfo.score,
+          friendship: origSenderRel.friendInfo.score,
+          romance: origSenderRel.romInfo.score
+        });
+        if (!chatRes?.ok) throw new Error(chatRes?.error || "Falha ao gerar resposta para a mensagem editada.");
+
+        state.chatPending = null;
+        if (chatRes.memory) {
+          state.groupChat = {
+            history: Array.isArray(chatRes.memory.history) ? chatRes.memory.history : [],
+            facts: Array.isArray(chatRes.memory.facts) ? chatRes.memory.facts : [],
+            loaded: true
+          };
+        }
+        applyChatResponseStats(recipientNpc, origSenderType, origSenderChar?.id, origSenderChar?.uuid, chatRes);
+      } catch (err) {
+        state.chatError = err?.message || "Erro ao editar e prosseguir.";
+        state.chatPending = null;
+        state.chatInputByTarget[targetNpc.id] = newText;
+      } finally {
+        state.chatSending = false;
+        renderCurrentScreen();
+        setTimeout(() => document.querySelector("#nsChatInput")?.focus(), 20);
+      }
+      return;
+    }
+
+    // Caso model (resposta da IA): salva o texto editado e apaga todas as mensagens seguintes para continuar daqui
+    const res = await ApiClient.postJson("/api/characters/memory/message", {
+      action: "edit",
+      index: edit.groupIdx,
+      msgId: edit.msgId,
+      ts: edit.ts,
+      role: edit.role,
+      text: newText,
+      truncateAfter: true
+    }).catch((err) => ({ ok: false, error: err?.message || "Erro ao editar e truncar conversa." }));
+    if (!res?.ok) {
+      state.chatError = res?.error || "Erro ao editar e prosseguir.";
+      rerenderChatPreservingScroll();
+      return;
+    }
+    state.groupChat = {
+      history: Array.isArray(res.history) ? res.history : [],
+      facts: Array.isArray(res.facts) ? res.facts : (state.groupChat?.facts || []),
+      loaded: true
+    };
+    state.chatEditing = null;
+    state.chatPreserveScrollTop = null;
+    renderCurrentScreen();
+    setTimeout(() => document.querySelector("#nsChatInput")?.focus(), 20);
+  }
+
+  async function sendWhatsAppChatMessage(targetNpc, container) {
+    if (!targetNpc || state.chatSending) return;
+    const inputEl = container.querySelector("#nsChatInput");
+    const rawMsg = String(inputEl?.value ?? state.chatInputByTarget[targetNpc.id] ?? "").trim();
+    if (!rawMsg) return;
+
+    const senderKey = state.chatSenderKey && state.chatSenderKey !== targetNpc.id ? state.chatSenderKey : "player";
+    const senderInfo = getActiveRelSummaryForSender(targetNpc, senderKey);
+    const sttMs = Math.max(0, Math.round(Number(state.chatSttMsByTarget[targetNpc.id]) || 0));
+
+    state.chatError = null;
+    state.chatOpenMenuGroupIdx = null;
+    state.chatEditing = null;
+    state.chatPreserveScrollTop = null;
+    state.chatSending = true;
+    state.chatInputByTarget[targetNpc.id] = "";
+    state.chatSttMsByTarget[targetNpc.id] = 0;
+    state.chatPending = {
+      role: "user",
+      text: rawMsg,
+      ts: new Date().toISOString(),
+      authorType: senderInfo.type,
+      authorId: senderInfo.type === "npc" ? senderInfo.id : "player",
+      authorName: senderInfo.name,
+      targetType: "npc",
+      targetId: targetNpc.id,
+      targetName: targetNpc.fullname,
+      senderType: senderInfo.type,
+      senderId: senderInfo.type === "npc" ? senderInfo.id : "player",
+      senderUuid: senderInfo.type === "npc" ? senderInfo.uuid : null,
+      senderName: senderInfo.name,
+      sttMs
+    };
+    renderCurrentScreen();
+
+    try {
+      const payload = {
+        characterId: targetNpc.id,
+        senderType: senderInfo.type,
+        senderCharacterId: senderInfo.type === "npc" ? senderInfo.id : undefined,
+        message: rawMsg,
+        sttMs,
+        speak: Boolean(state.chatTtsEnabled),
+        trust: senderInfo.trustInfo.score,
+        friendship: senderInfo.friendInfo.score,
+        romance: senderInfo.romInfo.score
+      };
+      const data = await ApiClient.postJson("/api/characters/chat", payload);
+      if (!data?.ok) throw new Error(data?.error || "Falha ao enviar mensagem.");
+
+      state.chatPending = null;
+      if (data.memory) {
+        state.groupChat = {
+          history: Array.isArray(data.memory.history) ? data.memory.history : [],
+          facts: Array.isArray(data.memory.facts) ? data.memory.facts : [],
+          loaded: true
+        };
+      }
+      applyChatResponseStats(targetNpc, senderInfo.type, senderInfo.id, senderInfo.uuid, data);
+    } catch (err) {
+      state.chatError = err?.message || "Erro ao enviar mensagem.";
+      // Mantém rascunho em caso de erro para facilitar reenvio
+      state.chatInputByTarget[targetNpc.id] = rawMsg;
+      state.chatSttMsByTarget[targetNpc.id] = sttMs;
+      state.chatPending = null;
+    } finally {
+      state.chatSending = false;
+      renderCurrentScreen();
+      setTimeout(() => {
+        const nextInp = document.querySelector("#nsChatInput");
+        if (nextInp) nextInp.focus();
+      }, 20);
+    }
+  }
+
+  function renderScreenChat(container) {
+    if (chatMenuDismissCleanup) {
+      chatMenuDismissCleanup();
+      chatMenuDismissCleanup = null;
+    }
+    const targetNpc = state.characters.find((c) => c.id === state.chatTargetId) || state.characters[0];
+    if (!targetNpc) {
+      navigateToScreen(0);
+      return;
+    }
+    state.chatTargetId = targetNpc.id;
+    if (state.chatSenderKey === targetNpc.id) state.chatSenderKey = "player";
+
+    const otherNpcs = state.characters.filter((c) => c.id !== targetNpc.id);
+    const activeSender = getActiveRelSummaryForSender(targetNpc, state.chatSenderKey);
+    const mem = state.groupChat || { history: [], facts: [], loaded: false };
+    const indexedHistory = (Array.isArray(mem.history) ? mem.history : []).map((entry, idx) => ({
+      entry,
+      groupIdx: idx,
+      isPending: false
+    }));
+    if (state.chatPending) {
+      indexedHistory.push({ entry: state.chatPending, groupIdx: -1, isPending: true });
+    }
+
+    const visibleMessages = state.chatFilter === "sender"
+      ? indexedHistory.filter(({ entry: h }) => {
+        if (activeSender.type === "player") return (h.senderType || "player") === "player";
+        return h.senderType === "npc" && (h.senderId === activeSender.id || (activeSender.uuid && h.senderUuid === activeSender.uuid));
+      })
+      : (state.chatFilter === "target"
+        ? indexedHistory.filter(({ entry: h }) => h.authorId === targetNpc.id || h.targetId === targetNpc.id || (!h.authorId && !h.targetId))
+        : indexedHistory);
+
+    const filteredContacts = state.characters.filter((c) => {
+      const q = normKey(state.chatContactSearch);
+      if (!q) return true;
+      return normKey(c.fullname).includes(q)
+        || normKey(c.profession).includes(q)
+        || normKey(c.spawnLocation?.town).includes(q);
+    });
+
+    const senderOptions = [
+      { key: "player", info: getActiveRelSummaryForSender(targetNpc, "player") },
+      ...otherNpcs.map((o) => ({ key: o.id, info: getActiveRelSummaryForSender(targetNpc, o.id) }))
+    ];
+
+    const renderRelSlidersCard = (relInfo, isPlayer) => {
+      const isSelected = state.chatSenderKey === relInfo.key;
+      const romLocked = relInfo.romInfo.disabled;
+      const sliders = [
+        { field: "trust", label: "Confiança", info: relInfo.trustInfo, cls: "", disabled: false },
+        { field: "friendship", label: "Amizade", info: relInfo.friendInfo, cls: "is-friend", disabled: false },
+        { field: "romance", label: "Romance", info: relInfo.romInfo, cls: "is-romance", disabled: romLocked }
+      ];
+      return `
+        <div class="ns-wa-rel-card ${isSelected ? "is-selected-sender" : ""}" data-rel-card="${esc(relInfo.key)}">
+          <div class="ns-wa-rel-card-head">
+            <div class="ns-wa-rel-card-who">
+              ${isPlayer
+                ? buildChatAvatarHtml(null, true, true)
+                : buildChatAvatarHtml(state.characters.find((c) => c.id === relInfo.key), false, true)}
+              <div style="min-width:0;">
+                <div class="ns-wa-rel-card-name">${esc(relInfo.name)}</div>
+                <div class="ns-wa-rel-card-meta">${isPlayer ? "Controlado pelo Jogador" : `${relInfo.conversationCount || 0} conversas`}</div>
+              </div>
+            </div>
+            <button type="button" class="ns-btn ns-btn-xs ${isSelected ? "ns-btn-primary" : ""}" data-use-sender="${esc(relInfo.key)}" title="Selecionar como remetente">
+              ${isSelected ? "Remetente" : "Mandar msg"}
+            </button>
+          </div>
+          ${sliders.map((s) => `
+            <div class="ns-wa-stat-row">
+              <div class="ns-wa-stat-top">
+                <span>${esc(s.label)}</span>
+                <span data-stat-label="${esc(relInfo.key)}|${esc(s.field)}">${s.disabled ? "Bloq. (<18a)" : `${s.info.score.toFixed(2)} · Nv ${s.info.level}/${s.info.total} (${s.info.label})`}</span>
+              </div>
+              <input
+                type="range"
+                min="0"
+                max="1"
+                step="0.01"
+                value="${s.info.score}"
+                class="ns-wa-slider ${s.cls}"
+                data-rel-slider="${esc(relInfo.key)}"
+                data-rel-field="${esc(s.field)}"
+                ${s.disabled ? "disabled" : ""}
+              />
+            </div>
+          `).join("")}
+        </div>
+      `;
+    };
+
+    const shellCls = [
+      "ns-wa-shell",
+      state.chatShowRelPanel ? "is-rel-open" : "is-rel-hidden"
+    ].join(" ");
+
+    container.innerHTML = `
+      <div class="${shellCls}" id="nsWaShell">
+        <!-- Coluna Esquerda: Lista de NPCs (Conversas estilo WhatsApp) -->
+        <aside class="ns-wa-sidebar">
+          <div class="ns-wa-side-top">
+            <div class="ns-wa-side-title-row">
+              <button type="button" class="ns-btn ns-btn-sm" id="nsChatBackGallery">&larr; Voltar à Lista</button>
+              <span class="ns-wa-side-title">Conversas (${state.characters.length})</span>
+            </div>
+            <input type="text" id="nsChatContactSearch" class="ns-input" placeholder="Buscar NPC..." value="${esc(state.chatContactSearch)}" />
+          </div>
+          <div class="ns-wa-contact-list" id="nsWaContactList">
+            ${filteredContacts.map((c) => {
+              const isAct = c.id === targetNpc.id;
+              const charTurns = (mem.history || []).filter((h) => h.authorId === c.id || h.targetId === c.id);
+              const lastEntry = charTurns.length > 0 ? charTurns[charTurns.length - 1] : null;
+              const profLabel = findProfessionByIdOrLabel(c.professionId || c.profession)?.label || c.profession || "Sobrevivente";
+              const subText = lastEntry ? lastEntry.text : `${profLabel}${c.spawnLocation?.town ? ` · ${c.spawnLocation.town}` : ""}`;
+              return `
+                <button type="button" class="ns-wa-contact-item ${isAct ? "is-active" : ""}" data-chat-contact-id="${esc(c.id)}">
+                  ${buildChatAvatarHtml(c, false, false)}
+                  <div class="ns-wa-contact-meta">
+                    <div class="ns-wa-contact-name">${esc(c.fullname)}</div>
+                    <div class="ns-wa-contact-sub">${esc(subText)}</div>
+                  </div>
+                </button>
+              `;
+            }).join("")}
+          </div>
+        </aside>
+
+        <!-- Coluna Central: Chat WhatsApp -->
+        <section class="ns-wa-main">
+          <header class="ns-wa-header">
+            <div class="ns-wa-header-left">
+              ${buildChatAvatarHtml(targetNpc, false, false)}
+              <div style="min-width:0;">
+                <div class="ns-wa-header-title">
+                  <span>${esc(targetNpc.fullname)}</span>
+                  ${targetNpc.nickname ? `<span class="ns-badge" style="font-size:10.5px;">"${esc(targetNpc.nickname)}"</span>` : ""}
+                </div>
+                <div class="ns-wa-header-sub">
+                  ${Number(targetNpc.age) || 30} anos &middot; ${esc(findProfessionByIdOrLabel(targetNpc.professionId || targetNpc.profession)?.label || targetNpc.profession || "Sobrevivente")}${targetNpc.spawnLocation?.town ? ` &middot; ${esc(targetNpc.spawnLocation.town)}` : ""}
+                </div>
+              </div>
+            </div>
+            <div class="ns-wa-header-actions">
+              <div class="ns-view-toggle">
+                <button type="button" class="${state.chatFilter === "all" ? "is-active" : ""}" data-chat-filter="all" title="Histórico unificado do grupo">Grupo</button>
+                <button type="button" class="${state.chatFilter === "target" ? "is-active" : ""}" data-chat-filter="target" title="Apenas conversas deste NPC">Só ${esc(targetNpc.fullname.split(/\s+/)[0])}</button>
+                <button type="button" class="${state.chatFilter === "sender" ? "is-active" : ""}" data-chat-filter="sender" title="Apenas mensagens do remetente atual">Só remetente</button>
+              </div>
+              <button type="button" class="ns-btn ns-btn-sm ${state.chatTtsEnabled ? "ns-btn-success" : ""}" id="nsChatTtsToggle" title="Ativar ou silenciar síntese de voz no chat">
+                ${state.chatTtsEnabled ? "🔊 Voz" : "🔇 Mudo"}
+              </button>
+              <button type="button" class="ns-btn ns-btn-sm ${state.chatDetailed ? "ns-btn-detailed" : ""}" id="nsChatDetailedToggle" title="Exibir o prompt completo que a LLM recebeu para cada resposta">
+                DETAILED
+              </button>
+              <button type="button" class="ns-btn ns-btn-sm ${state.chatShowRelPanel ? "ns-btn-primary" : ""}" id="nsChatToggleRel">
+                Relações
+              </button>
+              <button type="button" class="ns-btn ns-btn-sm ns-btn-danger" id="nsChatClearMem" title="Limpar histórico e memória">Limpar</button>
+            </div>
+          </header>
+
+          <div class="ns-wa-messages" id="nsWaMessages">
+            ${!mem.loaded && indexedHistory.length === 0 ? `
+              <div class="ns-wa-empty">Carregando histórico e relações de ${esc(targetNpc.fullname)}...</div>
+            ` : (visibleMessages.length === 0 ? `
+              <div class="ns-wa-empty">
+                Nenhuma mensagem nesta conversa ainda.<br />
+                Escolha abaixo quem está enviando a mensagem (<strong>Jogador</strong> ou outro <strong>NPC</strong>) e inicie o diálogo com <strong>${esc(targetNpc.fullname)}</strong>.
+              </div>
+            ` : visibleMessages.map((item, visIdx) => {
+              const h = item.entry;
+              const groupIdx = item.groupIdx;
+              const isPending = item.isPending;
+              const isOut = h.role === "user";
+              const isNpcMsg = h.senderType === "npc";
+              const sName = isNpcMsg ? (h.senderName || "Outro NPC") : "Jogador (Player)";
+              const authorLabel = isOut ? sName : (h.authorName || targetNpc.fullname);
+              const recipientLabel = isOut ? (h.targetName || targetNpc.fullname) : (h.targetName || sName);
+              const isMenuOpen = !isPending && state.chatOpenMenuGroupIdx === groupIdx;
+              const isEditing = !isPending && state.chatEditing && state.chatEditing.groupIdx === groupIdx;
+              const editHintText = isEditing
+                ? (state.chatEditing.mode === "edit-continue"
+                  ? (isOut
+                    ? "Edita esta mensagem, apaga as seguintes e gera nova resposta do NPC"
+                    : "Edita esta resposta e apaga as mensagens seguintes para continuar daqui")
+                  : "Editando apenas o texto desta mensagem")
+                : "";
+              const d = h.deltas;
+              const deltaChips = (!isOut && d) ? [
+                d.trustDelta ? `<span class="ns-wa-delta-chip ${d.trustDelta > 0 ? "is-pos" : "is-neg"}">Conf ${d.trustDelta > 0 ? "+" : ""}${Number(d.trustDelta).toFixed(2)}</span>` : "",
+                d.friendshipDelta ? `<span class="ns-wa-delta-chip ${d.friendshipDelta > 0 ? "is-pos" : "is-neg"}">Amiz ${d.friendshipDelta > 0 ? "+" : ""}${Number(d.friendshipDelta).toFixed(2)}</span>` : "",
+                d.romanceDelta ? `<span class="ns-wa-delta-chip ${d.romanceDelta > 0 ? "is-pos" : "is-neg"}">Rom ${d.romanceDelta > 0 ? "+" : ""}${Number(d.romanceDelta).toFixed(2)}</span>` : ""
+              ].filter(Boolean).join("") : "";
+              let timingBadgeHtml = "";
+              if (!isOut && h.timings) {
+                const sttS = Math.max(0, Number(h.timings.sttMs) || 0) / 1000;
+                const llmS = Math.max(0, Number(h.timings.llmMs) || 0) / 1000;
+                const ttsS = Math.max(0, Number(h.timings.ttsMs) || 0) / 1000;
+                const totalS = Number.isFinite(Number(h.timings.totalMs))
+                  ? Math.max(0, Number(h.timings.totalMs)) / 1000
+                  : (sttS + llmS + ttsS);
+                timingBadgeHtml = `<span class="ns-wa-bubble-timings">Transc ${sttS.toFixed(2)}s &bull; LLM ${llmS.toFixed(2)}s &bull; TTS ${ttsS.toFixed(2)}s &bull; <span class="ns-wa-time-total">Total ${totalS.toFixed(2)}s</span></span>`;
+              }
+              let detailedPromptHtml = "";
+              if (!isOut && state.chatDetailed) {
+                const pText = String(h.promptSent || "").trim();
+                detailedPromptHtml = `
+                  <div class="ns-wa-prompt-box" data-detailed-prompt-box>
+                    <div class="ns-wa-prompt-head">
+                      <span>Prompt completo recebido pela LLM</span>
+                      ${pText ? `<button type="button" class="ns-btn ns-btn-xs" data-copy-prompt-idx="${visIdx}">Copiar</button>` : ""}
+                    </div>
+                    ${pText
+                      ? `<pre class="ns-wa-prompt-pre">${esc(pText)}</pre>`
+                      : `<div class="ns-wa-prompt-empty">Prompt completo não armazenado para esta mensagem antiga. Novas respostas exibem o prompt completo aqui.</div>`}
+                  </div>
+                `;
+              }
+              return `
+                <div class="ns-wa-row ${isOut ? "is-out" : "is-in"} ${isMenuOpen ? "has-menu-open" : ""}" data-group-msg-idx="${groupIdx}">
+                  <div class="ns-wa-bubble ${isOut ? "is-out" : "is-in"}">
+                    <div class="ns-wa-bubble-sender">
+                      <div class="ns-wa-bubble-sender-info">
+                        ${isOut
+                          ? `<span class="ns-wa-sender-tag ${isNpcMsg ? "is-npc" : "is-player"}">Enviado por: ${esc(authorLabel)}</span><span style="font-size:10.5px; color:#94a3b8; font-weight:500;">para ${esc(recipientLabel)}</span>`
+                          : `<span>${esc(authorLabel)}</span><span class="ns-wa-sender-tag ${isNpcMsg ? "is-npc" : "is-player"}">para ${esc(recipientLabel)}</span>`}
+                      </div>
+                      ${!isPending ? `
+                        <div class="ns-wa-msg-menu-wrap">
+                          <button
+                            type="button"
+                            class="ns-wa-msg-menu-btn ${isMenuOpen ? "is-open" : ""}"
+                            data-msg-menu-toggle="${groupIdx}"
+                            title="Opções da mensagem"
+                            aria-label="Opções da mensagem"
+                            aria-expanded="${isMenuOpen ? "true" : "false"}"
+                            ${state.chatSending ? "disabled" : ""}
+                          >
+                            <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor" aria-hidden="true">
+                              <circle cx="12" cy="5" r="2"/>
+                              <circle cx="12" cy="12" r="2"/>
+                              <circle cx="12" cy="19" r="2"/>
+                            </svg>
+                          </button>
+                          ${isMenuOpen ? `
+                            <div class="ns-wa-msg-menu ${isOut ? "is-align-right" : "is-align-left"} ${visIdx >= visibleMessages.length - 2 ? "is-up" : ""}" data-msg-menu-idx="${groupIdx}" role="menu">
+                              <button type="button" class="ns-wa-msg-menu-item" data-msg-action="edit" data-msg-idx="${groupIdx}" role="menuitem">
+                                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+                                <span>Editar mensagem</span>
+                              </button>
+                              <button type="button" class="ns-wa-msg-menu-item is-accent" data-msg-action="edit-continue" data-msg-idx="${groupIdx}" role="menuitem">
+                                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><polygon points="6 3 20 12 6 21 6 3"/></svg>
+                                <span>Editar e prosseguir a partir daqui</span>
+                              </button>
+                              <div class="ns-wa-msg-menu-sep"></div>
+                              <button type="button" class="ns-wa-msg-menu-item is-danger" data-msg-action="delete" data-msg-idx="${groupIdx}" role="menuitem">
+                                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/></svg>
+                                <span>Apagar mensagem</span>
+                              </button>
+                              <button type="button" class="ns-wa-msg-menu-item is-danger" data-msg-action="truncate" data-msg-idx="${groupIdx}" role="menuitem">
+                                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18"/><path d="m8 6 4 4 4-4"/><path d="M5 10h14l-1 10H6L5 10Z"/></svg>
+                                <span>Apagar toda a conversa daqui pra frente</span>
+                              </button>
+                            </div>
+                          ` : ""}
+                        </div>
+                      ` : ""}
+                    </div>
+                    ${isEditing ? `
+                      <div class="ns-wa-edit-box">
+                        <textarea id="nsChatInlineEditTextarea" class="ns-textarea ns-wa-edit-textarea" rows="2">${esc(state.chatEditing.draftText)}</textarea>
+                        <div class="ns-wa-edit-foot">
+                          <span class="ns-wa-edit-hint">${esc(editHintText)}</span>
+                          <div class="ns-wa-edit-btns">
+                            <button type="button" class="ns-btn ns-btn-xs" id="nsChatInlineEditCancel">Cancelar</button>
+                            <button type="button" class="ns-btn ns-btn-xs ns-btn-primary" id="nsChatInlineEditSave">
+                              ${state.chatEditing.mode === "edit-continue" ? "Salvar e Prosseguir" : "Salvar"}
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    ` : `<div class="ns-wa-bubble-text">${esc(h.text)}</div>`}
+                    ${detailedPromptHtml}
+                    <div class="ns-wa-bubble-meta">
+                      ${timingBadgeHtml}
+                      ${deltaChips}
+                      ${h.editedAt ? `<span class="ns-wa-edited-tag" title="Editada">editada</span>` : ""}
+                      <span>${esc(formatChatTime(h.ts))}</span>
+                    </div>
+                  </div>
+                </div>
+              `;
+            }).join(""))}
+            ${state.chatSending ? `
+              <div class="ns-wa-row is-in">
+                <div class="ns-wa-bubble is-in">
+                  <div class="ns-wa-bubble-sender"><span>${esc(targetNpc.fullname)}</span></div>
+                  <div class="ns-wa-bubble-text" style="color:#94a3b8; font-style:italic;">digitando resposta para ${esc(activeSender.name)}...</div>
+                </div>
+              </div>
+            ` : ""}
+          </div>
+
+          <footer class="ns-wa-composer">
+            ${state.chatError ? `<div class="ns-alert ns-alert-error" style="padding:7px 10px; font-size:12px;"><span>${esc(state.chatError)}</span></div>` : ""}
+            <div class="ns-wa-sender-bar">
+              <label for="nsChatSenderSelect">Enviando como:</label>
+              <select id="nsChatSenderSelect" class="ns-select">
+                ${senderOptions.map((opt) => `
+                  <option value="${esc(opt.key)}" ${state.chatSenderKey === opt.key ? "selected" : ""}>
+                    ${esc(opt.info.name)} — Conf ${opt.info.trustInfo.score.toFixed(2)} | Amiz ${opt.info.friendInfo.score.toFixed(2)} | Rom ${opt.info.romInfo.disabled ? "Bloq." : opt.info.romInfo.score.toFixed(2)}
+                  </option>
+                `).join("")}
+              </select>
+            </div>
+            <div class="ns-wa-mic-status" id="nsChatMicStatus" style="display:none;"></div>
+            <div class="ns-wa-input-row">
+              <div class="ns-wa-input-wrap">
+                <textarea
+                  id="nsChatInput"
+                  class="ns-textarea ns-wa-input"
+                  rows="1"
+                  placeholder="Mensagem de ${esc(activeSender.name)} para ${esc(targetNpc.fullname)}..."
+                  ${state.chatSending ? "disabled" : ""}
+                >${esc(state.chatInputByTarget[targetNpc.id] || "")}</textarea>
+                <button
+                  type="button"
+                  class="ns-wa-mic-btn"
+                  id="nsChatMicBtn"
+                  title="Gravar áudio com Transcripter para preencher o texto"
+                  aria-label="Gravar áudio e transcrever para o campo de texto"
+                  ${state.chatSending ? "disabled" : ""}
+                >
+                  <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3Z"/><path d="M19 11a7 7 0 0 1-14 0"/><path d="M12 18v4"/><path d="M8 22h8"/></svg>
+                </button>
+              </div>
+              <button type="button" class="ns-wa-send-btn" id="nsChatSendBtn" ${state.chatSending ? "disabled" : ""}>
+                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg>
+                <span>Enviar</span>
+              </button>
+            </div>
+          </footer>
+        </section>
+
+        <!-- Coluna Direita: Relações com Player e Outros NPCs -->
+        <aside class="ns-wa-rel-panel">
+          <div class="ns-wa-rel-header">
+            <div class="ns-wa-rel-title">Níveis de Relação</div>
+            <div class="ns-wa-rel-sub">${esc(targetNpc.fullname)} com Player e ${otherNpcs.length} NPC(s)</div>
+          </div>
+          <div class="ns-wa-rel-scroll">
+            ${senderOptions.map((opt) => renderRelSlidersCard(opt.info, opt.key === "player")).join("")}
+            ${otherNpcs.length === 0 ? `<div class="ns-wa-empty" style="margin:6px 0;">Crie mais um NPC na lista para conversar entre NPCs e gerenciar as relações entre eles.</div>` : ""}
+          </div>
+        </aside>
+      </div>
+    `;
+
+    hydrateChatAvatars(container);
+
+    const messagesEl = container.querySelector("#nsWaMessages");
+    if (messagesEl) {
+      if (typeof state.chatPreserveScrollTop === "number") {
+        messagesEl.scrollTop = state.chatPreserveScrollTop;
+        state.chatPreserveScrollTop = null;
+      } else {
+        messagesEl.scrollTop = messagesEl.scrollHeight;
+      }
+
+      const openMenu = messagesEl.querySelector(".ns-wa-msg-menu");
+      if (openMenu) {
+        const msgsRect = messagesEl.getBoundingClientRect();
+        const menuRect = openMenu.getBoundingClientRect();
+        if (menuRect.right > msgsRect.right - 8) {
+          openMenu.style.left = "auto";
+          openMenu.style.right = "0";
+        } else if (menuRect.left < msgsRect.left + 8) {
+          openMenu.style.left = "0";
+          openMenu.style.right = "auto";
+        }
+        const refreshedRect = openMenu.getBoundingClientRect();
+        if (!openMenu.classList.contains("is-up") && refreshedRect.bottom > msgsRect.bottom - 8) {
+          openMenu.classList.add("is-up");
+        }
+      }
+    }
+
+    container.querySelectorAll("[data-msg-menu-toggle]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const idx = Number(btn.dataset.msgMenuToggle);
+        if (!Number.isInteger(idx) || state.chatSending) return;
+        state.chatOpenMenuGroupIdx = state.chatOpenMenuGroupIdx === idx ? null : idx;
+        rerenderChatPreservingScroll();
+      });
+    });
+
+    container.querySelectorAll("[data-msg-action]").forEach((btn) => {
+      btn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        const action = btn.dataset.msgAction;
+        const idx = Number(btn.dataset.msgIdx);
+        if (!Number.isInteger(idx) || state.chatSending) return;
+        if (action === "edit") startInlineMessageEdit(idx, "edit");
+        else if (action === "edit-continue") startInlineMessageEdit(idx, "edit-continue");
+        else if (action === "delete") await deleteSingleChatMessage(idx);
+        else if (action === "truncate") await truncateChatFromMessage(idx);
+      });
+    });
+
+    const inlineEditTa = container.querySelector("#nsChatInlineEditTextarea");
+    if (inlineEditTa && state.chatEditing) {
+      autoFitTextareaHeight(inlineEditTa, 64);
+      inlineEditTa.addEventListener("input", (e) => {
+        if (state.chatEditing) state.chatEditing.draftText = e.target.value;
+        autoFitTextareaHeight(inlineEditTa, 64);
+      });
+      inlineEditTa.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          state.chatEditing = null;
+          rerenderChatPreservingScroll();
+        } else if (e.key === "Enter" && !e.shiftKey) {
+          e.preventDefault();
+          void submitInlineMessageEdit(targetNpc);
+        }
+      });
+    }
+    container.querySelector("#nsChatInlineEditCancel")?.addEventListener("click", () => {
+      state.chatEditing = null;
+      rerenderChatPreservingScroll();
+    });
+    container.querySelector("#nsChatInlineEditSave")?.addEventListener("click", () => {
+      void submitInlineMessageEdit(targetNpc);
+    });
+
+    if (state.chatOpenMenuGroupIdx !== null) {
+      const onDocClick = (e) => {
+        if (e.target?.closest?.(".ns-wa-msg-menu-wrap")) return;
+        state.chatOpenMenuGroupIdx = null;
+        rerenderChatPreservingScroll();
+      };
+      const onDocKey = (e) => {
+        if (e.key === "Escape" && state.chatOpenMenuGroupIdx !== null) {
+          state.chatOpenMenuGroupIdx = null;
+          rerenderChatPreservingScroll();
+        }
+      };
+      document.addEventListener("click", onDocClick);
+      document.addEventListener("keydown", onDocKey);
+      chatMenuDismissCleanup = () => {
+        document.removeEventListener("click", onDocClick);
+        document.removeEventListener("keydown", onDocKey);
+      };
+    }
+
+    container.querySelector("#nsChatBackGallery")?.addEventListener("click", () => navigateToScreen(0));
+
+    applyChatMicDomState(container, targetNpc);
+    container.querySelector("#nsChatMicBtn")?.addEventListener("click", () => {
+      toggleChatMicForTarget(targetNpc, container);
+    });
+
+    const contactSearchEl = container.querySelector("#nsChatContactSearch");
+    contactSearchEl?.addEventListener("input", (e) => {
+      state.chatContactSearch = e.target.value;
+      const pos = e.target.selectionStart;
+      renderCurrentScreen();
+      const nextEl = document.querySelector("#nsChatContactSearch");
+      if (nextEl) {
+        nextEl.focus();
+        try { nextEl.setSelectionRange(pos, pos); } catch {}
+      }
+    });
+
+    container.querySelectorAll("[data-chat-contact-id]").forEach((btn) => {
+      btn.addEventListener("click", () => openNpcChat(btn.dataset.chatContactId));
+    });
+
+    container.querySelectorAll("[data-chat-filter]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.chatFilter = btn.dataset.chatFilter;
+        state.chatOpenMenuGroupIdx = null;
+        state.chatPreserveScrollTop = null;
+        renderCurrentScreen();
+      });
+    });
+
+    container.querySelector("#nsChatTtsToggle")?.addEventListener("click", () => {
+      state.chatTtsEnabled = !state.chatTtsEnabled;
+      rerenderChatPreservingScroll();
+    });
+
+    container.querySelector("#nsChatDetailedToggle")?.addEventListener("click", () => {
+      state.chatDetailed = !state.chatDetailed;
+      rerenderChatPreservingScroll();
+    });
+
+    container.querySelectorAll("[data-copy-prompt-idx]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const idx = Number(btn.dataset.copyPromptIdx);
+        const promptText = visibleMessages[idx]?.entry?.promptSent || "";
+        if (!promptText) return;
+        try {
+          await navigator.clipboard?.writeText(promptText);
+          btn.textContent = "Copiado!";
+          setTimeout(() => { if (document.body.contains(btn)) btn.textContent = "Copiar"; }, 1400);
+        } catch {}
+      });
+    });
+
+    container.querySelector("#nsChatToggleRel")?.addEventListener("click", () => {
+      state.chatShowRelPanel = !state.chatShowRelPanel;
+      rerenderChatPreservingScroll();
+    });
+
+    container.querySelector("#nsChatClearMem")?.addEventListener("click", async () => {
+      const ok = await showConfirmModal({
+        title: "Limpar Histórico Unificado",
+        message: "Limpar todas as mensagens e fatos da memória unificada do grupo?",
+        confirmLabel: "Limpar",
+        confirmDanger: true
+      });
+      if (!ok) return;
+      const res = await ApiClient.postJson("/api/characters/memory/clear", { characterId: targetNpc.id, scope: "group" }).catch(() => null);
+      if (res?.ok) {
+        state.groupChat = { history: [], facts: [], loaded: true };
+        state.chatOpenMenuGroupIdx = null;
+        state.chatEditing = null;
+        state.chatPreserveScrollTop = null;
+        renderCurrentScreen();
+      }
+    });
+
+    container.querySelector("#nsChatSenderSelect")?.addEventListener("change", (e) => {
+      state.chatSenderKey = e.target.value || "player";
+      renderCurrentScreen();
+      setTimeout(() => document.querySelector("#nsChatInput")?.focus(), 10);
+    });
+
+    container.querySelectorAll("[data-use-sender]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.chatSenderKey = btn.dataset.useSender || "player";
+        renderCurrentScreen();
+        setTimeout(() => document.querySelector("#nsChatInput")?.focus(), 10);
+      });
+    });
+
+    container.querySelectorAll("[data-rel-slider]").forEach((slider) => {
+      slider.addEventListener("input", (e) => {
+        const whoKey = e.target.dataset.relSlider;
+        const field = e.target.dataset.relField;
+        const other = whoKey === "player" ? null : state.characters.find((c) => c.id === whoKey);
+        const minAge = other ? Math.min(Number(targetNpc.age) || 30, Number(other.age) || 30) : targetNpc.age;
+        const info = lookupEnumLabel(field, e.target.value, minAge);
+        const lbl = container.querySelector(`[data-stat-label="${whoKey}|${field}"]`);
+        if (lbl) lbl.textContent = `${info.score.toFixed(2)} · Nv ${info.level}/${info.total} (${info.label})`;
+      });
+      slider.addEventListener("change", async (e) => {
+        const whoKey = e.target.dataset.relSlider;
+        const field = e.target.dataset.relField;
+        await persistRelSliderChange(targetNpc, whoKey, field, e.target.value);
+        renderCurrentScreen();
+      });
+    });
+
+    const chatInput = container.querySelector("#nsChatInput");
+    chatInput?.addEventListener("input", (e) => {
+      state.chatInputByTarget[targetNpc.id] = e.target.value;
+      if (!String(e.target.value || "").trim()) {
+        state.chatSttMsByTarget[targetNpc.id] = 0;
+      }
+    });
+    chatInput?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        sendWhatsAppChatMessage(targetNpc, container);
+      }
+    });
+
+    container.querySelector("#nsChatSendBtn")?.addEventListener("click", () => {
+      sendWhatsAppChatMessage(targetNpc, container);
+    });
+  }
+
+  /* --------------------------------------------------------------------------
+   * 17. Orquestração & Exportação Global (window.NpcStudio)
    * -------------------------------------------------------------------------- */
 
   function renderCurrentScreen() {
+    if (chatMenuDismissCleanup) {
+      chatMenuDismissCleanup();
+      chatMenuDismissCleanup = null;
+    }
     const section = document.getElementById(ROOT_ID);
     if (!section) return;
     let root = section.querySelector(".ns-root");
@@ -4410,11 +6287,24 @@
       section.replaceChildren(root);
     }
 
-    if (state.screen === 1 && state.draft) renderScreenIdentity(root);
+    if (state.screen === "chat") renderScreenChat(root);
+    else if (state.screen === 1 && state.draft) renderScreenIdentity(root);
     else if (state.screen === 2 && state.draft) renderScreenProfession(root);
     else if (state.screen === 3 && state.draft) renderScreenAppearance(root);
     else if (state.screen === 4 && state.draft) renderScreenInventory(root);
+    else if (state.screen === 5 && state.draft) renderScreenSpawn(root);
     else renderScreenGallery(root);
+  }
+
+  async function refreshVoices(providerOverride) {
+    const qs = providerOverride ? `?provider=${encodeURIComponent(providerOverride)}` : "";
+    const voicesRes = await ApiClient.getJson(`/api/voices${qs}`, null);
+    if (voicesRes?.ok && Array.isArray(voicesRes.voices)) {
+      state.voices = voicesRes.voices.map(String);
+      state.voiceLanguages = Array.isArray(voicesRes.languages) && voicesRes.languages.length ? voicesRes.languages : ["pt-br"];
+      state.voiceProvider = voicesRes.activeProvider || providerOverride || state.voiceProvider || "kokoro";
+      if (state.screen === 3) renderCurrentScreen();
+    }
   }
 
   async function open() {
@@ -4429,20 +6319,30 @@
       return;
     }
 
-    // Atualiza lista de NPCs ao retornar à aba se estiver na galeria
+    // Atualiza lista de NPCs ao retornar à aba se estiver na galeria ou chat
     if (state.screen === 0) {
       const res = await ApiClient.getJson("/api/characters", null);
       if (res && Array.isArray(res.characters)) {
         state.characters = res.characters;
       }
       renderCurrentScreen();
+    } else if (state.screen === "chat") {
+      const target = state.characters.find((c) => c.id === state.chatTargetId);
+      if (target) await loadChatTargetData(target);
+      renderCurrentScreen();
+    } else if (state.screen === 1) {
+      setTimeout(() => autoFitTextareaHeight(document.querySelector("#nsStep1Desc"), 140), 20);
     } else if (state.screen === 3) {
+      void refreshVoices();
       setTimeout(() => state.viewportCtrl?.resize?.(), 40);
+    } else if (state.screen === 5) {
+      setTimeout(() => resizeAndDrawSpawnMap(), 40);
     }
   }
 
   window.NpcStudio = {
     open,
+    refreshVoices,
     getState: () => state,
     calculateLocalWeight: (draft) => calculateLocalWeight(draft || state.draft)
   };

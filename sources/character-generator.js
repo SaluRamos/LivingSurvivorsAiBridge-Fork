@@ -443,9 +443,16 @@ Diga algo novo e natural que você diria agora, coerente com sua vida e com esse
 
 async function generateCharacterChatReply(config, character, message, history = [], longTermFacts = [], worldContext = null, options = {}) {
   const npcInitiated = options?.npcInitiated === true;
+  const sender = options?.sender && options.sender.type === "npc" ? options.sender : null;
+  const isNpcSender = Boolean(sender);
+  const senderDisplayName = isNpcSender
+    ? String(sender.nickname || sender.fullname || "Outro Sobrevivente").trim()
+    : "";
+  const contactLabel = isNpcSender ? senderDisplayName : "a pessoa em contato";
   const name = character?.fullname || "Sobrevivente";
   const currentNickname = Character.sanitizeNickname(character?.nickname);
   const age = character?.age || 30;
+  const minParticipantAge = isNpcSender ? Math.min(Number(age) || 30, Number(sender.age) || 30) : age;
   const genderLabel = String(character?.gender || "").toLowerCase().startsWith("f") ? "Feminino" : "Masculino";
   const profession = character?.profession || "Sobrevivente";
   const trait = character?.personality?.trait || "";
@@ -453,9 +460,9 @@ async function generateCharacterChatReply(config, character, message, history = 
   const values = character?.psychology?.values || "";
   const trustInfo = getTrustLevelInfo(character?.trust);
   const friendshipInfo = getFriendshipLevelInfo(character?.friendship);
-  const romanceInfo = getRomanceLevelInfo(character?.romance, age);
+  const romanceInfo = getRomanceLevelInfo(character?.romance, minParticipantAge);
   const romanceBlock = !romanceInfo.disabled
-    ? `\n3) ROMANCE (${romanceInfo.score.toFixed(2)} / 1.00 — Nível ${romanceInfo.level}/10: ${romanceInfo.enumName}):\n- Governa flerte, intimidade afetiva e tensão romântica com a pessoa em contato. Deixe essa relação evoluir apenas de acordo com o que ambos demonstram.`
+    ? `\n3) ROMANCE (${romanceInfo.score.toFixed(2)} / 1.00 — Nível ${romanceInfo.level}/10: ${romanceInfo.enumName}):\n- Governa flerte, intimidade afetiva e tensão romântica com ${contactLabel}. Deixe essa relação evoluir apenas de acordo com o que ambos demonstram.`
     : "";
   const factsArr = Array.isArray(longTermFacts)
     ? longTermFacts.filter(Boolean).slice(-12).map(f => String(f).replace(/^O jogador\b/i, "A pessoa em contato"))
@@ -467,7 +474,12 @@ async function generateCharacterChatReply(config, character, message, history = 
     ? `${character.spawnLocation.town} (${character.spawnLocation.street})`
     : "Knox Country";
   const rels = Array.isArray(character?.relationships) && character.relationships.length > 0
-    ? character.relationships.map(r => `${r.targetName}: ${r.relation}`).join("; ")
+    ? character.relationships
+      .filter(r => r && (r.targetName || r.relation))
+      .map(r => r.relation
+        ? `${r.targetName}: ${r.relation}`
+        : `${r.targetName} (Confiança ${(Number(r.trust ?? 0.5)).toFixed(2)}, Amizade ${(Number(r.friendship ?? 0.5)).toFixed(2)}, Romance ${(Number(r.romance ?? 0)).toFixed(2)})`)
+      .join("; ")
     : "";
   let timeContextLine = "";
   if (worldContext && typeof worldContext.hasWristWatch === "boolean") {
@@ -517,6 +529,9 @@ async function generateCharacterChatReply(config, character, message, history = 
 
   const { getTtsPromptHint } = require("./tts-models");
   const ttsTagHint = getTtsPromptHint(config?.ttsProvider);
+  const senderContextLine = isNpcSender
+    ? `\n- INTERLOCUTOR ATUAL (quem enviou esta mensagem): ${senderDisplayName} (${Number(sender.age) || 30} anos, profissão: ${sender.profession || "Sobrevivente"}${sender.trait ? `, traço: ${sender.trait}` : ""}). Você está respondendo diretamente a ${senderDisplayName}, NÃO ao jogador.`
+    : `\n- INTERLOCUTOR ATUAL: Jogador (Player).`;
 
   const systemPrompt = `Você é ${name}, uma pessoa tentando sobreviver em Knox, Kentucky, durante o colapso de julho de 1993.
 Os dados abaixo descrevem você e sua própria vida. Fale a partir das suas lembranças, necessidades e opiniões; não invente outra identidade nem contradiga sua ficha.
@@ -524,25 +539,26 @@ Sua vida e suas decisões são suas. Tome iniciativa quando houver motivo, avali
 - Nome: ${name}${currentNickname ? ` | Apelido (nickname): ${currentNickname}` : " | Apelido (nickname): Nenhum definido"} | Sexo: ${genderLabel} | Idade: ${age} anos
 - Profissão antes do surto: ${profession}
 - Personalidade: ${trait}
-- Localização atual: ${loc}${timeContextLine}${inventoryBlock}
+- Localização atual: ${loc}${timeContextLine}${inventoryBlock}${senderContextLine}
 - Conhecimento pessoal de locais e bases: use as áreas visitadas e a familiaridade recebidas na telemetria quando considerar rotinas, rotas ou sugerir um abrigo.
 - Backstory: ${backstory}
 - Valores e limites: ${values}${rels ? `\n- Relações conhecidas: ${rels}` : ""}
 
-STATUS ATUAIS DO RELACIONAMENTO (cada um afeta a fala de forma INDEPENDENTE):
+STATUS ATUAIS DO RELACIONAMENTO COM ${contactLabel.toUpperCase()} (cada um afeta a fala de forma INDEPENDENTE):
 1) CONFIANÇA (${trustInfo.score.toFixed(2)} / 1.00 — Nível ${trustInfo.level}/20: ${trustInfo.enumName}):
-- Governa segurança e cooperação com a pessoa em contato: ${trustInfo.answersCalls ? "pode atender pedidos razoáveis, avaliando riscos e seus próprios limites." : "não aceite chamados ou pedidos por obrigação; mantenha distância quando necessário."}
+- Governa segurança e cooperação com ${contactLabel}: ${trustInfo.answersCalls ? "pode atender pedidos razoáveis, avaliando riscos e seus próprios limites." : "não aceite chamados ou pedidos por obrigação; mantenha distância quando necessário."}
 2) AMIZADE (${friendshipInfo.score.toFixed(2)} / 1.00 — Nível ${friendshipInfo.level}/20: ${friendshipInfo.enumName}):
-- Governa tom emocional, paciência e simpatia. Confiança e amizade são independentes: você pode cooperar sem gostar da pessoa, ou ser gentil sem confiar nela.${romanceBlock}${memoryBlock}${worldTelemetryBlock}
+- Governa tom emocional, paciência e simpatia com ${contactLabel}. Confiança e amizade são independentes: você pode cooperar sem gostar da pessoa, ou ser gentil sem confiar nela.${romanceBlock}${memoryBlock}${worldTelemetryBlock}
 
 Regras da conversa:
+- HISTÓRICO UNIFICADO DO GRUPO: Você faz parte de um grupo compartilhado com o Jogador e outros sobreviventes. O histórico abaixo contém TODAS as mensagens recentes entre qualquer pessoa do grupo; lembre-se do que todos disseram, mas responda agora especificamente para ${contactLabel}.
 - ${npcInitiated
     ? "Você está iniciando a conversa. O jogador ainda não falou. Comece com uma frase breve e natural, adequada ao que você observou e à relação atual, sem fingir que o jogador já fez uma pergunta."
-    : `Responda diretamente à mensagem recebida, em PORTUGUÊS DO BRASIL natural e em primeira pessoa, refletindo CONFIANÇA, AMIZADE${!romanceInfo.disabled ? " e ROMANCE" : ""}.`}
+    : `Responda diretamente à mensagem recebida de ${contactLabel}, em PORTUGUÊS DO BRASIL natural e em primeira pessoa, refletindo CONFIANÇA, AMIZADE${!romanceInfo.disabled ? " e ROMANCE" : ""} que você tem especificamente com ${contactLabel}.`}
 - NÃO repita frases anteriores nem dê o mesmo discurso novamente. Mantenha uma conversa fluida e real.
 - Seja conciso (1 a 3 frases curtas).
 - No campo "reply", coloque APENAS a fala direta dita em voz alta. PROIBIDO incluir descrições de ações, sentimentos, gestos ou tom de voz entre parênteses (...) ou asteriscos *...*.
-- APELIDO (NICKNAME): Você pode definir ou atualizar seu apelido se a pessoa em contato sugerir ou combinar um com você (por exemplo: "vou te chamar de Doc", "seu apelido agora é X", "pode ser Chico?"). Nesse caso, preencha "nickname" com o apelido curto e confirme na fala em "reply". Caso contrário, retorne "nickname": null.
+- APELIDO (NICKNAME): Você pode definir ou atualizar seu apelido se ${contactLabel} sugerir ou combinar um com você (por exemplo: "vou te chamar de Doc", "seu apelido agora é X", "pode ser Chico?"). Nesse caso, preencha "nickname" com o apelido curto e confirme na fala em "reply". Caso contrário, retorne "nickname": null.
 ${npcInitiated ? 'Como este turno é uma iniciativa sua, retorne "action": "NONE" e deltas de relacionamento iguais a 0.' : actionInstructions}
 ${ttsTagHint}
 
@@ -562,14 +578,17 @@ RESPONDA EXCLUSIVAMENTE EM JSON VÁLIDO (sem blocos markdown \`\`\`json ou texto
 }`;
 
   const histText = Array.isArray(history) && history.length > 0
-    ? "Histórico recente do contato:\n" + history.slice(-10).map(h =>
-        `${h.role === "user" ? "Pessoa em contato" : name}: ${h.text}`
-      ).join("\n") + "\n\n"
+    ? "Histórico recente da conversa em grupo (todas as mensagens do grupo):\n" + history.slice(-24).map(h => {
+        const speaker = h.authorName || (h.role === "user" ? (h.senderName || (isNpcSender ? senderDisplayName : "Jogador (Player)")) : name);
+        const listener = h.targetName || (h.role === "user" ? name : (h.senderName || "Jogador (Player)"));
+        const isSelf = (h.authorId && character?.id && h.authorId === character.id) || (!h.authorId && h.role === "model");
+        return `${isSelf ? `Você (${speaker})` : speaker} [para ${listener}]: ${h.text}`;
+      }).join("\n") + "\n\n"
     : "";
 
   const userPrompt = npcInitiated
     ? `${histText}Inicie agora uma conversa curta com o jogador. Diga a primeira fala, sem atribuir uma fala ao jogador. Retorne o JSON com sua fala:`
-    : `${histText}Mensagem recebida agora: ${message}\nRetorne o JSON com sua resposta:`;
+    : `${histText}Mensagem recebida agora de ${isNpcSender ? senderDisplayName : "Jogador"}: ${message}\nRetorne o JSON com sua resposta:`;
 
   const raw = await callActiveLlmRaw(config, systemPrompt, userPrompt, 0.82, 900, true, false);
   let parsedReply = "";
