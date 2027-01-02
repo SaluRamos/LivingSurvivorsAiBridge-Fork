@@ -8,9 +8,16 @@ const path = require("path");
 const { speakElenaReply, streamElenaReply } = require("../voice-engine");
 const { writeTtsEvent } = require("../tts-stream");
 const lmGpu = require("../lmstudio-gpu");
-const { getAllTtsModels, getTtsModelInfo } = require("../tts-models");
+const {
+  getAllTtsModels,
+  getTtsModelInfo,
+  getTtsModelsCatalog,
+  getAllTtsLanguages,
+  normalizeTtsLanguage
+} = require("../tts-models");
 const { listKokoroCudaDevices } = require("../kokoro-setup");
-const { getAllLlmProviders } = require("../providers/llm/registry");
+const { getAllLlmProviders, listLlmProviderModels } = require("../providers/llm/registry");
+const { saveCustomZeroShotVoice, VoiceStoreError } = require("../tts-voices-store");
 const { getConfig, saveConfig, addLog } = require("../config-store");
 const {
   startKokoroServerIfInstalled,
@@ -79,10 +86,16 @@ module.exports = async function handleProviderRoutes(req, res, url) {
     return true;
   }
 
-  // API: Registro de modelos TTS (tags, descricao, GPU e auto-setup)
+  // API: Registro de modelos TTS (idiomas, vozes, tags, descricao, GPU e auto-setup)
   if (url.pathname === "/api/tts/models" && req.method === "GET") {
     res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
-    res.end(JSON.stringify({ ok: true, active: config.ttsProvider || "kokoro", models: getAllTtsModels() }));
+    res.end(JSON.stringify({
+      ok: true,
+      active: config.ttsProvider || "kokoro",
+      activeLanguage: normalizeTtsLanguage(config.ttsLanguage || "pt-br"),
+      languages: getAllTtsLanguages(),
+      models: getTtsModelsCatalog()
+    }));
     return true;
   }
 
@@ -90,6 +103,41 @@ module.exports = async function handleProviderRoutes(req, res, url) {
   if (url.pathname === "/api/llm/models" && req.method === "GET") {
     res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
     res.end(JSON.stringify({ ok: true, active: config.provider || "lmstudio", providers: getAllLlmProviders() }));
+    return true;
+  }
+
+  // API: Lista modelos disponíveis para um provedor LLM (Groq / OpenAI)
+  if (url.pathname === "/api/llm/provider-models" && (req.method === "GET" || req.method === "POST")) {
+    if (req.method === "GET") {
+      try {
+        const provider = String(url.searchParams.get("provider") || "").trim().toLowerCase();
+        const scope = String(url.searchParams.get("scope") || "conversation").trim().toLowerCase();
+        const result = await listLlmProviderModels(config, { provider, scope });
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify(result));
+      } catch (e) {
+        res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: e.message }));
+      }
+      return true;
+    }
+
+    let body = "";
+    req.on("data", chunk => body += chunk);
+    req.on("end", async () => {
+      try {
+        const payload = JSON.parse(body || "{}");
+        const provider = String(payload.provider || "").trim().toLowerCase();
+        const scope = String(payload.scope || "conversation").trim().toLowerCase();
+        const apiKey = typeof payload.apiKey === "string" ? payload.apiKey : "";
+        const result = await listLlmProviderModels(config, { provider, scope, apiKey });
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify(result));
+      } catch (e) {
+        res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: e.message }));
+      }
+    });
     return true;
   }
 
@@ -339,48 +387,28 @@ module.exports = async function handleProviderRoutes(req, res, url) {
   if (url.pathname === "/api/voices" && req.method === "GET") {
     const requestedProvider = String(url.searchParams.get("provider") || "").trim().toLowerCase();
     const activeProvider = requestedProvider || String(config.ttsProvider || "kokoro").toLowerCase();
-    const modelInfo = getAllTtsModels().find(m => m.id === activeProvider) || getAllTtsModels()[0];
-    const fallbackVoices = [
-      "af_alloy", "af_aoede", "af_bella", "af_heart", "af_jessica", "af_kore", "af_nicole",
-      "af_nova", "af_river", "af_sarah", "af_sky", "am_adam", "am_echo", "am_eric",
-      "am_fenrir", "am_liam", "am_michael", "am_onyx", "am_puck", "am_santa",
-      "bf_alice", "bf_emma", "bf_isabella", "bf_lily", "bm_daniel", "bm_fable", "bm_george", "bm_lewis",
-      "ef_dora", "em_alex", "em_santa", "ff_siwis", "hf_alpha", "hf_beta", "hm_omega", "hm_psi",
-      "if_sara", "im_nicola", "jf_alpha", "jf_gongitsune", "jf_nezumi", "jf_tebukuro", "jm_kumo",
-      "pf_dora", "pm_alex", "pm_santa",
-      "zf_xiaobei", "zf_xiaoni", "zf_xiaoxiao", "zf_xiaoyi", "zm_yunjian", "zm_yunxi", "zm_yunxia", "zm_yunyang"
-    ];
+    const modelInfo = getTtsModelInfo(activeProvider);
 
-    const neuttsMiniVoices = [
-      "beatriz", "rafael",
-      "amelia", "oscar",
-      "carmen", "diego", "lucia",
-      "camille", "chloe", "louis",
-      "felix", "jonas", "lena",
-      "giulia", "marco",
-      "haruka", "kenji",
-      "junho", "minji",
-      "hao", "mei", "wei"
-    ];
-
-    let voices = Array.isArray(modelInfo?.voices) && modelInfo.voices.length > 0
-      ? modelInfo.voices
-      : (activeProvider === "neutts-mini" ? neuttsMiniVoices : fallbackVoices);
+    let voices = modelInfo.getSupportedVoices();
     let engineOnline = false;
-    let engineUrl = "";
-    if (modelInfo.id === activeProvider && modelInfo.configUrlKey) engineUrl = config[modelInfo.configUrlKey] || modelInfo.defaultUrl;
-    else if (activeProvider === "kokoro") engineUrl = config.kokoroUrl || "http://127.0.0.1:8880";
-    else if (activeProvider === "chatterbox-turbo") engineUrl = config.chatterboxUrl || "http://127.0.0.1:8881";
-    else if (activeProvider === "neutts-mini") engineUrl = config.neuttsMiniUrl || "http://127.0.0.1:8883";
+    const engineUrl = modelInfo.resolveUrl(config);
 
     if (engineUrl) {
       try {
-        const baseUrl = String(engineUrl).replace(/\/+$/, "");
-        const vRes = await fetch(`${baseUrl}/voices`, { signal: AbortSignal.timeout(2500) });
+        const vRes = await fetch(`${engineUrl}/voices`, { signal: AbortSignal.timeout(2500) });
         if (vRes.ok) {
           const vData = await vRes.json();
           if (Array.isArray(vData.voices) && vData.voices.length > 0) {
-            voices = vData.voices.map(v => (typeof v === "string" ? v : v.id)).filter(Boolean);
+            const onlineVoices = vData.voices.map((v) => (typeof v === "string" ? v : v.id)).filter(Boolean);
+            const merged = [...voices];
+            const seen = new Set(merged);
+            for (const voiceId of onlineVoices) {
+              if (!seen.has(voiceId)) {
+                seen.add(voiceId);
+                merged.push(voiceId);
+              }
+            }
+            voices = merged.length > 0 ? merged : onlineVoices;
             engineOnline = true;
           }
         }
@@ -392,21 +420,89 @@ module.exports = async function handleProviderRoutes(req, res, url) {
     const modelLanguages = Array.isArray(modelInfo?.languages) && modelInfo.languages.length > 0
       ? modelInfo.languages
       : ["pt-br"];
-    const defaultLang = modelLanguages.includes("pt-br") ? "pt-br" : modelLanguages[0];
+    const preferredLang = normalizeTtsLanguage(config.ttsLanguage || "pt-br");
+    const defaultLang = modelInfo.supportsLanguage(preferredLang)
+      ? preferredLang
+      : (modelLanguages.includes("pt-br") ? "pt-br" : modelLanguages[0]);
+    const defaultVoice = modelInfo.getDefaultVoice({ language: defaultLang });
     const presets = [
-      { id: "custom", label: "Personalizado (Livre)", voice: voices[0] || "pf_dora", pitch: 1.00, lang: defaultLang }
+      { id: "custom", label: "Personalizado (Livre)", voice: defaultVoice || voices[0] || "default", pitch: 1.00, lang: defaultLang }
     ];
 
     res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
     res.end(JSON.stringify({
       ok: true,
-      activeProvider,
+      activeProvider: modelInfo.id,
+      activeLanguage: preferredLang,
       engineOnline,
-      kokoroOnline: activeProvider === "kokoro" ? engineOnline : false,
+      kokoroOnline: modelInfo.id === "kokoro" ? engineOnline : false,
+      supportsZeroShotCloning: Boolean(modelInfo.supportsZeroShotCloning),
       languages: modelLanguages,
       voices,
       presets
     }));
+    return true;
+  }
+
+  // API: Salvar nova voz zero-shot permanente (.wav em resources/voices/)
+  if (url.pathname === "/api/voices/clone" && req.method === "POST") {
+    const MAX_JSON_BODY_BYTES = 22 * 1024 * 1024;
+    let body = "";
+    let bodyBytes = 0;
+    let tooLarge = false;
+    req.on("data", (chunk) => {
+      if (tooLarge) return;
+      bodyBytes += chunk.length;
+      if (bodyBytes > MAX_JSON_BODY_BYTES) {
+        tooLarge = true;
+        return;
+      }
+      body += chunk.toString("utf8");
+    });
+    req.on("end", () => {
+      if (tooLarge) {
+        res.writeHead(413, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: "Arquivo de áudio muito grande (limite: 15 MB)." }));
+        return;
+      }
+      try {
+        const payload = body.trim() ? JSON.parse(body) : {};
+        const requestedProvider = payload.provider ? String(payload.provider).trim().toLowerCase() : "";
+        if (requestedProvider) {
+          const targetModel = getTtsModelInfo(requestedProvider);
+          if (!targetModel?.supportsZeroShotCloning) {
+            res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
+            res.end(JSON.stringify({
+              ok: false,
+              error: `O motor TTS "${targetModel?.shortLabel || requestedProvider}" não suporta clonagem de voz zero-shot.`
+            }));
+            return;
+          }
+        }
+        const rawBase64 = String(payload.audioBase64 || "").replace(/^data:audio\/[^;]+;base64,/i, "").trim();
+        if (!rawBase64) {
+          throw new VoiceStoreError("Envie o áudio de referência da voz.", 400);
+        }
+        const wavBuffer = Buffer.from(rawBase64, "base64");
+        const builtinVoices = getAllTtsModels().flatMap((m) => (Array.isArray(m.voices) ? m.voices : []));
+        const saved = saveCustomZeroShotVoice({
+          name: payload.name,
+          wavBuffer,
+          builtinVoices
+        });
+        addLog("VOZ", `Nova voz zero-shot salva permanentemente: [${saved.id}] (${saved.file}, ${(saved.sizeBytes / 1024).toFixed(1)} KB)`);
+        res.writeHead(201, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({
+          ok: true,
+          voice: { id: saved.id, file: saved.file, sizeBytes: saved.sizeBytes },
+          message: `Voz "${saved.id}" salva permanentemente no Bridge!`
+        }));
+      } catch (err) {
+        const statusCode = err?.statusCode || 400;
+        res.writeHead(statusCode, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      }
+    });
     return true;
   }
 
@@ -421,7 +517,9 @@ module.exports = async function handleProviderRoutes(req, res, url) {
           ? String(payload.text).trim()
           : "Alô? Tem alguém me ouvindo na 102.2 MHz? Meu nome é Clarice, eu tenho doze anos e fiquei sozinha na minha casa em Irvington, perto da minha casa na árvore! Tem monstros lá fora, vem me resgatar por favor!";
         const commMode = payload.mode === "FACE_TO_FACE" ? "FACE_TO_FACE" : "RADIO";
-        const langCode = String(payload.lang || "pt-br").toLowerCase();
+        const activeTts = String(config.ttsProvider || "kokoro").toLowerCase();
+        const activeModel = getTtsModelInfo(activeTts);
+        const langCode = normalizeTtsLanguage(payload.lang || config.ttsLanguage || "pt-br");
         const selectedLang = langCode.startsWith("en") ? "EN" : (langCode.startsWith("es") ? "ES" : "PT");
         const sampleCtx = {
           communicationMode: commMode,
@@ -439,28 +537,35 @@ module.exports = async function handleProviderRoutes(req, res, url) {
           maggie: { id: "survivor_maggie_01", fullname: "Maggie", age: 27, gender: "female" }
         };
         const selectedVoice = payload.voice ? String(payload.voice).trim() : "";
-        const maleNamedVoices = new Set(["rafael", "oscar", "diego", "louis", "jonas", "felix", "marco", "kenji", "junho", "wei", "hao"]);
+        const maleNamedVoices = new Set([
+          "rafael", "oscar", "diego", "louis", "jonas", "felix", "marco", "kenji", "junho", "wei", "hao",
+          "thiago", "wyatt", "cillian", "jett", "rupert", "thaddeus", "rodrigo", "gaspard", "wolfgang",
+          "lorenzo", "minjun", "haoran", "arjun", "chaitanya"
+        ]);
         const isMaleVoice = /^[a-z]m_/i.test(selectedVoice) || maleNamedVoices.has(selectedVoice.toLowerCase());
+        const resolvedVoice = activeModel.resolveVoice({
+          voice: selectedVoice,
+          language: langCode,
+          gender: isMaleVoice ? "male" : "female"
+        });
         const survivor = payload.preset && presetMap[payload.preset]
           ? presetMap[payload.preset]
           : {
               id: "custom_voice_test",
-              fullname: selectedVoice || "NPC",
+              fullname: resolvedVoice || "NPC",
               age: 30,
               gender: isMaleVoice ? "male" : "female",
-              kokoroVoice: selectedVoice || "pf_dora"
+              voice: resolvedVoice
             };
-        const aiMeta = {};
-        if (selectedVoice) aiMeta.kokoroVoice = selectedVoice;
-        if (payload.lang) aiMeta.kokoroLang = langCode;
+        const aiMeta = { language: langCode };
+        if (selectedVoice) aiMeta.voice = resolvedVoice;
         if (payload.pitch !== undefined && payload.pitch !== null && payload.pitch !== "") {
           aiMeta.pitchFactor = Number(payload.pitch);
         }
         if (payload.speed !== undefined && payload.speed !== null && payload.speed !== "") {
-          aiMeta.kokoroSpeed = Number(payload.speed);
+          aiMeta.speed = Number(payload.speed);
         }
 
-        const activeTts = String(config.ttsProvider || "kokoro").toLowerCase();
         if (activeTts === "neutts-mini") {
           await startNeuTtsMiniServerIfSelected(false);
         } else if (activeTts === "chatterbox-turbo") {
@@ -473,7 +578,7 @@ module.exports = async function handleProviderRoutes(req, res, url) {
           await startKokoroServerIfInstalled();
         }
 
-        const voiceDesc = aiMeta.kokoroVoice || (survivor ? survivor.fullname : "NPC");
+        const voiceDesc = aiMeta.voice || resolvedVoice || (survivor ? survivor.fullname : "NPC");
         addLog("VOZ", `Testando voz [${voiceDesc}] (${commMode}, ${langCode}, pitch=${aiMeta.pitchFactor ?? "auto"}): "${sampleLine.slice(0, 70)}${sampleLine.length > 70 ? "..." : ""}"`);
         if (payload.stream === true) {
           if (res.destroyed) return;

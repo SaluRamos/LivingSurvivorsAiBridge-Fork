@@ -21,6 +21,12 @@ const {
 } = require("../tts-servers");
 const { startWhisperServerIfSelected, startCohereSttServerIfSelected } = require("../stt-server");
 const { CHARACTER_FIELD_MAP, initializeCharacterLlmConfig } = require("../providers/llm/character-config");
+const {
+  getAllTtsModels,
+  getTtsModelInfo,
+  normalizeTtsLanguage,
+  isLanguageSupportedByModel
+} = require("../tts-models");
 
 const SECRET_FIELDS = ["geminiKey", "groqKey", "openaiKey", "characterGeminiKey", "characterGroqKey", "characterOpenaiKey", "hfToken"];
 const ALLOWED_GEMINI_MODELS = [
@@ -78,13 +84,13 @@ function sanitizeConfigUpdates(rawUpdates, currentConfig = {}) {
       updates[field] = Number.isFinite(timeoutSec) ? Math.max(5, Math.min(600, Math.round(timeoutSec))) : 60;
     }
   }
-  for (const field of ["characterGroqModel", "characterOpenaiModel", "characterOllamaUrl", "characterOllamaModel", "characterLmstudioUrl", "characterLmstudioModel"]) {
+  for (const field of ["groqModel", "openaiModel", "characterGroqModel", "characterOpenaiModel", "characterOllamaUrl", "characterOllamaModel", "characterLmstudioUrl", "characterLmstudioModel"]) {
     if (updates[field] !== undefined) updates[field] = String(updates[field] || "").trim();
   }
   if (updates.characterProvider !== undefined && !["same", "gemini", "groq", "openai", "ollama", "lmstudio"].includes(String(updates.characterProvider))) {
     updates.characterProvider = "same";
   }
-  if (updates.sttProvider !== undefined && !["local", "gemini", "groq", "openai", "cohere"].includes(String(updates.sttProvider))) {
+  if (updates.sttProvider !== undefined && !["local", "gemini", "groq", "cohere"].includes(String(updates.sttProvider))) {
     updates.sttProvider = "local";
   }
   if (updates.sttLocalUrl !== undefined) {
@@ -109,6 +115,27 @@ function sanitizeConfigUpdates(rawUpdates, currentConfig = {}) {
   if (updates.sttVoiceIsolation !== undefined) {
     updates.sttVoiceIsolation = normalizeIsolationMode(updates.sttVoiceIsolation);
   }
+  if (updates.ttsLanguage !== undefined) {
+    updates.ttsLanguage = normalizeTtsLanguage(updates.ttsLanguage);
+  }
+  if (updates.ttsProvider !== undefined) {
+    const requestedTts = String(updates.ttsProvider || "").trim().toLowerCase();
+    const known = getAllTtsModels().some((model) => model.id === requestedTts);
+    if (!known && requestedTts !== "auto") {
+      throw new Error(`Motor TTS inválido: ${updates.ttsProvider}`);
+    }
+    updates.ttsProvider = requestedTts === "auto" ? "kokoro" : requestedTts;
+  }
+  const effectiveLang = normalizeTtsLanguage(updates.ttsLanguage ?? currentConfig.ttsLanguage ?? "pt-br");
+  const effectiveTts = String(updates.ttsProvider ?? currentConfig.ttsProvider ?? "kokoro").toLowerCase();
+  const effectiveModel = getTtsModelInfo(effectiveTts);
+  if (!isLanguageSupportedByModel(effectiveModel, effectiveLang)) {
+    if (updates.ttsProvider !== undefined) {
+      throw new Error(`O motor TTS "${effectiveModel.shortLabel}" não suporta o idioma "${effectiveLang}".`);
+    }
+    const fallbackModel = getAllTtsModels().find((model) => isLanguageSupportedByModel(model, effectiveLang));
+    if (fallbackModel) updates.ttsProvider = fallbackModel.id;
+  }
   if (updates.llmActionSwitches !== undefined) {
     const knownActions = new Set(["CUT_TREES", "GATHER", "LOOT_HOUSE", "FISH", "EAT", "DRINK", "IDLE", "TREAT_INJURIES"]);
     const incoming = updates.llmActionSwitches && typeof updates.llmActionSwitches === "object" && !Array.isArray(updates.llmActionSwitches)
@@ -125,6 +152,28 @@ function sanitizeConfigUpdates(rawUpdates, currentConfig = {}) {
   const sttUrlChanged = updates.sttLocalUrl !== undefined && updates.sttLocalUrl !== currentConfig.sttLocalUrl;
   const cohereSttDeviceChanged = updates.cohereSttGpu !== undefined && updates.cohereSttGpu !== (currentConfig.cohereSttGpu || "auto");
   return { updates, hfTokenChanged, sttUrlChanged, cohereSttDeviceChanged };
+}
+
+async function syncTtsDeviceIfRunning(modelInfo, nextCfg) {
+  if (!modelInfo?.supportsGpu || !modelInfo?.configGpuKey) return;
+  const baseUrl = modelInfo.resolveUrl(nextCfg);
+  if (!baseUrl) return;
+  const device = String(nextCfg[modelInfo.configGpuKey] || "auto").trim();
+  try {
+    const health = await fetch(`${baseUrl}/health`, { signal: AbortSignal.timeout(1500) }).catch(() => null);
+    if (!health?.ok) return;
+    const res = await fetch(`${baseUrl}/device`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ device }),
+      signal: AbortSignal.timeout(120000)
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    addLog("VOZ", `Dispositivo do ${modelInfo.shortLabel} atualizado para [${data.device || device}].`);
+  } catch (err) {
+    addLog("AVISO", `GPU [${device}] do ${modelInfo.shortLabel} salva para o próximo início: ${err.message}`);
+  }
 }
 
 async function handleSystemRoutes(req, res, url) {
@@ -188,9 +237,11 @@ async function handleSystemRoutes(req, res, url) {
           let { updates, hfTokenChanged, sttUrlChanged, cohereSttDeviceChanged } = sanitizeConfigUpdates(parsed, config);
           updates = initializeCharacterLlmConfig(updates, config);
 
+          const prevCfg = { ...config };
           saveConfig(updates);
           const nextCfg = getConfig();
           const nextTts = String(nextCfg.ttsProvider || "kokoro").toLowerCase();
+          const nextTtsModel = getTtsModelInfo(nextTts);
           if (nextTts === "chatterbox-turbo") {
             startChatterboxServerIfSelected();
           } else if (nextTts === "chatterbox-multilingual") {
@@ -201,6 +252,9 @@ async function handleSystemRoutes(req, res, url) {
             startZonos3MiniServerIfSelected();
           } else if (nextTts === "kokoro") {
             startKokoroServerIfInstalled();
+          }
+          if (nextTtsModel?.supportsGpu && nextTtsModel?.configGpuKey && nextCfg[nextTtsModel.configGpuKey] !== prevCfg[nextTtsModel.configGpuKey]) {
+            void syncTtsDeviceIfRunning(nextTtsModel, nextCfg);
           }
           if (String(nextCfg.sttProvider || "local").toLowerCase() === "local") {
             startWhisperServerIfSelected(sttUrlChanged);

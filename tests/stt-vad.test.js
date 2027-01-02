@@ -212,12 +212,20 @@ test("Transcriber UI uses real-time mic, editable text, and clear button without
   assert.match(html, /id="sttTestResult"/);
   assert.match(html, /id="sttTestResult"[^>]*spellcheck="true"/);
   assert.doesNotMatch(html, /<textarea[^>]*id="sttTestResult"[^>]*readonly/i);
-  assert.match(html, />Transcriber<\/button>/);
+  assert.match(html, />Test Transcriber<\/button>/);
   assert.match(appJs, /syncManualSttTranscriptEdit/);
   assert.match(html, /id="sttProviderVerificationLabel"/);
   assert.match(appJs, /Configurado nas Configurações:/);
   assert.match(appJs, /recordSttProviderResult\(data\.provider\)/);
   assert.match(appJs, /diferente do método configurado/);
+  assert.match(html, /<option value="local">Whisper - Local<\/option>/);
+  assert.doesNotMatch(html, /id="sttProvider"[\s\S]*?<option value="openai"/);
+  assert.doesNotMatch(html, /OpenAI Whisper/);
+  assert.match(
+    html,
+    /class="card settings-language-bar"[\s\S]*?id="settingsApiKeysSection"[\s\S]*?id="sttLocalUrlGroup"[\s\S]*?id="sttLocalUrl"[\s\S]*?<\/section>/
+  );
+  assert.match(appJs, /sttLocalUrlGroup\.style\.display\s*=\s*\(!selectedSttProvider \|\| selectedSttProvider === 'local'\)/);
   assert.match(html, /<option value="cohere">Cohere Transcribe 2 Nano — local \(450M\)<\/option>/);
   assert.match(html, /id="cohereSttGpu"/);
   assert.match(html, /value="cuda:0">GPU NVIDIA — CUDA 0/);

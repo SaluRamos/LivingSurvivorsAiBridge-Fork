@@ -256,7 +256,7 @@ class Character {
       : [];
     this.npcSocial = data.npcSocial && typeof data.npcSocial === "object" ? { ...data.npcSocial } : {};
 
-    this.kokoroVoice = String(data.kokoroVoice || (this.isFemale() ? "pf_dora" : "pm_alex")).trim();
+    this.voice = String(data.voice || data.kokoroVoice || (this.isFemale() ? "pf_dora" : "pm_alex")).trim();
     this.pitchFactor = Number(data.pitchFactor) || 1.0;
     this.speed = Number(data.speed) || 1.0;
     this.lang = String(data.lang || "pt-br").trim();
@@ -282,6 +282,14 @@ class Character {
     this.skills = normalizeSkills(data.skills);
     this.visual = normalizeVisual(data.visual);
     this.startingInventory = normalizeStartingInventory(data.startingInventory);
+  }
+
+  get kokoroVoice() {
+    return this.voice;
+  }
+
+  set kokoroVoice(value) {
+    this.voice = String(value || "").trim();
   }
 
   isMinor() {
@@ -439,7 +447,8 @@ class Character {
       spawnLocation: this.spawnLocation ? { ...this.spawnLocation } : null,
       relationships: [...this.relationships],
       npcSocial: { ...this.npcSocial },
-      kokoroVoice: this.kokoroVoice,
+      voice: this.voice,
+      kokoroVoice: this.voice,
       pitchFactor: this.pitchFactor,
       speed: this.speed,
       lang: this.lang,

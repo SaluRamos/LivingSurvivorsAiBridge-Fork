@@ -73,3 +73,54 @@ test("TTS sample toggles pause and resume without generating again", async () =>
   assert.equal(button.textContent, "Pausar voz");
   assert.equal(requests, 1);
 });
+
+test("resetTtsSample stops current audio, clears status, and uses newly configured voice on next Falar", async () => {
+  const app = fs.readFileSync(path.join(__dirname, "../resources/public/app.js"), "utf8");
+  const source = app.slice(app.indexOf("    let ttsSamplePlayback"), app.indexOf("    function selectTtsProvider"));
+  const button = { textContent: "Falar" };
+  const status = { textContent: "", style: {} };
+  const phrase = { textContent: "Olá" };
+  const voiceSelect = { value: "pf_dora" };
+  const card = { querySelector: selector => ({
+    "[data-tts-phrase]": phrase, "[data-tts-status]": status, "[data-tts-test-button]": button
+  })[selector] };
+  const sentPayloads = [];
+  class FakeAudio {
+    constructor() { this.paused = true; this.events = {}; this.ended = false; }
+    addEventListener(name, fn) { this.events[name] = fn; }
+    async play() { this.paused = false; this.events.play?.(); }
+    pause() { this.paused = true; this.events.pause?.(); }
+    removeAttribute() {}
+    load() {}
+  }
+  const context = vm.createContext({
+    configLoaded: true, ttsTestInProgress: false, savedTtsProvider: "kokoro", savedTtsLanguage: "pt-br",
+    getSelectedTtsShortName: (id) => id, Audio: FakeAudio,
+    document: {
+      querySelector: () => card,
+      querySelectorAll: () => [button],
+      getElementById: (id) => (id === "ttsTestVoiceSelect" ? voiceSelect : null)
+    },
+    fetch: async (_url, opts) => {
+      sentPayloads.push(JSON.parse(opts.body));
+      return { ok: true, json: async () => ({
+        success: true, voice: { generationMs: 500, durationSec: 2, audioBase64: "UklGRg==" }
+      }) };
+    }
+  });
+  vm.runInContext(source, context);
+  await vm.runInContext("testTtsSample(0)", context);
+  await vm.runInContext("testTtsSample(0)", context);
+  assert.equal(button.textContent, "Retomar voz");
+
+  vm.runInContext("resetTtsSample(0)", context);
+  assert.equal(button.textContent, "Falar");
+  assert.equal(status.textContent, "");
+
+  context.savedTtsProvider = "zonos3-mini";
+  voiceSelect.value = "Leonor";
+  await vm.runInContext("testTtsSample(0)", context);
+  assert.equal(sentPayloads.length, 2);
+  assert.equal(sentPayloads[0].voice, "pf_dora");
+  assert.equal(sentPayloads[1].voice, "Leonor");
+});

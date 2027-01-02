@@ -605,10 +605,10 @@ async function runCharacterDialogueTurn({
   if (voiceReplyEnabled && cleanReply) {
     const tTtsStart = Date.now();
     try {
-      const savedLang = String(record.lang || "pt-br").toLowerCase();
+      const effectiveLang = String(config?.ttsLanguage || record.lang || "pt-br").toLowerCase();
       const ctx = {
         communicationMode: deps?.communicationMode || "FACE_TO_FACE",
-        selectedLanguage: savedLang.startsWith("en") ? "EN" : (savedLang.startsWith("es") ? "ES" : "PT")
+        selectedLanguage: effectiveLang.startsWith("en") ? "EN" : (effectiveLang.startsWith("es") ? "ES" : "PT")
       };
       const vRes = await speakReply(
         config,
@@ -616,10 +616,10 @@ async function runCharacterDialogueTurn({
         ctx,
         logFn,
         {
-          kokoroVoice: record.kokoroVoice || charEntity.kokoroVoice,
-          kokoroLang: record.lang || "pt-br",
+          voice: record.voice || record.kokoroVoice || charEntity.voice,
+          language: effectiveLang,
           pitchFactor: record.pitchFactor || charEntity.pitchFactor,
-          kokoroSpeed: record.speed || 1.0
+          speed: record.speed || 1.0
         },
         record,
         { streaming: true }

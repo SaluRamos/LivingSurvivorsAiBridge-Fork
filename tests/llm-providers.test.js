@@ -856,3 +856,85 @@ test("generateRandomCharacter fills missing fields into llmJson and configStore 
   assert.ok(parsedBs.backstory.length > 0);
   assert.equal(parsedBs.values, "Lealdade");
 });
+
+test("listLlmProviderModels returns fallback defaults without a key and live filtered chat models with a key", async () => {
+  const { listLlmProviderModels } = require("../sources/providers/llm/registry");
+
+  const groqFallback = await listLlmProviderModels({}, { provider: "groq", scope: "conversation" });
+  assert.equal(groqFallback.ok, true);
+  assert.equal(groqFallback.source, "fallback");
+  assert.ok(groqFallback.models.some((m) => m.id === "llama-3.3-70b-versatile"));
+
+  const openaiFallback = await listLlmProviderModels({}, { provider: "openai", scope: "character" });
+  assert.equal(openaiFallback.ok, true);
+  assert.equal(openaiFallback.source, "fallback");
+  assert.ok(openaiFallback.models.some((m) => m.id === "gpt-4o-mini"));
+
+  await withMockFetch(
+    async (url, opts) => {
+      if (String(url).includes("groq.com")) {
+        assert.equal(opts.headers.Authorization, "Bearer gsk_char_key");
+        return {
+          ok: true,
+          async json() {
+            return {
+              data: [
+                { id: "whisper-large-v3-turbo", active: true },
+                { id: "llama-3.1-8b-instant", active: true },
+                { id: "llama-3.3-70b-versatile", active: true }
+              ]
+            };
+          }
+        };
+      }
+      assert.equal(opts.headers.Authorization, "Bearer sk-conv-key");
+      return {
+        ok: true,
+        async json() {
+          return {
+            data: [
+              { id: "gpt-4o-realtime-preview" },
+              { id: "whisper-1" },
+              { id: "gpt-4.1-mini" },
+              { id: "gpt-4o-mini" }
+            ]
+          };
+        }
+      };
+    },
+    async () => {
+      const groqLive = await listLlmProviderModels(
+        { groqKey: "gsk_conv_key", characterGroqKey: "gsk_char_key" },
+        { provider: "groq", scope: "character" }
+      );
+      assert.equal(groqLive.source, "live");
+      assert.deepEqual(
+        groqLive.models.map((m) => m.id),
+        ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"]
+      );
+
+      const openaiLive = await listLlmProviderModels(
+        { openaiKey: "sk-conv-key" },
+        { provider: "openai", scope: "conversation" }
+      );
+      assert.equal(openaiLive.source, "live");
+      assert.deepEqual(
+        openaiLive.models.map((m) => m.id),
+        ["gpt-4o-mini", "gpt-4.1-mini"]
+      );
+    }
+  );
+});
+
+test("Groq and OpenAI model controls are dropdown selects and parameter number inputs remove clipping", () => {
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const html = fs.readFileSync(path.join(__dirname, "..", "resources", "public", "index.html"), "utf8");
+  const css = fs.readFileSync(path.join(__dirname, "..", "resources", "public", "styles.css"), "utf8");
+
+  for (const selectId of ["groqModel", "openaiModel", "characterGroqModel", "characterOpenaiModel"]) {
+    assert.match(html, new RegExp(`<select[^>]*id="${selectId}"`));
+  }
+  assert.match(css, /\.llm-parameter-grid\s+input\[type="number"\][\s\S]*?-webkit-appearance:\s*none/);
+  assert.equal((css.match(/\.llm-parameter-grid\s*\{\s*display:\s*grid;/g) || []).length, 1);
+});

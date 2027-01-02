@@ -26,19 +26,20 @@ async function playNpcSocialVoiceCommand({
   if (!text || !speaker) throw new Error("Fala ou NPC emissor não encontrado para o áudio NPC-NPC.");
   if (typeof speak !== "function") throw new Error("Motor TTS indisponível para a fala NPC-NPC.");
 
-  const savedLang = String(speaker.lang || "pt-br").toLowerCase();
+  const { normalizeTtsLanguage } = require("./tts-languages");
+  const effectiveLang = normalizeTtsLanguage(config?.ttsLanguage || speaker.lang || "pt-br");
   const questContext = {
     npcSocial: true,
     communicationMode: "FACE_TO_FACE",
-    selectedLanguage: savedLang.startsWith("en") ? "EN" : (savedLang.startsWith("es") ? "ES" : "PT"),
+    selectedLanguage: effectiveLang.startsWith("en") ? "EN" : (effectiveLang.startsWith("es") ? "ES" : "PT"),
     characterName: String(speaker.nickname || speaker.fullname || "Sobrevivente")
   };
   const aiMeta = {
     mood: String(command.mood || "NEUTRAL"),
-    kokoroVoice: speaker.kokoroVoice,
-    kokoroLang: speaker.lang || "pt-br",
+    voice: speaker.voice || speaker.kokoroVoice,
+    language: effectiveLang,
     pitchFactor: speaker.pitchFactor,
-    kokoroSpeed: speaker.speed || 1.0
+    speed: speaker.speed || 1.0
   };
 
   const voice = await speak(

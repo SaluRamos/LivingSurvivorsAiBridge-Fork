@@ -28,3 +28,28 @@ test("conversation and character provider visibility are evaluated separately", 
   assert.doesNotMatch(conversationVisibility, /currentCharacterProvider/);
   assert.match(source.slice(characterGroupsIndex), /currentCharacterProvider === provider/);
 });
+
+
+test('settings layout places API keys below language dropdown, omits redundant TTS GPU apply buttons, and renders one tag per line', () => {
+  const html = fs.readFileSync(path.join(__dirname, '..', 'resources', 'public', 'index.html'), 'utf8');
+  const appJs = fs.readFileSync(path.join(__dirname, '..', 'resources', 'public', 'app.js'), 'utf8');
+
+  assert.match(
+    html,
+    /class="card settings-language-bar"[\s\S]*?id="ttsLanguageSelect"[\s\S]*?id="settingsApiKeysSection"[\s\S]*?id="geminiKey"[\s\S]*?id="groqKey"[\s\S]*?id="openaiKey"[\s\S]*?id="characterGeminiKey"[\s\S]*?id="characterGroqKey"[\s\S]*?id="characterOpenaiKey"[\s\S]*?<\/section>/
+  );
+
+  for (const gpuId of ['kokoroGpu', 'chatterboxGpu', 'chatterboxMultilingualGpu', 'zonos3MiniGpu']) {
+    assert.match(html, new RegExp(`id="${gpuId}"`));
+  }
+  assert.doesNotMatch(html, /Aplicar GPU/);
+  assert.match(html, /id="groupOpenai"[\s\S]*?https:\/\/platform\.openai\.com\/api-keys/);
+  assert.match(html, /id="characterGroupOpenai"[\s\S]*?https:\/\/platform\.openai\.com\/api-keys/);
+  assert.match(appJs, /class="tts-tag-list"[\s\S]*?class="tts-tag-item"/);
+
+  const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]);
+  const counts = new Map();
+  for (const id of ids) counts.set(id, (counts.get(id) || 0) + 1);
+  const duplicates = [...counts.entries()].filter(([, count]) => count > 1);
+  assert.deepEqual(duplicates, []);
+});

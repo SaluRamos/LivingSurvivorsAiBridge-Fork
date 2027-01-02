@@ -31,10 +31,11 @@
     <button type="button" id="tabBtnConsole" class="btn btn-primary" style="flex:0 0 auto; padding:10px 20px;" onclick="switchTab('console')">Console</button>
     <button type="button" id="tabBtnSettings" class="btn btn-secondary" style="flex:0 0 auto; padding:10px 20px;" onclick="switchTab('settings')">Configurações</button>
     <button type="button" id="tabBtnNpcStudio" class="btn btn-secondary" style="flex:0 0 auto; padding:10px 20px;" onclick="switchTab('npc-studio')">NPC's</button>
-    <button type="button" id="tabBtnStt" class="btn btn-secondary" style="flex:0 0 auto; padding:10px 20px;" onclick="switchTab('stt')">Transcriber</button>
-    <button type="button" id="tabBtnTtsTest" class="btn btn-secondary" style="flex:0 0 auto; padding:10px 20px;" onclick="switchTab('tts-test')">Testar TTS</button>
-    <button type="button" id="tabBtnVisionTest" class="btn btn-secondary" style="flex:0 0 auto; padding:10px 20px;" onclick="switchTab('vision-test')">Vision Test</button>
-    <button type="button" id="tabBtnAnimationViewer" class="btn btn-secondary" style="flex:0 0 auto; padding:10px 20px;" onclick="switchTab('animation-viewer')">Animações 3D</button>
+    <button type="button" id="tabBtnStt" class="btn btn-secondary" style="flex:0 0 auto; padding:10px 20px;" onclick="switchTab('stt')">Test Transcriber</button>
+    <button type="button" id="tabBtnNoiseTest" class="btn btn-secondary" style="flex:0 0 auto; padding:10px 20px;" onclick="switchTab('noise-test')">Test Supressao</button>
+    <button type="button" id="tabBtnTtsTest" class="btn btn-secondary" style="flex:0 0 auto; padding:10px 20px;" onclick="switchTab('tts-test')">Test TTS</button>
+    <button type="button" id="tabBtnVisionTest" class="btn btn-secondary" style="flex:0 0 auto; padding:10px 20px;" onclick="switchTab('vision-test')">Test Vision</button>
+    <button type="button" id="tabBtnAnimationViewer" class="btn btn-secondary" style="flex:0 0 auto; padding:10px 20px;" onclick="switchTab('animation-viewer')">Test Animações 3D</button>
     <button type="button" id="tabBtnApiDocs" class="btn btn-secondary" style="flex:0 0 auto; padding:10px 20px;" onclick="switchTab('api-docs')">Documentação API</button>
   </nav>
 
@@ -44,38 +45,145 @@
       <div class="alert-banner" id="alertBox"></div>
     </div>
 
-    <div class="settings-grid">
-      <section class="card settings-card" aria-labelledby="settingsConversationTitle">
-        <div class="card-title" id="settingsConversationTitle">LLM para conversa</div>
-        <p class="card-desc">Escolha o provedor que responde aos diálogos dos sobreviventes. As credenciais e opções por provedor também são compartilhadas com as outras funções que usam esse provedor.</p>
-
-        <div class="form-group">
-          <label for="providerSelect">Provedor de IA para Falas / Diálogos:</label>
-          <select id="providerSelect" onchange="selectProvider(this.value)" style="width:100%; padding:11px 12px; border-radius:10px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(56,189,248,0.45); font-size:14px; font-weight:500;">
-            <option value="lmstudio">LM Studio (Local — Roda na sua GPU)</option>
-            <option value="ollama">Ollama (Local — Sem Internet)</option>
-            <option value="gemini">Google Gemini (Nuvem Grátis — 15 RPM)</option>
-            <option value="groq">Groq Cloud (Nuvem Grátis — Llama 3)</option>
-            <option value="openai">OpenAI (GPT-4o-mini — Chave Própria)</option>
+    <section class="card settings-language-bar" aria-labelledby="settingsTtsLanguageTitle">
+      <div class="settings-language-row">
+        <div>
+          <div class="card-title" id="settingsTtsLanguageTitle">Idioma das vozes (TTS)</div>
+        </div>
+        <div class="form-group settings-language-field">
+          <label for="ttsLanguageSelect">Idioma preferido:</label>
+          <select id="ttsLanguageSelect" onchange="onTtsLanguageChange(this.value)">
+            <option value="pt-br">Português (Brasil) [PT-BR]</option>
           </select>
         </div>
-        <div class="settings-subheading">Credenciais e opções do provedor</div>
-        <p class="settings-note">Configure aqui a chave, o endpoint ou o modelo das conversas. O STT em nuvem também usa as chaves deste cartão.</p>
-        <!-- Campo Gemini -->
-        <div class="form-group" id="groupGemini">
-          <label for="geminiKey">Chave de API do Google Gemini (Grátis):</label>
+      </div>
+
+      <div id="settingsApiKeysSection" class="settings-api-keys-grid" style="display:none;">
+        <!-- Chave Gemini (Conversa / STT) -->
+        <div class="form-group" id="groupGemini" style="display:none;">
+          <label for="geminiKey">Chave API Gemini (Conversa):</label>
           <div class="secret-input">
-            <input type="password" id="geminiKey" placeholder="Cole sua chave AIzaSy..." />
+            <input type="password" id="geminiKey" placeholder="AIzaSy..." />
             <button type="button" class="password-toggle" data-password-toggle="geminiKey" data-password-label="chave de API" aria-label="Exibir chave de API" title="Exibir chave de API" aria-pressed="false">
               <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/><path class="password-toggle-slash" d="M4 4l16 16"/></svg>
             </button>
           </div>
-          <small id="geminiKeyStatus" style="display:block; margin-top:5px; color:#94a3b8;">Carregando status da chave...</small>
-          <a class="link-helper" href="https://aistudio.google.com/app/apikey" target="_blank">&rarr; Gerar chave gratuita no Google AI Studio (Sem cartão)</a>
-          <small style="display:block; margin-top:5px; color:#94a3b8;">Esta chave também é usada pelo STT do Gemini quando selecionado.</small>
+          <div class="settings-key-meta">
+            <small id="geminiKeyStatus" style="color:#94a3b8;"></small>
+            <a class="link-helper" href="https://aistudio.google.com/app/apikey" target="_blank">Gerar chave</a>
+          </div>
         </div>
+
+        <!-- Chave Groq (Conversa / STT) -->
+        <div class="form-group" id="groupGroq" style="display:none;">
+          <label for="groqKey">Chave API Groq (Conversa):</label>
+          <div class="secret-input">
+            <input type="password" id="groqKey" placeholder="gsk_..." />
+            <button type="button" class="password-toggle" data-password-toggle="groqKey" data-password-label="chave de API" aria-label="Exibir chave de API" title="Exibir chave de API" aria-pressed="false">
+              <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/><path class="password-toggle-slash" d="M4 4l16 16"/></svg>
+            </button>
+          </div>
+          <div class="settings-key-meta">
+            <small id="groqKeyStatus" style="color:#94a3b8;"></small>
+            <a class="link-helper" href="https://console.groq.com/keys" target="_blank">Gerar chave</a>
+          </div>
+        </div>
+
+        <!-- Chave OpenAI (Conversa / STT) -->
+        <div class="form-group" id="groupOpenai" style="display:none;">
+          <label for="openaiKey">Chave API OpenAI (Conversa):</label>
+          <div class="secret-input">
+            <input type="password" id="openaiKey" placeholder="sk-..." />
+            <button type="button" class="password-toggle" data-password-toggle="openaiKey" data-password-label="chave de API" aria-label="Exibir chave de API" title="Exibir chave de API" aria-pressed="false">
+              <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/><path class="password-toggle-slash" d="M4 4l16 16"/></svg>
+            </button>
+          </div>
+          <div class="settings-key-meta">
+            <small id="openaiKeyStatus" style="color:#94a3b8;"></small>
+            <a class="link-helper" href="https://platform.openai.com/api-keys" target="_blank">Gerar chave</a>
+          </div>
+        </div>
+
+        <!-- Chave Gemini (Personagens) -->
+        <div class="form-group" id="characterGroupGemini" style="display:none;">
+          <label for="characterGeminiKey">Chave API Gemini (Personagens):</label>
+          <div class="secret-input">
+            <input type="password" id="characterGeminiKey" placeholder="AIzaSy..." />
+            <button type="button" class="password-toggle" data-password-toggle="characterGeminiKey" data-password-label="chave de API" aria-label="Exibir chave de API" title="Exibir chave de API" aria-pressed="false">
+              <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/><path class="password-toggle-slash" d="M4 4l16 16"/></svg>
+            </button>
+          </div>
+          <div class="settings-key-meta">
+            <small id="characterGeminiKeyStatus" style="color:#94a3b8;"></small>
+            <div class="settings-key-actions">
+              <label class="settings-clear-key"><input type="checkbox" id="clearCharacterGeminiKey" style="width:auto;"> Apagar</label>
+              <a class="link-helper" href="https://aistudio.google.com/app/apikey" target="_blank">Gerar chave</a>
+            </div>
+          </div>
+        </div>
+
+        <!-- Chave Groq (Personagens) -->
+        <div class="form-group" id="characterGroupGroq" style="display:none;">
+          <label for="characterGroqKey">Chave API Groq (Personagens):</label>
+          <div class="secret-input">
+            <input type="password" id="characterGroqKey" placeholder="gsk_..." />
+            <button type="button" class="password-toggle" data-password-toggle="characterGroqKey" data-password-label="chave de API" aria-label="Exibir chave de API" title="Exibir chave de API" aria-pressed="false">
+              <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/><path class="password-toggle-slash" d="M4 4l16 16"/></svg>
+            </button>
+          </div>
+          <div class="settings-key-meta">
+            <small id="characterGroqKeyStatus" style="color:#94a3b8;"></small>
+            <div class="settings-key-actions">
+              <label class="settings-clear-key"><input type="checkbox" id="clearCharacterGroqKey" style="width:auto;"> Apagar</label>
+              <a class="link-helper" href="https://console.groq.com/keys" target="_blank">Gerar chave</a>
+            </div>
+          </div>
+        </div>
+
+        <!-- Chave OpenAI (Personagens) -->
+        <div class="form-group" id="characterGroupOpenai" style="display:none;">
+          <label for="characterOpenaiKey">Chave API OpenAI (Personagens):</label>
+          <div class="secret-input">
+            <input type="password" id="characterOpenaiKey" placeholder="sk-..." />
+            <button type="button" class="password-toggle" data-password-toggle="characterOpenaiKey" data-password-label="chave de API" aria-label="Exibir chave de API" title="Exibir chave de API" aria-pressed="false">
+              <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/><path class="password-toggle-slash" d="M4 4l16 16"/></svg>
+            </button>
+          </div>
+          <div class="settings-key-meta">
+            <small id="characterOpenaiKeyStatus" style="color:#94a3b8;"></small>
+            <div class="settings-key-actions">
+              <label class="settings-clear-key"><input type="checkbox" id="clearCharacterOpenaiKey" style="width:auto;"> Apagar</label>
+              <a class="link-helper" href="https://platform.openai.com/api-keys" target="_blank">Gerar chave</a>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div id="sttLocalUrlGroup" class="settings-whisper-endpoint" style="display:none;">
+        <div class="form-group" style="margin-bottom:0;">
+          <label for="sttLocalUrl">Endpoint Whisper local:</label>
+          <input type="text" id="sttLocalUrl" value="http://127.0.0.1:8000/v1/audio/transcriptions" />
+        </div>
+      </div>
+    </section>
+
+    <div class="settings-grid">
+      <section class="card settings-card" aria-labelledby="settingsConversationTitle">
+        <div class="card-title" id="settingsConversationTitle">LLM — Conversa</div>
+
+        <div class="form-group">
+          <label for="providerSelect">Provedor:</label>
+          <select id="providerSelect" onchange="selectProvider(this.value)" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(56,189,248,0.45); font-size:14px; font-weight:500;">
+            <option value="lmstudio">LM Studio (Local)</option>
+            <option value="ollama">Ollama (Local)</option>
+            <option value="gemini">Google Gemini</option>
+            <option value="groq">Groq Cloud</option>
+            <option value="openai">OpenAI</option>
+          </select>
+        </div>
+
         <div class="form-group" id="groupGeminiModel" style="display:none;">
-          <label for="geminiModel" style="margin-top:12px;">Modelo Gemini:</label>
+          <label for="geminiModel">Modelo Gemini:</label>
           <select id="geminiModel" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
             <option value="gemini-2.5-flash-lite">Gemini 2.5 Flash-Lite (mais rápido)</option>
             <option value="gemini-2.5-flash">Gemini 2.5 Flash (mais capacidade)</option>
@@ -86,245 +194,223 @@
             <option value="gemini-3.6-flash">Gemini 3.6 Flash</option>
             <option value="gemini-flash-latest">Gemini Flash (alias mais recente)</option>
           </select>
-          <small style="display:block; margin-top:5px; color:#94a3b8;">Usado nas falas. Se estiver indisponível, o Bridge tenta os outros modelos Gemini.</small>
         </div>
 
-        <!-- Campo Groq -->
-        <div class="form-group" id="groupGroq" style="display:none;">
-          <label for="groqKey">Chave de API Groq (Grátis):</label>
-          <div class="secret-input">
-            <input type="password" id="groqKey" placeholder="Cole sua chave gsk_..." />
-            <button type="button" class="password-toggle" data-password-toggle="groqKey" data-password-label="chave de API" aria-label="Exibir chave de API" title="Exibir chave de API" aria-pressed="false">
-              <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/><path class="password-toggle-slash" d="M4 4l16 16"/></svg>
-            </button>
+        <div class="form-group" id="groupGroqModel" style="display:none;">
+          <div class="llm-model-label-row">
+            <label for="groqModel">Modelo Groq:</label>
+            <button type="button" class="llm-model-refresh-btn" onclick="refreshLlmModelOptions('groq', 'conversation')" title="Atualizar lista de modelos">&#8635;</button>
           </div>
-          <small id="groqKeyStatus" style="display:block; margin-top:5px; color:#94a3b8;"></small>
-          <a class="link-helper" href="https://console.groq.com/keys" target="_blank">&rarr; Obter chave gratuita na Groq Cloud</a>
+          <select id="groqModel" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
+            <option value="llama-3.3-70b-versatile">Llama 3.3 70B Versatile</option>
+            <option value="llama-3.1-8b-instant">Llama 3.1 8B Instant</option>
+            <option value="openai/gpt-oss-120b">OpenAI GPT-OSS 120B</option>
+            <option value="openai/gpt-oss-20b">OpenAI GPT-OSS 20B</option>
+            <option value="meta-llama/llama-4-scout-17b-16e-instruct">Llama 4 Scout 17B</option>
+            <option value="qwen/qwen3-32b">Qwen 3 32B</option>
+          </select>
+        </div>
+
+        <div class="form-group" id="groupOpenaiModel" style="display:none;">
+          <div class="llm-model-label-row">
+            <label for="openaiModel">Modelo OpenAI:</label>
+            <button type="button" class="llm-model-refresh-btn" onclick="refreshLlmModelOptions('openai', 'conversation')" title="Atualizar lista de modelos">&#8635;</button>
+          </div>
+          <select id="openaiModel" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
+            <option value="gpt-4o-mini">GPT-4o mini</option>
+            <option value="gpt-4o">GPT-4o</option>
+            <option value="gpt-4.1-mini">GPT-4.1 mini</option>
+            <option value="gpt-4.1">GPT-4.1</option>
+            <option value="gpt-5-mini">GPT-5 mini</option>
+            <option value="gpt-5">GPT-5</option>
+            <option value="o4-mini">o4-mini</option>
+          </select>
         </div>
 
         <!-- Campo Ollama -->
         <div class="form-group" id="groupOllama" style="display:none;">
-          <label for="ollamaUrl">URL do Servidor Ollama:</label>
+          <label for="ollamaUrl">URL Ollama:</label>
           <input type="text" id="ollamaUrl" value="http://127.0.0.1:11434" />
-          <label for="ollamaModel" style="margin-top:10px;">Nome do Modelo no Ollama:</label>
+          <label for="ollamaModel" style="margin-top:10px;">Modelo:</label>
           <input type="text" id="ollamaModel" value="llama3:latest" placeholder="ex: llama3, qwen2.5:7b" />
         </div>
 
         <!-- Campo LM Studio -->
         <div class="form-group" id="groupLmstudio" style="display:none;">
-          <label for="lmstudioUrl">URL do Servidor LM Studio:</label>
+          <label for="lmstudioUrl">URL LM Studio:</label>
           <input type="text" id="lmstudioUrl" value="http://127.0.0.1:1234" />
-          <label for="lmstudioModel" style="margin-top:10px;">ID do Modelo no LM Studio ("auto" usa o modelo carregado):</label>
-          <input type="text" id="lmstudioModel" value="auto" placeholder="auto ou ex: qwen3.8-4b-distill" />
-          <label for="lmstudioGpu" style="margin-top:10px;">Placa de Vídeo (GPU) para LM Studio:</label>
+          <label for="lmstudioModel" style="margin-top:10px;">Modelo:</label>
+          <input type="text" id="lmstudioModel" value="auto" placeholder="auto ou id do modelo" />
+          <label for="lmstudioGpu" style="margin-top:10px;">GPU:</label>
           <select id="lmstudioGpu" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
             <option value="app">LM Studio App Padrão (porta 1234)</option>
           </select>
-          <label for="lmstudioGguf" style="margin-top:10px;">Modelo GGUF (quando selecionar GPU específica):</label>
-          <div style="display:flex; gap:8px;">
-            <select id="lmstudioGguf" style="flex:1; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
+          <label for="lmstudioGguf" style="margin-top:10px;">Arquivo GGUF:</label>
+          <div class="tts-gpu-row">
+            <select id="lmstudioGguf">
               <option value="">Carregando modelos...</option>
             </select>
             <button type="button" class="btn btn-secondary" onclick="applyLmStudioGpu()">Aplicar Modelo</button>
           </div>
         </div>
 
-        <!-- Campo OpenAI -->
-        <div class="form-group" id="groupOpenai" style="display:none;">
-          <label for="openaiKey">Chave de API OpenAI:</label>
-          <div class="secret-input">
-            <input type="password" id="openaiKey" placeholder="Cole sua chave sk-..." />
-            <button type="button" class="password-toggle" data-password-toggle="openaiKey" data-password-label="chave de API" aria-label="Exibir chave de API" title="Exibir chave de API" aria-pressed="false">
-              <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/><path class="password-toggle-slash" d="M4 4l16 16"/></svg>
-            </button>
-          </div>
-          <small id="openaiKeyStatus" style="display:block; margin-top:5px; color:#94a3b8;"></small>
-        </div>
-        <div class="settings-subheading">Parâmetros de conversa (LLM)</div>
         <!-- Parâmetros da IA (LLM) -->
-        <div class="form-group" style="margin-top: 14px; padding-top: 14px; border-top: 1px solid rgba(255,255,255,0.08);">
-          <label style="margin-bottom:8px; color:#cbd5e1;">Parâmetros da IA (LLM):</label>
+        <div class="form-group" style="margin-top: 12px; padding-top: 12px; border-top: 1px solid rgba(255,255,255,0.08);">
           <div class="llm-parameter-grid">
             <div>
-              <label for="llmMaxTokens">Máx. Tokens:</label>
+              <label for="llmMaxTokens">Tokens</label>
               <input type="number" id="llmMaxTokens" min="128" max="32768" step="64" value="1800" />
             </div>
             <div>
-              <label for="llmTemperature">Temperatura:</label>
+              <label for="llmTemperature">Temp.</label>
               <input type="number" id="llmTemperature" min="0" max="2" step="0.05" value="0.80" />
             </div>
             <div>
-              <label for="llmTimeoutSec">Timeout (seg):</label>
+              <label for="llmTimeoutSec">Timeout (s)</label>
               <input type="number" id="llmTimeoutSec" min="5" max="600" step="5" value="60" />
             </div>
-          </div>
-          <div style="margin-top:6px; font-size:12px; color:#94a3b8; line-height:1.4;">
-            Estes parâmetros afetam somente as conversas. O modo thinking da geração de personagens é configurado na aba NPC's e usa os limites independentes do cartão ao lado.
           </div>
         </div>
       </section>
 
       <section class="card settings-card" aria-labelledby="settingsCharacterTitle">
-        <div class="card-title" id="settingsCharacterTitle">LLM para geração de personagens</div>
-        <p class="card-desc">Escolha o provedor usado para criar personagens em segundo plano. Ele pode ser diferente do provedor das conversas.</p>
+        <div class="card-title" id="settingsCharacterTitle">LLM — Personagens</div>
         <div class="form-group">
-          <label for="characterProviderSelect">Provedor para criação de personagens:</label>
-          <select id="characterProviderSelect" onchange="selectCharacterProvider(this.value)" style="width:100%; padding:11px 12px; border-radius:10px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(168,85,247,0.45); font-size:14px; font-weight:500;">
-            <option value="same">Mesmo provedor das falas (Padrão)</option>
-            <option value="lmstudio">LM Studio (Local — Roda na sua GPU)</option>
-            <option value="ollama">Ollama (Local — Sem Internet)</option>
-            <option value="gemini">Google Gemini (Nuvem Grátis — 15 RPM)</option>
-            <option value="groq">Groq Cloud (Nuvem Grátis — Llama 3)</option>
-            <option value="openai">OpenAI (GPT-4o-mini — Chave Própria)</option>
+          <label for="characterProviderSelect">Provedor:</label>
+          <select id="characterProviderSelect" onchange="selectCharacterProvider(this.value)" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(168,85,247,0.45); font-size:14px; font-weight:500;">
+            <option value="same">Mesmo das falas</option>
+            <option value="lmstudio">LM Studio (Local)</option>
+            <option value="ollama">Ollama (Local)</option>
+            <option value="gemini">Google Gemini</option>
+            <option value="groq">Groq Cloud</option>
+            <option value="openai">OpenAI</option>
           </select>
         </div>
-        <div class="settings-info-box">Selecione <strong>Mesmo provedor das falas</strong> para usar a configuração do cartão de conversa. Ao escolher outro provedor, os campos abaixo ficam independentes.</div>
-        <div class="settings-subheading">Credenciais e opções para geração</div>
-        <div class="form-group" id="characterGroupGemini" style="display:none;">
-          <label for="characterGeminiKey">Chave de API do Google Gemini:</label>
-          <div class="secret-input">
-            <input type="password" id="characterGeminiKey" placeholder="Chave exclusiva para geração de personagens" />
-            <button type="button" class="password-toggle" data-password-toggle="characterGeminiKey" data-password-label="chave de API" aria-label="Exibir chave de API" title="Exibir chave de API" aria-pressed="false">
-              <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/><path class="password-toggle-slash" d="M4 4l16 16"/></svg>
-            </button>
-          </div>
-          <small id="characterGeminiKeyStatus" style="display:block; margin-top:5px; color:#94a3b8;"></small>
-          <label style="display:flex; align-items:center; gap:7px; margin-top:7px; font-weight:400;"><input type="checkbox" id="clearCharacterGeminiKey" style="width:auto;"> Apagar chave salva para personagens</label>
-          <label for="characterGeminiModel" style="margin-top:12px;">Modelo Gemini para personagens:</label>
+        <div class="form-group" id="characterGroupGeminiModel" style="display:none;">
+          <label for="characterGeminiModel">Modelo Gemini:</label>
           <select id="characterGeminiModel" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
-            <option value="gemini-2.5-flash-lite">Gemini 2.5 Flash-Lite (mais rápido)</option>
-            <option value="gemini-2.5-flash">Gemini 2.5 Flash (mais capacidade)</option>
+            <option value="gemini-2.5-flash-lite">Gemini 2.5 Flash-Lite</option>
+            <option value="gemini-2.5-flash">Gemini 2.5 Flash</option>
             <option value="gemini-3.5-flash-lite">Gemini 3.5 Flash-Lite</option>
             <option value="gemini-3.1-flash-lite">Gemini 3.1 Flash-Lite</option>
-            <option value="gemini-flash-lite-latest">Gemini Flash-Lite (alias mais recente)</option>
+            <option value="gemini-flash-lite-latest">Gemini Flash-Lite (latest)</option>
             <option value="gemini-3.5-flash">Gemini 3.5 Flash</option>
             <option value="gemini-3.6-flash">Gemini 3.6 Flash</option>
-            <option value="gemini-flash-latest">Gemini Flash (alias mais recente)</option>
+            <option value="gemini-flash-latest">Gemini Flash (latest)</option>
           </select>
         </div>
-        <div class="form-group" id="characterGroupGroq" style="display:none;">
-          <label for="characterGroqKey">Chave de API Groq:</label>
-          <div class="secret-input">
-            <input type="password" id="characterGroqKey" placeholder="Chave exclusiva para geração de personagens" />
-            <button type="button" class="password-toggle" data-password-toggle="characterGroqKey" data-password-label="chave de API" aria-label="Exibir chave de API" title="Exibir chave de API" aria-pressed="false">
-              <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/><path class="password-toggle-slash" d="M4 4l16 16"/></svg>
-            </button>
+        <div class="form-group" id="characterGroupGroqModel" style="display:none;">
+          <div class="llm-model-label-row">
+            <label for="characterGroqModel">Modelo Groq:</label>
+            <button type="button" class="llm-model-refresh-btn" onclick="refreshLlmModelOptions('groq', 'character')" title="Atualizar lista de modelos">&#8635;</button>
           </div>
-          <small id="characterGroqKeyStatus" style="display:block; margin-top:5px; color:#94a3b8;"></small>
-          <label style="display:flex; align-items:center; gap:7px; margin-top:7px; font-weight:400;"><input type="checkbox" id="clearCharacterGroqKey" style="width:auto;"> Apagar chave salva para personagens</label>
-          <label for="characterGroqModel" style="margin-top:10px;">Modelo Groq:</label>
-          <input type="text" id="characterGroqModel" value="llama-3.3-70b-versatile" />
+          <select id="characterGroqModel" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
+            <option value="llama-3.3-70b-versatile">Llama 3.3 70B Versatile</option>
+            <option value="llama-3.1-8b-instant">Llama 3.1 8B Instant</option>
+            <option value="openai/gpt-oss-120b">OpenAI GPT-OSS 120B</option>
+            <option value="openai/gpt-oss-20b">OpenAI GPT-OSS 20B</option>
+            <option value="meta-llama/llama-4-scout-17b-16e-instruct">Llama 4 Scout 17B</option>
+            <option value="qwen/qwen3-32b">Qwen 3 32B</option>
+          </select>
         </div>
-        <div class="form-group" id="characterGroupOpenai" style="display:none;">
-          <label for="characterOpenaiKey">Chave de API OpenAI:</label>
-          <div class="secret-input">
-            <input type="password" id="characterOpenaiKey" placeholder="Chave exclusiva para geração de personagens" />
-            <button type="button" class="password-toggle" data-password-toggle="characterOpenaiKey" data-password-label="chave de API" aria-label="Exibir chave de API" title="Exibir chave de API" aria-pressed="false">
-              <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6-7-10-7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/><path class="password-toggle-slash" d="M4 4l16 16"/></svg>
-            </button>
+        <div class="form-group" id="characterGroupOpenaiModel" style="display:none;">
+          <div class="llm-model-label-row">
+            <label for="characterOpenaiModel">Modelo OpenAI:</label>
+            <button type="button" class="llm-model-refresh-btn" onclick="refreshLlmModelOptions('openai', 'character')" title="Atualizar lista de modelos">&#8635;</button>
           </div>
-          <small id="characterOpenaiKeyStatus" style="display:block; margin-top:5px; color:#94a3b8;"></small>
-          <label style="display:flex; align-items:center; gap:7px; margin-top:7px; font-weight:400;"><input type="checkbox" id="clearCharacterOpenaiKey" style="width:auto;"> Apagar chave salva para personagens</label>
-          <label for="characterOpenaiModel" style="margin-top:10px;">Modelo OpenAI:</label>
-          <input type="text" id="characterOpenaiModel" value="gpt-4o-mini" />
+          <select id="characterOpenaiModel" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
+            <option value="gpt-4o-mini">GPT-4o mini</option>
+            <option value="gpt-4o">GPT-4o</option>
+            <option value="gpt-4.1-mini">GPT-4.1 mini</option>
+            <option value="gpt-4.1">GPT-4.1</option>
+            <option value="gpt-5-mini">GPT-5 mini</option>
+            <option value="gpt-5">GPT-5</option>
+            <option value="o4-mini">o4-mini</option>
+          </select>
         </div>
         <div class="form-group" id="characterGroupOllama" style="display:none;">
-          <label for="characterOllamaUrl">URL do servidor Ollama:</label>
+          <label for="characterOllamaUrl">URL Ollama:</label>
           <input type="text" id="characterOllamaUrl" value="http://127.0.0.1:11434" />
-          <label for="characterOllamaModel" style="margin-top:10px;">Nome do modelo no Ollama:</label>
+          <label for="characterOllamaModel" style="margin-top:10px;">Modelo Ollama:</label>
           <input type="text" id="characterOllamaModel" value="llama3:latest" />
         </div>
         <div class="form-group" id="characterGroupLmstudio" style="display:none;">
-          <label for="characterLmstudioUrl">URL do servidor LM Studio:</label>
+          <label for="characterLmstudioUrl">URL LM Studio:</label>
           <input type="text" id="characterLmstudioUrl" value="http://127.0.0.1:1234" />
-          <label for="characterLmstudioModel" style="margin-top:10px;">ID do modelo LM Studio ("auto" usa o modelo carregado):</label>
+          <label for="characterLmstudioModel" style="margin-top:10px;">Modelo LM Studio:</label>
           <input type="text" id="characterLmstudioModel" value="auto" />
         </div>
-        <div class="settings-subheading">Parâmetros de geração de personagens</div>
-        <div class="form-group" id="characterLlmParamsGroup" style="display:none; margin-top:14px;">
+        <div class="form-group" id="characterLlmParamsGroup" style="display:none; margin-top: 12px; padding-top: 12px; border-top: 1px solid rgba(255,255,255,0.08);">
           <div class="llm-parameter-grid">
             <div>
-              <label for="characterLlmMaxTokens">Máx. Tokens:</label>
+              <label for="characterLlmMaxTokens">Tokens</label>
               <input type="number" id="characterLlmMaxTokens" min="128" max="32768" step="64" value="1800" />
             </div>
             <div>
-              <label for="characterLlmTemperature">Temperatura:</label>
+              <label for="characterLlmTemperature">Temp.</label>
               <input type="number" id="characterLlmTemperature" min="0" max="2" step="0.05" value="0.80" />
             </div>
             <div>
-              <label for="characterLlmTimeoutSec">Timeout (seg):</label>
+              <label for="characterLlmTimeoutSec">Timeout (s)</label>
               <input type="number" id="characterLlmTimeoutSec" min="5" max="600" step="5" value="60" />
             </div>
           </div>
-          <small style="display:block; margin-top:6px; color:#94a3b8; line-height:1.4;">Esses valores afetam apenas a geração de personagens.</small>
         </div>
       </section>
 
       <section class="card settings-card" aria-labelledby="settingsTtsTitle">
-        <div class="card-title" id="settingsTtsTitle">TTS — Motor de voz</div>
-        <p class="card-desc">Escolha o mecanismo que transforma as falas dos sobreviventes em áudio e ajuste as opções disponíveis para ele.</p>
-        <!-- Seletor de Motor TTS e GPU -->
-        <div class="form-group" style="margin-top: 14px; padding-top: 14px; border-top: 1px solid rgba(255,255,255,0.08);">
-          <label for="ttsProviderSelect">Motor de Voz (TTS):</label>
+        <div class="card-title" id="settingsTtsTitle">TTS — Voz</div>
+        <div class="form-group">
+          <label for="ttsProviderSelect">Motor TTS:</label>
           <select id="ttsProviderSelect" onchange="selectTtsProvider(this.value)" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(52,211,153,0.45); font-size:14px; font-weight:500;">
-            <option value="kokoro">Kokoro-82M (Local — Leve, 54 vozes)</option>
-            <option value="chatterbox-turbo">Chatterbox Turbo (Local — GPU, Tags de Emoção)</option>
-            <option value="chatterbox-multilingual">Chatterbox Multilingual 500M (Local — V3, PT-BR)</option>
-            <option value="neutts-mini">NeuTTS Mini 1 (Local — CPU Leve, Multilíngue PT-BR)</option>
-            <option value="zonos3-mini">Zyphra ZONOS3-Mini (Local — 100M ativos, 43 idiomas)</option>
-            <option value="sapi">Windows SAPI (Offline Básico)</option>
+            <option value="kokoro">Kokoro-82M - Local</option>
+            <option value="chatterbox-turbo">Chatterbox Turbo - Local · Zero-Shot</option>
+            <option value="chatterbox-multilingual">Chatterbox Multilingual 500M - Local · Zero-Shot</option>
+            <option value="neutts-mini">NeuTTS Mini 1 - Local</option>
+            <option value="zonos3-mini">Zyphra ZONOS3-Mini - Local · Zero-Shot</option>
+            <option value="sapi">Windows SAPI - Local</option>
           </select>
+          <small id="ttsLanguageCompatibilityNote" style="display:block; margin-top:6px; color:#94a3b8; line-height:1.35;"></small>
 
           <div id="kokoroGpuGroup" style="margin-top:10px;">
-            <label for="kokoroGpu">Placa de Vídeo (GPU) para Kokoro-TTS:</label>
-            <div style="display:flex; gap:8px;">
-              <select id="kokoroGpu" style="flex:1; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
-                <option value="cpu">CPU (Processador — Padrão)</option>
-              </select>
-              <button type="button" class="btn btn-secondary" style="flex:0 0 auto; padding:10px 14px;" onclick="applyKokoroGpu()">Aplicar GPU TTS</button>
-            </div>
+            <label for="kokoroGpu">Dispositivo (GPU):</label>
+            <select id="kokoroGpu" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
+              <option value="cpu">CPU (Processador — Padrão)</option>
+            </select>
           </div>
 
           <div id="chatterboxGpuGroup" style="display:none; margin-top:10px;">
-            <label for="chatterboxGpu">Placa de Vídeo (GPU) para Chatterbox Turbo:</label>
-            <div style="display:flex; gap:8px;">
-              <select id="chatterboxGpu" style="flex:1; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
-                <option value="auto">Automático (CUDA se disponível, senão CPU)</option>
-              </select>
-              <button type="button" class="btn btn-secondary" style="flex:0 0 auto; padding:10px 14px;" onclick="applyChatterboxGpu()">Aplicar GPU TTS</button>
-            </div>
+            <label for="chatterboxGpu">Dispositivo (GPU):</label>
+            <select id="chatterboxGpu" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
+              <option value="auto">Automático (CUDA se disponível, senão CPU)</option>
+            </select>
           </div>
 
           <div id="chatterboxMultilingualGpuGroup" style="display:none; margin-top:10px;">
-            <label for="chatterboxMultilingualGpu">Dispositivo do Chatterbox Multilingual</label>
-            <div style="display:flex; gap:8px;">
-              <select id="chatterboxMultilingualGpu" style="flex:1; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
-                <option value="auto">Automático (CUDA se disponível, senão CPU)</option>
-              </select>
-              <button type="button" class="btn btn-secondary" style="flex:0 0 auto; padding:10px 14px;" onclick="applyChatterboxGpu(true)">Aplicar GPU TTS</button>
-            </div>
+            <label for="chatterboxMultilingualGpu">Dispositivo (GPU):</label>
+            <select id="chatterboxMultilingualGpu" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
+              <option value="auto">Automático (CUDA se disponível, senão CPU)</option>
+            </select>
           </div>
 
           <div id="zonos3MiniGpuGroup" style="display:none; margin-top:10px;">
-            <label for="zonos3MiniGpu">Dispositivo do Zyphra ZONOS3-Mini:</label>
-            <div style="display:flex; gap:8px;">
-              <select id="zonos3MiniGpu" style="flex:1; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
-                <option value="auto">Automático (CUDA se disponível, senão CPU)</option>
-              </select>
-              <button type="button" class="btn btn-secondary" style="flex:0 0 auto; padding:10px 14px;" onclick="applyZonos3MiniGpu()">Aplicar GPU TTS</button>
-            </div>
+            <label for="zonos3MiniGpu">Dispositivo (GPU):</label>
+            <select id="zonos3MiniGpu" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
+              <option value="auto">Automático (CUDA se disponível, senão CPU)</option>
+            </select>
           </div>
 
           <div id="neuttsMiniTokenGroup" style="display:none; margin-top:10px;">
-            <label for="hfToken">Token Hugging Face (necessário apenas no 1º download do NeuTTS Mini 1):</label>
+            <label for="hfToken">Token Hugging Face:</label>
             <div class="secret-input">
-              <input type="password" id="hfToken" placeholder="Cole seu token hf_... (ou faça login via hf auth login)" />
+              <input type="password" id="hfToken" placeholder="hf_..." />
               <button type="button" class="password-toggle" data-password-toggle="hfToken" data-password-label="token do Hugging Face" aria-label="Exibir token do Hugging Face" title="Exibir token do Hugging Face" aria-pressed="false">
                 <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/><path class="password-toggle-slash" d="M4 4l16 16"/></svg>
               </button>
             </div>
-            <div style="margin-top:6px; font-size:12px; color:#94a3b8; line-height:1.4;">
-              Repositório protegido: aceite os termos em <a class="link-helper" style="display:inline; margin-top:0;" href="https://huggingface.co/neuphonic/neutts-mini-1" target="_blank">neuphonic/neutts-mini-1</a> e gere um token de leitura em <a class="link-helper" style="display:inline; margin-top:0;" href="https://huggingface.co/settings/tokens" target="_blank">Hugging Face Tokens</a>.
+            <div class="settings-key-meta">
+              <a class="link-helper" href="https://huggingface.co/neuphonic/neutts-mini-1" target="_blank">Termos</a>
+              <a class="link-helper" href="https://huggingface.co/settings/tokens" target="_blank">Tokens HF</a>
             </div>
           </div>
 
@@ -333,45 +419,35 @@
       </section>
 
       <section class="card settings-card" aria-labelledby="settingsSttTitle">
-        <div class="card-title" id="settingsSttTitle">STT — Transcrição de voz</div>
-        <p class="card-desc">Escolha como a fala do jogador será transcrita. O método ativo também é usado pela aba de teste de transcrição.</p>
-        <div class="form-group" style="padding-top:12px; border-top:1px solid rgba(255,255,255,0.08);">
-          <label for="sttProvider">Transcrição de voz (STT):</label>
+        <div class="card-title" id="settingsSttTitle">STT — Transcrição</div>
+        <div class="form-group">
+          <label for="sttProvider">Motor STT:</label>
           <select id="sttProvider" onchange="updateProviderGroupsVisibility();" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
-            <option value="local">Local — Whisper em servidor local (recomendado)</option>
+            <option value="local">Whisper - Local</option>
             <option value="gemini">Google Gemini — nuvem</option>
             <option value="groq">Groq Whisper Large v3 Turbo — nuvem</option>
-            <option value="openai">OpenAI Whisper — nuvem</option>
             <option value="cohere">Cohere Transcribe 2 Nano — local (450M)</option>
           </select>
-          <div id="cohereSttGpuGroup" style="display:none; margin-top:12px;">
-            <label for="cohereSttGpu">Dispositivo do Cohere Transcribe 2 Nano:</label>
+            <div id="cohereSttGpuGroup" style="display:none; margin-top:10px;">
+            <label for="cohereSttGpu">Dispositivo:</label>
             <select id="cohereSttGpu" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
               <option value="auto">Automático — usar GPU NVIDIA quando disponível</option>
               <option value="cuda:0">GPU NVIDIA — CUDA 0</option>
               <option value="cpu">CPU</option>
             </select>
-            <small style="display:block; margin-top:5px; color:#94a3b8;">A seleção é salva junto às configurações. Alterar o dispositivo reinicia o servidor local do Cohere. CUDA instala PyTorch cu128 automaticamente quando necessário.</small>
           </div>
-          <label for="sttLocalUrl" style="margin-top:10px;">Endpoint local compatível com OpenAI:</label>
-          <input type="text" id="sttLocalUrl" value="http://127.0.0.1:8000/v1/audio/transcriptions" />
-          <small style="display:block; margin-top:5px; color:#94a3b8;">Somente o método selecionado será usado. Cohere Transcribe 2 Nano roda neste computador e baixa os pesos abertos na primeira inicialização. Gemini, Groq e OpenAI enviam o áudio à nuvem.</small>
         </div>
-        <div class="settings-info-box">Para STT com Gemini, Groq ou OpenAI, use a chave correspondente no cartão <strong>LLM para conversa</strong>. Cohere Transcribe 2 Nano funciona localmente, sem chave de API.</div>
       </section>
 
       <section class="card settings-card" aria-labelledby="settingsMicrophoneTitle">
-        <div class="card-title" id="settingsMicrophoneTitle">Microfone — Supressão de ruído</div>
-        <p class="card-desc">Escolha como o áudio do microfone será tratado antes da transcrição de voz.</p>
+        <div class="card-title" id="settingsMicrophoneTitle">Microfone</div>
         <div class="form-group">
           <label for="sttVoiceIsolation">Supressão de ruído:</label>
           <select id="sttVoiceIsolation" onchange="onQuickIsolationChange(this.value)" style="width:100%; padding:10px; border-radius:8px; background:rgba(15,23,42,0.85); color:#f8fafc; border:1px solid rgba(255,255,255,0.14);">
-            <option value="standard">Supressão de ruído — Reduz som ambiente (recomendado)</option>
-            <option value="off">Sem supressão — Áudio bruto do microfone</option>
+            <option value="standard">Com supressão (recomendado)</option>
+            <option value="off">Sem supressão (áudio bruto)</option>
           </select>
-          <small style="display:block; margin-top:5px; color:#94a3b8;">A alteração é salva automaticamente e também vale para o teste de transcrição e as conversas por voz.</small>
         </div>
-        <div class="settings-info-box">A supressão reduz ruídos de fundo antes de enviar o áudio ao método STT selecionado. Desative para enviar o áudio bruto do microfone.</div>
       </section>
     </div>
 
@@ -424,24 +500,6 @@
         </div>
       </div>
 
-      <div class="stt-preview-panel">
-        <div class="stt-preview-heading">
-          <div class="stt-preview-title">Ouvir supressão de ruído</div>
-          <p class="card-desc">Grave até 30 segundos e compare o mesmo áudio sem supressão e com supressão de ruído.</p>
-        </div>
-        <div class="stt-preview-controls">
-          <button type="button" class="btn btn-secondary" id="btnSttAudioPreviewRecord" onclick="toggleSttAudioPreviewRecording()">Gravar áudio de teste</button>
-          <span id="sttAudioPreviewStatus" role="status">A gravação será usada somente para esta comparação.</span>
-        </div>
-        <div id="sttAudioPreviewPlayback" class="stt-preview-playback" style="display:none;">
-          <div class="stt-preview-mode-buttons">
-            <button type="button" class="btn btn-secondary" id="btnSttPreviewOff" onclick="playSttAudioPreview('off')" disabled>Ouvir sem supressão</button>
-            <button type="button" class="btn btn-secondary" id="btnSttPreviewSuppressed" onclick="playSttAudioPreview('standard')" disabled>Ouvir com supressão</button>
-          </div>
-          <audio id="sttAudioPreviewPlayer" controls preload="none" aria-label="Reprodução do áudio de teste"></audio>
-        </div>
-      </div>
-
       <div class="btn-row" style="margin-top:16px;">
         <button type="button" class="btn btn-primary" id="btnSttMicToggle" onclick="toggleSttMic()">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3Z"/><path d="M19 11a7 7 0 0 1-14 0M12 18v4m-4 0h8"/></svg>
@@ -454,6 +512,30 @@
 
       <label for="sttTestResult" style="margin-top:16px;">Transcrição em tempo real (editável):</label>
       <textarea id="sttTestResult" rows="10" spellcheck="true" placeholder="Clique em Iniciar microfone e fale normalmente. A transcrição aparecerá aqui e poderá ser editada..." class="stt-result-box"></textarea>
+    </div>
+  </section>
+
+  <section id="tabNoiseTest" style="display:none; flex-direction:column; gap:20px; max-width:1400px; width:100%; margin:0 auto; padding:24px 32px;">
+    <div class="card noise-test-card">
+      <div class="noise-test-header">
+        <div>
+          <div class="card-title">Teste de Supressão de Ruído</div>
+          <p class="card-desc" style="margin-bottom:0;">Grave até 30 segundos e compare o mesmo áudio sem supressão e com supressão de ruído.</p>
+        </div>
+        <div class="noise-test-actions">
+          <button type="button" class="btn btn-primary" id="btnSttAudioPreviewRecord" onclick="toggleSttAudioPreviewRecording()">Gravar áudio de teste</button>
+        </div>
+      </div>
+
+      <div id="sttAudioPreviewStatus" class="noise-test-status" role="status">A gravação será usada somente para esta comparação.</div>
+
+      <div id="sttAudioPreviewPlayback" class="stt-preview-playback" style="display:none;">
+        <div class="stt-preview-mode-buttons">
+          <button type="button" class="btn btn-secondary" id="btnSttPreviewOff" onclick="playSttAudioPreview('off')" disabled>Ouvir sem supressão</button>
+          <button type="button" class="btn btn-secondary" id="btnSttPreviewSuppressed" onclick="playSttAudioPreview('standard')" disabled>Ouvir com supressão</button>
+        </div>
+        <audio id="sttAudioPreviewPlayer" controls preload="none" aria-label="Reprodução do áudio de teste"></audio>
+      </div>
     </div>
   </section>
 
@@ -483,11 +565,54 @@
         <p class="card-desc" id="ttsTestActiveEngineLabel" aria-live="polite">Carregando o modelo TTS salvo nas Configurações...</p>
       </div>
 
+      <div class="tts-test-controls">
+        <div class="form-group tts-test-voice-group">
+          <label for="ttsTestVoiceSelect">Voz do modelo para o teste:</label>
+          <select id="ttsTestVoiceSelect">
+            <option value="">Carregando vozes...</option>
+          </select>
+        </div>
+        <div class="form-group tts-test-lang-group">
+          <label for="ttsTestActiveLangLabel">Idioma ativo:</label>
+          <div class="tts-test-lang-pill" id="ttsTestActiveLangLabel">PT-BR</div>
+        </div>
+      </div>
+
+      <div id="ttsZeroShotPanel" class="tts-cloning-panel" style="display:none;">
+        <div class="tts-cloning-header">
+          <div>
+            <div class="tts-preview-title">Clonagem de voz Zero-Shot</div>
+            <p class="card-desc" style="margin:4px 0 0;">Envie uma amostra limpa (3 a 15 s) e defina um nome único para salvar a voz permanentemente no Bridge.</p>
+          </div>
+        </div>
+        <div class="tts-cloning-form">
+          <div class="form-group tts-clone-name-group">
+            <label for="ttsCloneVoiceName">Nome da voz (único):</label>
+            <input type="text" id="ttsCloneVoiceName" placeholder="Ex.: joao_silva" maxlength="48" autocomplete="off" />
+          </div>
+          <div class="form-group tts-clone-file-group">
+            <label for="ttsCloneVoiceFile">Áudio de referência (WAV, MP3, OGG, FLAC...):</label>
+            <input type="file" id="ttsCloneVoiceFile" accept="audio/*,.wav,.mp3,.ogg,.flac,.m4a,.webm" />
+          </div>
+          <button type="button" class="btn btn-primary" id="ttsCloneSaveBtn" onclick="createZeroShotVoice()">Salvar voz</button>
+        </div>
+        <div id="ttsCloneProgressWrap" class="tts-clone-progress-wrap" hidden>
+          <div class="tts-clone-progress-track">
+            <div class="tts-clone-progress-fill" id="ttsCloneProgressFill" style="width:0%;"></div>
+          </div>
+          <span class="tts-clone-progress-text" id="ttsCloneProgressText">0%</span>
+        </div>
+        <div id="ttsCloneStatus" class="card-desc" role="status" style="margin:0; min-height:18px;"></div>
+      </div>
+
       <article class="card" data-tts-sample="0" style="padding:18px; background:rgba(15,23,42,0.55);">
         <div class="card-title">1. Teste Completo (Recomendado)</div>
         <p class="card-desc">Cobre pontuação, entonação de pergunta e exclamação, números, datas, valores monetários, siglas e sotaque natural.</p>
         <blockquote data-tts-phrase style="margin:8px 0 14px; padding-left:16px; border-left:2px solid rgba(56,189,248,0.6); line-height:1.65; color:#e2e8f0;">Olá! Hoje é dia 15 de outubro de 2026, e às 14h30 temos uma reunião confirmada com o Dr. João Paulo na Av. Paulista, nº 1.250 — sala 402. Você sabia que o orçamento total ficou em R$ 3.489,90? Pois é! Parece alto, mas inclui o frete expresso via SEDEX, suporte técnico 24/7 e garantia estendida de 3 anos. Caso haja alguma dúvida, envie um e-mail para contato@exemplo.com.br ou ligue para (11) 98765-4321. Combinado?</blockquote>
-        <button type="button" class="btn btn-primary" data-tts-test-button onclick="testTtsSample(0)">Falar esta frase</button>
+        <div class="tts-sample-actions">
+          <button type="button" class="btn btn-primary" data-tts-test-button onclick="testTtsSample(0)">Falar</button>
+          <button type="button" class="btn btn-secondary" data-tts-reset-button onclick="resetTtsSample(0)">Resetar</button>
+        </div>
         <div data-tts-status role="status" class="card-desc" style="min-height:18px; margin:8px 0 0;"></div>
       </article>
 
@@ -495,7 +620,10 @@
         <div class="card-title">2. Teste de Dicção e Fonética (Dificuldade Alta)</div>
         <p class="card-desc">Focado em encontros consonantais, sons parecidos (X/CH, S/Z/Ç, LH/NH) e trava-línguas para testar a clareza da voz e a precisão da transcrição.</p>
         <blockquote data-tts-phrase style="margin:8px 0 14px; padding-left:16px; border-left:2px solid rgba(56,189,248,0.6); line-height:1.65; color:#e2e8f0;">A aranha arranha a rã, a rã arranha a aranha. Enquanto isso, o rato roeu a roupa do rei de Roma, e a rainha, com raiva, resolveu remendar. Na xícara cheia de chá, há um detalhe excepcional: o xarope de gengibre com hortelã exige paciência na hora de misturar. Três pratos de trigo para três tigres tristes.</blockquote>
-        <button type="button" class="btn btn-primary" data-tts-test-button onclick="testTtsSample(1)">Falar esta frase</button>
+        <div class="tts-sample-actions">
+          <button type="button" class="btn btn-primary" data-tts-test-button onclick="testTtsSample(1)">Falar</button>
+          <button type="button" class="btn btn-secondary" data-tts-reset-button onclick="resetTtsSample(1)">Resetar</button>
+        </div>
         <div data-tts-status role="status" class="card-desc" style="min-height:18px; margin:8px 0 0;"></div>
       </article>
 
@@ -503,7 +631,10 @@
         <div class="card-title">3. Teste Curto e Natural (Estilo Conversação)</div>
         <p class="card-desc">Bom para avaliar a fluidez, pausas respiratórias e naturalidade em frases do dia a dia.</p>
         <blockquote data-tts-phrase style="margin:8px 0 14px; padding-left:16px; border-left:2px solid rgba(56,189,248,0.6); line-height:1.65; color:#e2e8f0;">Nossa, você não vai acreditar no que aconteceu hoje cedo! Eu estava saindo de casa com pressa, perdi o ônibus por tipo... cinco segundos, e ainda começou a chover forte. Por sorte, consegui pegar uma carona e cheguei a tempo. E aí, como está sendo a sua semana?</blockquote>
-        <button type="button" class="btn btn-primary" data-tts-test-button onclick="testTtsSample(2)">Falar esta frase</button>
+        <div class="tts-sample-actions">
+          <button type="button" class="btn btn-primary" data-tts-test-button onclick="testTtsSample(2)">Falar</button>
+          <button type="button" class="btn btn-secondary" data-tts-reset-button onclick="resetTtsSample(2)">Resetar</button>
+        </div>
         <div data-tts-status role="status" class="card-desc" style="min-height:18px; margin:8px 0 0;"></div>
       </article>
     </div>

@@ -56,26 +56,6 @@ async function transcribeWithGroq(apiKey, wavBuffer) {
   return cleanTranscript(data?.text || "");
 }
 
-async function transcribeWithOpenAI(apiKey, wavBuffer) {
-  const form = new FormData();
-  form.append("file", new Blob([wavBuffer], { type: "audio/wav" }), "speech.wav");
-  form.append("model", "whisper-1");
-  form.append("language", "pt");
-  form.append("response_format", "json");
-
-  const res = await fetch("https://api.openai.com/v1/audio/transcriptions", {
-    method: "POST",
-    headers: { Authorization: `Bearer ${apiKey}` },
-    body: form,
-    signal: AbortSignal.timeout(18000)
-  });
-  if (!res.ok) {
-    throw new Error(`OpenAI STT (${res.status}): ${(await res.text()).slice(0, 140)}`);
-  }
-  const data = await res.json();
-  return cleanTranscript(data?.text || "");
-}
-
 async function transcribeWithCohereLocal(wavBuffer) {
   const form = new FormData();
   form.append("model", "cohere-transcribe-2.0-nano");
@@ -220,7 +200,6 @@ async function transcribeWavBuffer(config, wavBuffer, options = {}) {
   const provider = configuredProvider === "auto" ? "local" : configuredProvider;
   const localUrl = config?.sttLocalUrl || "http://127.0.0.1:8000/v1/audio/transcriptions";
   const groqKeys = parseApiKeys(config?.groqKey);
-  const openaiKeys = parseApiKeys(config?.openaiKey);
   const geminiKeys = parseApiKeys(config?.geminiKey);
   if (provider === "local") {
     const transcript = await transcribeWithLocal(localUrl, workingBuffer);
@@ -230,11 +209,6 @@ async function transcribeWavBuffer(config, wavBuffer, options = {}) {
     if (groqKeys.length === 0) throw new Error("Groq STT foi selecionado, mas a chave Groq não está configurada.");
     const transcript = await transcribeWithGroq(groqKeys[0], workingBuffer);
     return { ok: true, transcript, provider: "groq-whisper-large-v3-turbo", voiceIsolation: isolationInfo };
-  }
-  if (provider === "openai") {
-    if (openaiKeys.length === 0) throw new Error("OpenAI STT foi selecionado, mas a chave OpenAI não está configurada.");
-    const transcript = await transcribeWithOpenAI(openaiKeys[0], workingBuffer);
-    return { ok: true, transcript, provider: "openai-whisper-1", voiceIsolation: isolationInfo };
   }
   if (provider === "cohere") {
     const transcript = await transcribeWithCohereLocal(workingBuffer);

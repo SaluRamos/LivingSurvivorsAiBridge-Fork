@@ -61,9 +61,56 @@ async function callLlmComplete(config, opts) {
   });
 }
 
+function resolveScopedApiKey(config, adapter, scope = "conversation", overrideKey = "") {
+  const explicit = String(overrideKey || "").trim();
+  if (explicit && !explicit.includes("...")) {
+    return explicit.split(/[\s,;]+/)[0] || "";
+  }
+  const keyField = adapter?.configKeyField;
+  if (!keyField) return "";
+  if (scope === "character") {
+    const charKeyField = `character${keyField.charAt(0).toUpperCase()}${keyField.slice(1)}`;
+    const charKey = String(config?.[charKeyField] || "").trim();
+    if (charKey) return charKey.split(/[\s,;]+/)[0] || "";
+  }
+  const sharedKey = String(config?.[keyField] || "").trim();
+  return sharedKey.split(/[\s,;]+/)[0] || "";
+}
+
+async function listLlmProviderModels(config, { provider, scope = "conversation", apiKey = "" } = {}) {
+  const providerId = String(provider || config?.provider || "").trim().toLowerCase();
+  const adapter = getLlmProvider(providerId);
+  if (!adapter) {
+    throw new Error(`Provedor LLM desconhecido: ${providerId}`);
+  }
+  if (typeof adapter.listModels !== "function") {
+    const fallback = Array.isArray(adapter.defaultModels) ? adapter.defaultModels.map((m) => ({ ...m })) : [];
+    return {
+      ok: true,
+      provider: adapter.id,
+      scope,
+      defaultModel: adapter.defaultModel || (fallback[0]?.id || ""),
+      source: "fallback",
+      models: fallback
+    };
+  }
+  const resolvedKey = resolveScopedApiKey(config, adapter, scope, apiKey);
+  const result = await adapter.listModels({ apiKey: resolvedKey });
+  return {
+    ok: true,
+    provider: adapter.id,
+    scope,
+    defaultModel: adapter.defaultModel || (result?.models?.[0]?.id || ""),
+    source: result?.source || "fallback",
+    ...(result?.warning ? { warning: result.warning } : {}),
+    models: Array.isArray(result?.models) ? result.models : []
+  };
+}
+
 module.exports = {
   LLM_PROVIDERS,
   getLlmProvider,
   getAllLlmProviders,
-  callLlmComplete
+  callLlmComplete,
+  listLlmProviderModels
 };

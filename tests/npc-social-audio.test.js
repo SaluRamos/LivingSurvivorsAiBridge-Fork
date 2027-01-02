@@ -93,10 +93,10 @@ test("NPC social speech streams face-to-face audio and emits started at TTFA bef
   assert.deepEqual(statuses.map((status) => status.status), ["started"]);
   assert.equal(spokenArgs[2].communicationMode, "FACE_TO_FACE");
   assert.equal(spokenArgs[2].selectedLanguage, "EN");
-  assert.equal(spokenArgs[4].kokoroVoice, "am_michael");
-  assert.equal(spokenArgs[4].kokoroLang, "en-us");
+  assert.equal(spokenArgs[4].voice, "am_michael");
+  assert.equal(spokenArgs[4].language, "en-us");
   assert.equal(spokenArgs[4].pitchFactor, 0.95);
-  assert.equal(spokenArgs[4].kokoroSpeed, 1.1);
+  assert.equal(spokenArgs[4].speed, 1.1);
   assert.deepEqual(spokenArgs[6], { streaming: true });
 
   resolveFinish({ ok: true, durationSec: 2.3 });

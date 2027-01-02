@@ -1973,7 +1973,8 @@
         values: String(draft.psychology?.values || "Valoriza lealdade e sobrevivência.")
       },
       spawnLocation: draft.spawnLocation || null,
-      kokoroVoice: draft.kokoroVoice || (draft.gender === "female" ? "pf_dora" : "pm_alex"),
+      voice: draft.voice || draft.kokoroVoice || (draft.gender === "female" ? "pf_dora" : "pm_alex"),
+      kokoroVoice: draft.voice || draft.kokoroVoice || (draft.gender === "female" ? "pf_dora" : "pm_alex"),
       pitchFactor: pitchVal,
       speed: Number(draft.speed) || 1.0,
       lang: draft.lang || "pt-br",
@@ -3640,6 +3641,7 @@
     });
 
     container.querySelector("#nsVoiceType")?.addEventListener("change", (e) => {
+      d.voice = e.target.value;
       d.kokoroVoice = e.target.value;
     });
 
@@ -3660,10 +3662,10 @@
       state.step3Notice = { type: "info", text: `Testando voz "${d.kokoroVoice}" (pitch ${(Number(d.pitchFactor) || 1).toFixed(2)}×)...` };
       renderAlertInPlace(container, state.step3Notice);
       try {
+        const chosenVoice = d.voice || d.kokoroVoice;
         const res = await ApiClient.postJson("/api/test-voice", {
           text: d.greeting || `Olá, meu nome é ${d.fullname}. Estou tentando sobreviver em Knox County.`,
-          voice: d.kokoroVoice,
-          lang: d.lang || "pt-br",
+          voice: chosenVoice,
           mode: "FACE_TO_FACE",
           pitch: Number(d.pitchFactor) || 1.0,
           speed: Number(d.speed) || 1.0

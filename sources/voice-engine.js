@@ -7,8 +7,8 @@ const fs = require("fs");
 const path = require("path");
 const os = require("os");
 const { audioIO } = require("./audio-io");
-const { getTtsModelInfo } = require("./tts-models");
-const { decodePcmEvents, splitTtsSentences } = require("./tts-stream");
+const { getTtsModelInfo, normalizeTtsLanguage } = require("./tts-models");
+const { splitTtsSentences } = require("./tts-stream");
 
 const SAMPLE_RATE = 24000;
 const CHILD_PITCH_FACTOR = 1.24;
@@ -92,7 +92,7 @@ function getSurvivorVoiceProfile(survivor = null, questContext = null, aiMeta = 
   if (lowerName.includes("marcus") || lowerName.includes("vance") || lowerName.includes("rick")) return SURVIVOR_VOICE_PROFILES.survivor_rick_01;
   if (lowerName.includes("daniel") || lowerName.includes("glenn")) return SURVIVOR_VOICE_PROFILES.survivor_glenn_01;
   if (lowerName.includes("hannah") || lowerName.includes("maggie")) return SURVIVOR_VOICE_PROFILES.survivor_maggie_01;
-  const customVoice = String(aiMeta?.kokoroVoice || aiMeta?.voice || survivor?.kokoroVoice || "").trim();
+  const customVoice = String(aiMeta?.voice || aiMeta?.kokoroVoice || survivor?.voice || survivor?.kokoroVoice || "").trim();
   if (customVoice) {
     const gender = String(survivor?.gender || "").toLowerCase();
     const isMale = gender ? !gender.startsWith("f") : isMaleVoiceId(customVoice);
@@ -102,6 +102,7 @@ function getSurvivorVoiceProfile(survivor = null, questContext = null, aiMeta = 
       ? String(survivor.fullname).toUpperCase().replace(/\s+/g, "_")
       : customVoice.toUpperCase();
     return {
+      voice: customVoice,
       kokoroVoice: customVoice,
       kokoroPitch: pitch,
       pitchFactor: pitch,
@@ -119,6 +120,7 @@ function getSurvivorVoiceProfile(survivor = null, questContext = null, aiMeta = 
     return SURVIVOR_VOICE_PROFILES.survivor_glenn_01;
   }
   return {
+    voice: "pf_dora",
     kokoroVoice: "pf_dora",
     kokoroPitch: 1.0,
     pitchFactor: 1.0,
@@ -645,157 +647,87 @@ function renderElenaVoiceWav(rawPcm24kBuffer, questContext, volumeBoost = 1.5, a
   return float32ToWavBuffer(fullRadioStream);
 }
 
-function resolveKokoroLang(questContext) {
+function resolveLegacyLang(questContext) {
   const sel = String(questContext?.selectedLanguage || "").toUpperCase();
   if (sel === "EN") return "en-us";
   if (sel === "ES") return "es";
   return "pt-br";
 }
 
-async function callKokoroTts(kokoroUrl, spokenText, questContext, survivor, aiMeta = {}, expectedDevice, options = {}) {
-  const baseUrl = String(kokoroUrl || "http://127.0.0.1:8880").replace(/\/+$/, "");
+function resolveTtsLanguage(config, questContext, aiMeta = {}) {
+  const explicit = aiMeta?.language || config?.ttsLanguage || aiMeta?.kokoroLang;
+  if (explicit) return normalizeTtsLanguage(explicit);
+  return resolveLegacyLang(questContext);
+}
+
+function resolveTtsRequestParams(model, config, replyText, spokenText, questContext, aiMeta = {}, survivor = null) {
   const profile = getSurvivorVoiceProfile(survivor, questContext, aiMeta);
-  const voice = aiMeta?.kokoroVoice || profile.kokoroVoice || "pf_dora";
-  const lang = aiMeta?.kokoroLang || resolveKokoroLang(questContext);
-  const parsedSpeed = Number(aiMeta?.kokoroSpeed);
-  const speed = Number.isFinite(parsedSpeed) && parsedSpeed >= 0.5 && parsedSpeed <= 2.0 ? parsedSpeed : 1.0;
-
-  const res = await fetch(`${baseUrl}/tts`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      text: spokenText,
-      voice: voice,
-      lang: lang,
-      speed,
-      ...(options.stream ? { stream: true } : {})
-    }),
-    signal: ttsSignal(options, options.stream ? 60000 : 12000)
+  const language = resolveTtsLanguage(config, questContext, aiMeta);
+  const explicitVoice = String(
+    aiMeta?.voice || aiMeta?.kokoroVoice || survivor?.voice || survivor?.kokoroVoice || ""
+  ).trim();
+  const fallbackProfileVoice = String(profile?.voice || profile?.kokoroVoice || "").trim();
+  const voice = model.resolveVoice({
+    voice: explicitVoice || fallbackProfileVoice,
+    language,
+    gender: survivor?.gender || ""
   });
-
-  if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(`Erro Kokoro (${res.status}): ${errText.slice(0, 120)}`);
-  }
-  const device = res.headers?.get("X-TTS-Device");
-  if (expectedDevice?.startsWith("cuda:") && device !== expectedDevice) {
-    await res.body?.cancel();
-    throw new Error(`Dispositivo Kokoro ativo: ${device || "desconhecido"}. Esperado: ${expectedDevice}. Reinicie o Bridge.`);
-  }
-  if (options.stream) return { chunks: decodePcmEvents(res), voice, device };
-
-  const ab = await res.arrayBuffer();
-  const pcm = Buffer.from(ab);
-  if (pcm.length < 64) {
-    throw new Error("Kokoro retornou audio vazio");
-  }
-  return { pcm, voice, device };
-}
-
-function ttsSignal(options, timeoutMs) {
-  const timeout = AbortSignal.timeout(timeoutMs);
-  return options.signal ? AbortSignal.any([timeout, options.signal]) : timeout;
-}
-
-async function callChatterboxTurboTts(chatterboxUrl, spokenText, aiMeta = {}, survivor = null, options = {}) {
-  const baseUrl = String(chatterboxUrl || "http://127.0.0.1:8881").replace(/\/+$/, "");
-  const voice = String(aiMeta?.kokoroVoice || aiMeta?.voice || survivor?.kokoroVoice || "pf_dora").trim();
-  const res = await fetch(`${baseUrl}/tts`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      text: spokenText,
-      voice,
-      audio_prompt_path: aiMeta?.audioPromptPath || ""
-    }),
-    signal: ttsSignal(options, 25000)
-  });
-  if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(`Erro Chatterbox Turbo (${res.status}): ${errText.slice(0, 120)}`);
-  }
-  const ab = await res.arrayBuffer();
-  const pcm = Buffer.from(ab);
-  if (pcm.length < 64) {
-    throw new Error("Chatterbox Turbo retornou audio vazio");
-  }
-  return { pcm, voice };
-}
-
-async function callNeuTtsMini(neuttsMiniUrl, spokenText, questContext, aiMeta = {}, survivor = null, options = {}) {
-  const baseUrl = String(neuttsMiniUrl || "http://127.0.0.1:8883").replace(/\/+$/, "");
-  const voice = String(aiMeta?.kokoroVoice || aiMeta?.voice || survivor?.kokoroVoice || "beatriz").trim();
-  const lang = String(aiMeta?.kokoroLang || resolveKokoroLang(questContext) || "pt-br").trim();
-  const res = await fetch(`${baseUrl}/tts`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      text: spokenText,
-      voice,
-      lang,
-      gender: survivor?.gender || "",
-      ...(options.stream ? { stream: true } : {})
-    }),
-    signal: ttsSignal(options, options.stream ? 60000 : 30000)
-  });
-  if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(`Erro NeuTTS Mini 1 (${res.status}): ${errText.slice(0, 180)}`);
-  }
-  const resolvedVoice = res.headers?.get("x-neutts-voice") || voice;
-  if (options.stream) return { chunks: decodePcmEvents(res), voice: resolvedVoice };
-  const ab = await res.arrayBuffer();
-  const pcm = Buffer.from(ab);
-  if (pcm.length < 64) {
-    throw new Error("NeuTTS Mini 1 retornou audio vazio");
-  }
-  return { pcm, voice: resolvedVoice };
-}
-
-function kokoroSpeech(replyText, spokenText) {
-  return String(replyText || "")
-    .replace(/\[(?!(?:stop|pausa|pause)(?:\s+[\d.]+s?)?\])[^\]]{1,38}\]/gi, " ")
-    .replace(/\s+/g, " ").trim() || spokenText;
+  const speed = aiMeta?.speed ?? aiMeta?.kokoroSpeed ?? survivor?.speed;
+  const requestedPitch = Number(aiMeta?.pitchFactor);
+  const pitchOverride = Number.isFinite(requestedPitch) && requestedPitch >= 0.5 && requestedPitch <= 1.6
+    ? requestedPitch
+    : (model.id === "kokoro" ? (profile.kokoroPitch || profile.pitchFactor) : 1.0);
+  const expectedDevice = model.configGpuKey ? config?.[model.configGpuKey] : undefined;
+  return {
+    profile,
+    language,
+    voice,
+    speed,
+    pitchOverride,
+    expectedDevice,
+    text: model.preprocessText(replyText, spokenText),
+    url: model.resolveUrl(config),
+    referenceAudio: aiMeta?.audioPromptPath || "",
+    gender: survivor?.gender || "",
+    rate: profile.sapiRate ?? 1
+  };
 }
 
 function getVoiceStreamingMode(config, questContext) {
   const id = String(config?.ttsProvider || "kokoro").toLowerCase();
   if ((questContext?.communicationMode || "RADIO") === "RADIO") return "buffered";
   const model = getTtsModelInfo(id);
-  return model?.id === id ? model.streaming || "buffered" : "buffered";
+  return model ? (model.streaming || "buffered") : "buffered";
 }
 
 async function* streamElenaReply(config, text, context, onLog, aiMeta = {}, survivor = null, signal) {
   const started = performance.now();
   const mode = getVoiceStreamingMode(config, context);
+  const ttsMode = String(config?.ttsProvider || "kokoro").toLowerCase();
+  const selectedModel = getTtsModelInfo(ttsMode);
+  const activeLanguage = resolveTtsLanguage(config, context, aiMeta);
   let firstAudioMs;
   let samples = 0;
   let ttsSource;
 
   async function* generate() {
     if (mode === "native") {
-      const profile = getSurvivorVoiceProfile(survivor, context, aiMeta);
-      const provider = String(config.ttsProvider || "kokoro").toLowerCase();
-      const isKokoro = provider === "kokoro";
       const spoken = cleanTextForSpeech(text, context);
       if (!spoken) throw new Error("Texto vazio.");
-      const streamOptions = { stream: true, signal };
-      const native = isKokoro
-        ? await callKokoroTts(config.kokoroUrl, kokoroSpeech(text, spoken), context, survivor, aiMeta, config.kokoroGpu, streamOptions)
-        : await callNeuTtsMini(config.neuttsMiniUrl, spoken, context, aiMeta, survivor, streamOptions);
-      ttsSource = isKokoro
-        ? `${profile.label} (Kokoro:${native.voice})${native.device ? ` [${native.device}]` : ""}`
-        : `${profile.label} (NeuTTSMini:${native.voice})`;
-      const requestedPitch = Number(aiMeta.pitchFactor);
-      const pitch = requestedPitch >= 0.5 && requestedPitch <= 1.6
-        ? requestedPitch : (isKokoro ? profile.kokoroPitch || profile.pitchFactor : 1);
+      const params = resolveTtsRequestParams(selectedModel, config, text, spoken, context, aiMeta, survivor);
+      const native = await selectedModel.stream({ ...params, signal });
+      ttsSource = selectedModel.formatSourceLabel({
+        profile: params.profile,
+        voice: native.voice,
+        device: native.device
+      });
       for await (const pcm of native.chunks) {
-        yield extractRawPcm24k(renderElenaVoiceWav(pcm, context, config.voiceVolume, pitch, survivor));
+        yield extractRawPcm24k(renderElenaVoiceWav(pcm, context, config.voiceVolume, params.pitchOverride, survivor));
       }
       return;
     }
 
-    const parts = mode === "segmented" ? splitTtsSentences(text, aiMeta.kokoroLang) : [text];
+    const parts = mode === "segmented" ? splitTtsSentences(text, activeLanguage) : [text];
     for (const part of parts) {
       signal?.throwIfAborted();
       const result = await speakElenaReply(config, part, context, onLog, aiMeta, survivor, { browserPlayback: true, signal });
@@ -862,94 +794,26 @@ async function speakElenaReply(config, replyText, questContext, onLog, aiMeta = 
     return { ok: true, ttsSource: config.ttsProvider || "kokoro", streaming, playbackStarted, playbackFinished };
   }
 
-  const profile = getSurvivorVoiceProfile(survivor, questContext, aiMeta);
   const ttsMode = String(config?.ttsProvider || "kokoro").toLowerCase();
-  let rawPcm = null;
-  let ttsSource = profile.label || "OFFLINE_SAPI_PTBR";
-  let pitchOverride = profile.pitchFactor;
-
   const selectedModel = getTtsModelInfo(ttsMode);
-  if (typeof selectedModel.synthesize === "function") {
-    try {
-      const voice = aiMeta.kokoroVoice || aiMeta.voice || survivor?.kokoroVoice || "default";
-      const result = await selectedModel.synthesize({
-        url: String(config[selectedModel.configUrlKey] || selectedModel.defaultUrl),
-        text: spokenText,
-        language: aiMeta.kokoroLang || resolveKokoroLang(questContext),
-        voice,
-        referenceAudio: aiMeta.audioPromptPath || "",
-        gender: survivor?.gender || "",
-        speed: aiMeta.kokoroSpeed,
-        signal: options.signal
-      });
-      rawPcm = result.pcm;
-      ttsSource = `${selectedModel.shortLabel}:${result.voice}`;
-      const pitch = Number(aiMeta.pitchFactor);
-      pitchOverride = pitch >= 0.5 && pitch <= 1.6 ? pitch : 1.0;
-    } catch (cause) {
-      const error = `${selectedModel.shortLabel} indisponível/falhou: ${cause.message}`;
-      onLog?.("ERRO", error);
-      return { ok: false, reason: `${selectedModel.id}_error`, error };
-    }
-  }
+  const params = resolveTtsRequestParams(selectedModel, config, replyText, spokenText, questContext, aiMeta, survivor);
 
-  if (ttsMode === "neutts-mini") {
-    try {
-      const nmRes = await callNeuTtsMini(config.neuttsMiniUrl, spokenText, questContext, aiMeta, survivor);
-      rawPcm = nmRes.pcm;
-      ttsSource = `${profile.label} (NeuTTSMini:${nmRes.voice})`;
-      const customPitch = Number(aiMeta?.pitchFactor);
-      pitchOverride = Number.isFinite(customPitch) && customPitch >= 0.5 && customPitch <= 1.6 ? customPitch : 1.0;
-    } catch (nmErr) {
-      const errMsg = `NeuTTS Mini 1 indisponível/falhou: ${nmErr.message}`;
-      if (onLog) onLog("ERRO", errMsg);
-      // Modo estrito: quando NeuTTS Mini 1 esta selecionado, NAO cai silenciosamente para Kokoro/SAPI!
-      return { ok: false, reason: "neutts_mini_error", error: errMsg };
-    }
-  }
+  let rawPcm = null;
+  let ttsSource = params.profile.label || "OFFLINE_SAPI_PTBR";
+  const pitchOverride = params.pitchOverride;
 
-  if (ttsMode === "chatterbox-turbo") {
-    try {
-      const cbRes = await callChatterboxTurboTts(config.chatterboxUrl, replyText, aiMeta, survivor, options);
-      rawPcm = cbRes.pcm;
-      ttsSource = `${profile.label} (ChatterboxTurbo:${cbRes.voice})`;
-      const customPitch = Number(aiMeta?.pitchFactor);
-      pitchOverride = Number.isFinite(customPitch) && customPitch >= 0.5 && customPitch <= 1.6 ? customPitch : 1.0;
-    } catch (cbErr) {
-      const errMsg = `Chatterbox Turbo indisponível/falhou: ${cbErr.message}`;
-      if (onLog) {
-        onLog("ERRO", errMsg);
-      }
-      // Modo estrito: quando Chatterbox Turbo esta selecionado, NAO cai silenciosamente para Kokoro/SAPI!
-      return { ok: false, reason: "chatterbox_error", error: errMsg };
-    }
-  }
-
-  if (!rawPcm && (ttsMode === "kokoro" || ttsMode === "auto")) {
-    try {
-      const kokoroText = kokoroSpeech(replyText, spokenText);
-      const kRes = await callKokoroTts(config.kokoroUrl, kokoroText, questContext, survivor, aiMeta, config.kokoroGpu);
-      rawPcm = kRes.pcm;
-      ttsSource = `${profile.label} (Kokoro:${kRes.voice})${kRes.device ? ` [${kRes.device}]` : ""}`;
-      const customPitch = Number(aiMeta?.pitchFactor);
-      pitchOverride = Number.isFinite(customPitch) && customPitch >= 0.5 && customPitch <= 1.6
-        ? customPitch
-        : (profile.kokoroPitch || profile.pitchFactor);
-    } catch (kErr) {
-      if (ttsMode === "kokoro") {
-        const error = `Kokoro-82M indisponível/falhou: ${kErr.message}`;
-        if (onLog) onLog("ERRO", error);
-        return { ok: false, reason: "kokoro_error", error };
-      }
-      if (onLog) {
-        onLog("VOZ", `Aviso Kokoro-82M: ${kErr.message.slice(0, 120)}`);
-      }
-    }
-  }
-
-  if (!rawPcm) {
-    ttsSource = "OFFLINE_SAPI_PTBR";
-    rawPcm = await audioIO.synthesizeSapiFallbackPcm(spokenText, profile.sapiRate ?? 1);
+  try {
+    const result = await selectedModel.synthesize({ ...params, signal: options.signal });
+    rawPcm = result.pcm;
+    ttsSource = selectedModel.formatSourceLabel({
+      profile: params.profile,
+      voice: result.voice,
+      device: result.device
+    });
+  } catch (cause) {
+    const error = `${selectedModel.shortLabel} indisponível/falhou: ${cause.message}`;
+    onLog?.("ERRO", error);
+    return { ok: false, reason: selectedModel.errorReason || `${selectedModel.id}_error`, error };
   }
 
   const volumeBoost = config?.voiceVolume ?? 1.5;

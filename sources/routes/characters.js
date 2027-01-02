@@ -354,9 +354,11 @@ module.exports = async function handleCharacterRoutes(req, res, url) {
           npcSocial: payload.npcSocial !== undefined
             ? payload.npcSocial
             : (existing?.npcSocial && typeof existing.npcSocial === "object" ? existing.npcSocial : {}),
-          kokoroVoice: payload.kokoroVoice !== undefined
-            ? payload.kokoroVoice
-            : (existing?.kokoroVoice || (gender === "female" ? "pf_dora" : "pm_alex")),
+          voice: payload.voice !== undefined
+            ? payload.voice
+            : (payload.kokoroVoice !== undefined
+              ? payload.kokoroVoice
+              : (existing?.voice || existing?.kokoroVoice || (gender === "female" ? "pf_dora" : "pm_alex"))),
           pitchFactor: payload.pitchFactor !== undefined ? payload.pitchFactor : existing?.pitchFactor,
           speed: payload.speed !== undefined ? payload.speed : existing?.speed,
           lang: payload.lang !== undefined ? payload.lang : existing?.lang,
@@ -433,7 +435,11 @@ module.exports = async function handleCharacterRoutes(req, res, url) {
           res.end(JSON.stringify({ ok: false, error: "Personagem não encontrado." }));
           return;
         }
-        if (payload.voice !== undefined) character.kokoroVoice = String(payload.voice || "pf_dora").trim().slice(0, 80);
+        if (payload.voice !== undefined) {
+          const nextVoice = String(payload.voice || "pf_dora").trim().slice(0, 80);
+          character.voice = nextVoice;
+          character.kokoroVoice = nextVoice;
+        }
         if (payload.lang !== undefined) character.lang = String(payload.lang || "pt-br").trim().toLowerCase().slice(0, 20);
         if (payload.pitch !== undefined) {
           const pitch = Number(payload.pitch);
@@ -853,11 +859,15 @@ module.exports = async function handleCharacterRoutes(req, res, url) {
         let ttsMs = 0;
         if (payload.speak !== false) {
           const tTtsStart = Date.now();
-          voiceRes = await speakElenaReply(config, aiRes.reply, ctx, addLog, {
-            kokoroVoice: character.kokoroVoice,
-            kokoroLang: character.lang || "pt-br",
+          const effectiveLang = String(config?.ttsLanguage || character.lang || "pt-br").toLowerCase();
+          voiceRes = await speakElenaReply(config, aiRes.reply, {
+            ...ctx,
+            selectedLanguage: effectiveLang.startsWith("en") ? "EN" : (effectiveLang.startsWith("es") ? "ES" : "PT")
+          }, addLog, {
+            voice: character.voice || character.kokoroVoice,
+            language: effectiveLang,
             pitchFactor: character.pitchFactor,
-            kokoroSpeed: character.speed || 1.0
+            speed: character.speed || 1.0
           }, character);
           ttsMs = Date.now() - tTtsStart;
           addLog("VOZ", `Síntese TTS (${character.fullname}): ${(ttsMs / 1000).toFixed(2)}s`);

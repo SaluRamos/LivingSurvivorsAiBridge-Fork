@@ -1,11 +1,22 @@
 (() => {
   const endpoints = [
     {
+      group: "http", file: "POST /api/voices/clone", title: "Salvar voz zero-shot permanente",
+      description: "Recebe uma amostra de áudio em WAV e salva permanentemente em resources/voices/<nome>.wav para motores com clonagem zero-shot (chatterbox-turbo, chatterbox-multilingual e zonos3-mini). Nomes duplicados são rejeitados com HTTP 409.",
+      fields: [
+        ["name", "string", "Nome único da voz (2 a 48 caracteres alfanuméricos, '-' ou '_')."],
+        ["audioBase64", "string", "Áudio WAV PCM codificado em base64 (até 15 MB)."],
+        ["provider", "string", "Opcional. Se informado, valida se o motor TTS suporta clonagem zero-shot."],
+        ["voice", "object", "Em HTTP 201, retorna { id, file, sizeBytes } da voz salva."]
+      ],
+      example: `{ "ok": true, "voice": { "id": "joao_silva", "file": "joao_silva.wav", "sizeBytes": 240044 } }`
+    },
+    {
       group: "http", file: "POST /api/test-voice", title: "Teste de voz TTS",
       description: "Sintetiza uma frase com o provedor TTS configurado. Por padrão, reproduz no servidor. Com browserPlayback true, retorna o WAV para reprodução no navegador, sem enfileirar a fala no servidor. Falhas de síntese retornam HTTP 503.",
       fields: [
-        ["text, lang, mode", "string", "Frase opcional, idioma (padrão pt-br) e modo FACE_TO_FACE ou RADIO (padrão RADIO)."],
-        ["voice, preset, pitch, speed", "mixed", "Parâmetros opcionais de voz, perfil e prosódia."],
+        ["text, lang, mode", "string", "Frase opcional, idioma (padrão ttsLanguage configurado, ex: pt-br) e modo FACE_TO_FACE ou RADIO (padrão RADIO)."],
+        ["voice, preset, pitch, speed", "mixed", "Parâmetros opcionais de voz do modelo selecionado, perfil e prosódia."],
         ["browserPlayback", "boolean", "Opcional, padrão false. Quando true, inclui audioBase64 no retorno."],
         ["stream", "boolean", "Opcional, padrão false. Quando true, retorna application/x-ndjson para reprodução pelo cliente. O Bridge não reproduz o áudio desse teste no servidor."],
         ["type, pcm, mode", "string", "Eventos separados por nova linha: audio com PCM16 mono 24 kHz em base64, done com totais, ou error. mode indica native (Kokoro ou NeuTTS Mini), segmented (SAPI, Chatterbox Turbo, Chatterbox Multilingual V3 e ZONOS3-Mini, por frases), ou buffered (Auto e rádio)."],
@@ -91,13 +102,36 @@
         ["answer, elapsedMs, model", "string | number", "Resposta, duração em milissegundos e modelo, retornados por test."],
         ["error", "string", "Falhas retornam ok false e error. HTTP 400 para entrada inválida, 413 para corpo excessivo, 409 para teste simultâneo e 503 para falha do modelo."]
       ],
-      example: `{ "ok": true, "answer": "Uma sala iluminada.", "elapsedMs": 1250, "model": "Dive-Vision 0.8B Q4_K_M" }`
+      example: `{
+  "ok": true,
+  "answer": "Uma sala iluminada.",
+  "elapsedMs": 1250,
+  "model": "Dive-Vision 0.8B Q4_K_M"
+}`
+    },
+    {
+      group: "http", file: "GET /api/llm/provider-models · POST /api/llm/provider-models", title: "Modelos disponíveis de Groq e OpenAI",
+      description: "Lista modelos de chat compatíveis para os seletores de Groq e OpenAI. Quando há chave configurada (ou enviada em POST), consulta /v1/models ao vivo filtrando modelos de áudio/embeddings; sem chave ou em falha de rede, retorna o catálogo padrão em fallback.",
+      fields: [
+        ["provider, scope, apiKey", "string", "Provedor (groq ou openai), escopo (conversation ou character) e chave opcional em POST para pré-carregar modelos antes de salvar."],
+        ["source", "string", "live quando obtido da API do provedor ou fallback para o catálogo padrão."],
+        ["models, defaultModel", "array | string", "Lista de objetos { id, label } e identificador padrão sugerido."]
+      ],
+      example: `{
+  "ok": true,
+  "provider": "groq",
+  "scope": "conversation",
+  "source": "live",
+  "defaultModel": "llama-3.3-70b-versatile",
+  "models": [{ "id": "llama-3.3-70b-versatile", "label": "llama-3.3-70b-versatile" }]
+}`
     },
     {
       group: "http", file: "GET /api/config · POST /api/config", title: "Configuração de IA, voz e parâmetros",
       description: "A interface local lê a configuração mascarada e envia alterações de provedores, modelos, parâmetros e dispositivos locais. As opções com prefixo character pertencem à geração de personagens. Chaves são mascaradas nas respostas e valores vazios ou mascarados em POST preservam o segredo salvo. Para apagar uma chave de personagem, envie clear_characterGeminiKey, clear_characterGroqKey ou clear_characterOpenaiKey como true.",
       fields: [
         ["provider", "string", "Provedor de conversa: gemini, groq, ollama, lmstudio ou openai."],
+        ["geminiModel, groqModel, openaiModel", "string", "Modelos configurados para o provedor de conversa."],
         ["characterProvider", "string", "Provedor da geração: same, gemini, groq, ollama, lmstudio ou openai."],
         ["characterLlmConfigInitialized", "boolean", "Indica que as opções separadas de geração foram salvas. Configurações legadas são copiadas para esse escopo ao salvar um provedor de personagem separado pela primeira vez."],
         ["characterGeminiKey, characterGroqKey, characterOpenaiKey", "string", "Credenciais exclusivas para geração de personagens. Valores de resposta vêm mascarados."],
@@ -108,7 +142,7 @@
         ["characterLlmMaxTokens", "integer", "Limite de geração de personagens, entre 128 e 32768."],
         ["characterLlmTemperature", "number", "Temperatura de geração de personagens, entre 0 e 2."],
         ["characterLlmTimeoutSec", "integer", "Timeout da geração de personagens, entre 5 e 600 segundos."],
-        ["sttProvider", "string", "Provedor STT configurado: local, gemini, groq, openai ou cohere."],
+        ["sttProvider", "string", "Provedor STT configurado: local, gemini, groq ou cohere."],
         ["sttLocalUrl", "string", "Endpoint OpenAI-compatível usado pelo Whisper STT local."],
         ["sttGpu", "string", "Dispositivo configurado para Whisper STT local."],
         ["cohereSttGpu", "string", "Dispositivo para Cohere Transcribe 2 Nano local: auto, cpu, cuda ou cuda:N. Alterar com Cohere ativo reinicia o servidor local."],
@@ -116,6 +150,8 @@
         ["chatterboxMultilingualGpu, chatterboxMultilingualUrl", "string", "Dispositivo do Chatterbox Multilingual V3 (auto, cpu ou cuda:N) e URL local (por padrão http://127.0.0.1:8884)."],
         ["zonos3MiniGpu, zonos3MiniUrl", "string", "Dispositivo do Zyphra ZONOS3-Mini (auto, cpu ou cuda:N) e URL local (por padrão http://127.0.0.1:8885)."],
         ["sttVoiceIsolation", "string", "Supressão de ruído antes do STT: standard ou off."],
+        ["ttsProvider", "string", "Motor TTS ativo: kokoro, chatterbox-turbo, chatterbox-multilingual, neutts-mini, zonos3-mini ou sapi. Deve suportar ttsLanguage."],
+        ["ttsLanguage", "string", "Idioma preferido do enum oficial (ex: pt-br, en-us, en-gb, es, fr, de, it, ja, ko, zh) usado para gerar todas as vozes TTS."],
         ["geminiKey, groqKey, openaiKey, llmMaxTokens, llmTemperature, llmTimeoutSec", "mixed", "Configurações de conversa. Chaves são mascaradas nas respostas. Outros campos descrevem os valores e limites equivalentes para conversa."]
       ],
       example: `{

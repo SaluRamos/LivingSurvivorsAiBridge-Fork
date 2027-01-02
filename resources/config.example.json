@@ -16,6 +16,8 @@
   "sttLocalModel": "small",
   "sttGpu": "auto",
   "cohereSttGpu": "auto",
+  "ttsProvider": "kokoro",
+  "ttsLanguage": "pt-br",
   "chatterboxMultilingualGpu": "auto",
   "chatterboxMultilingualUrl": "http://127.0.0.1:8884",
   "zonos3MiniGpu": "auto",

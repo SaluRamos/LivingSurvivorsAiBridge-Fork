@@ -65,24 +65,34 @@ function randInt(min, max) {
   return min + Math.floor(Math.random() * (max - min + 1));
 }
 
-function pickRandomVoiceFor(gender, age) {
-  let kokoroVoice = "pm_alex";
+const { getTtsModelInfo } = require("./tts-models");
+
+function pickRandomVoiceFor(gender, age, ttsProvider = "kokoro", ttsLanguage = "pt-br") {
+  const providerId = String(ttsProvider || "kokoro").toLowerCase();
+  let voice = "pm_alex";
   let pitchFactor = 1.0;
   if (age <= 12) {
-    kokoroVoice = "pf_dora";
+    voice = "pf_dora";
     pitchFactor = 1.16 + Math.random() * 0.10;
   } else if (gender === "female") {
-    kokoroVoice = "pf_dora";
+    voice = "pf_dora";
     pitchFactor = 0.94 + Math.random() * 0.12;
   } else if (age >= 45) {
-    kokoroVoice = "pm_santa";
+    voice = "pm_santa";
     pitchFactor = 0.88 + Math.random() * 0.10;
   } else {
-    kokoroVoice = Math.random() < 0.25 ? "pm_santa" : "pm_alex";
+    voice = Math.random() < 0.25 ? "pm_santa" : "pm_alex";
     pitchFactor = 0.94 + Math.random() * 0.12;
   }
+  if (providerId && providerId !== "kokoro" && providerId !== "auto") {
+    const model = getTtsModelInfo(providerId);
+    if (model && model.id === providerId) {
+      voice = model.getDefaultVoice({ language: ttsLanguage || "pt-br", gender });
+    }
+  }
   return {
-    kokoroVoice,
+    voice,
+    kokoroVoice: voice,
     pitchFactor: Math.round(pitchFactor * 100) / 100
   };
 }
@@ -326,8 +336,8 @@ async function generateRandomCharacter(config, options = {}) {
   ).trim();
 
   const voicePick = (gender !== fallbackGender || age !== fallbackAge)
-    ? pickRandomVoiceFor(gender, age)
-    : { kokoroVoice: fallbackVoice, pitchFactor: fallbackPitch };
+    ? pickRandomVoiceFor(gender, age, config?.ttsProvider, config?.ttsLanguage)
+    : pickRandomVoiceFor(fallbackGender, fallbackAge, config?.ttsProvider, config?.ttsLanguage);
 
   const validPeerIds = new Set(otherPeers.map(p => p.id));
   const relationships = Array.isArray(parsed.relationships)
@@ -380,6 +390,7 @@ async function generateRandomCharacter(config, options = {}) {
       buildingType: residence.type || "Residential"
     },
     relationships,
+    voice: voicePick.voice || voicePick.kokoroVoice,
     kokoroVoice: voicePick.kokoroVoice,
     pitchFactor: Math.round(voicePick.pitchFactor * 100) / 100,
     greeting: String(parsed.greeting || "").trim(),

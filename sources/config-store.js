@@ -7,6 +7,7 @@ const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
 const { normalizeUuid } = require("./domain/Character");
+const { normalizeTtsLanguage } = require("./domain/tts-languages");
 
 const ROOT_DIR = path.join(__dirname, "..");
 const RESOURCES_DIR = path.join(ROOT_DIR, "resources");
@@ -29,7 +30,9 @@ let config = {
   cohereSttGpu: "auto",
   sttVoiceIsolation: "standard",
   groqKey: "",
+  groqModel: "llama-3.3-70b-versatile",
   openaiKey: "",
+  openaiModel: "gpt-4o-mini",
   ollamaUrl: "http://127.0.0.1:11434",
   ollamaModel: "llama3:latest",
   lmstudioUrl: "http://127.0.0.1:1234",
@@ -44,6 +47,7 @@ let config = {
   chatterboxMultilingualGpu: "auto",
   zonos3MiniGpu: "auto",
   ttsProvider: "kokoro",
+  ttsLanguage: "pt-br",
   kokoroUrl: "http://127.0.0.1:8880",
   chatterboxUrl: "http://127.0.0.1:8881",
   chatterboxMultilingualUrl: "http://127.0.0.1:8884",
@@ -630,6 +634,7 @@ function loadConfig() {
       if (["qwen3-tts", "gemini"].includes(String(config.ttsProvider || "").toLowerCase())) {
         config.ttsProvider = "kokoro";
       }
+      config.ttsLanguage = normalizeTtsLanguage(config.ttsLanguage || "pt-br");
     } catch (e) {
       console.error("[Erro] Falha ao ler config.json:", e.message);
     }

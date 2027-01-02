@@ -2,8 +2,11 @@ let currentProvider = "gemini";
     let currentCharacterProvider = "same";
     let currentTtsProvider = "kokoro";
     let savedTtsProvider = "kokoro";
+    let currentTtsLanguage = "pt-br";
+    let savedTtsLanguage = "pt-br";
     let ttsTestInProgress = false;
     let ttsModelsCatalog = [];
+    let ttsLanguagesCatalog = [];
     let savedSttProvider = "local";
     let savedSttLocalUrl = "http://127.0.0.1:8000/v1/audio/transcriptions";
     let savedSttVoiceIsolation = "standard";
@@ -28,20 +31,307 @@ let currentProvider = "gemini";
       noiseReductionDb: {}
     };
 
-    async function loadTtsModels(selectedId) {
+    function normalizeClientTtsLang(code) {
+      const raw = String(code || "pt-br").trim().toLowerCase().replace(/_/g, "-");
+      if (raw === "pt" || raw === "pt-pt") return "pt-br";
+      if (raw === "en") return "en-us";
+      return raw || "pt-br";
+    }
+
+    function isModelSupportingLanguage(model, languageCode) {
+      const target = normalizeClientTtsLang(languageCode);
+      const langs = Array.isArray(model?.languages) ? model.languages : [];
+      return langs.some(lang => normalizeClientTtsLang(lang) === target);
+    }
+
+    function getTtsLanguageLabel(code) {
+      const norm = normalizeClientTtsLang(code);
+      const found = ttsLanguagesCatalog.find(entry => entry.code === norm);
+      return found ? `${found.label} [${found.shortLabel}]` : norm.toUpperCase();
+    }
+
+    function renderTtsLanguageOptions(selectedLang) {
+      const sel = document.getElementById('ttsLanguageSelect');
+      if (!sel || ttsLanguagesCatalog.length === 0) return;
+      sel.innerHTML = '';
+      for (const entry of ttsLanguagesCatalog) {
+        const opt = document.createElement('option');
+        opt.value = entry.code;
+        opt.textContent = `${entry.label} [${entry.shortLabel}]`;
+        sel.appendChild(opt);
+      }
+      const normalized = normalizeClientTtsLang(selectedLang);
+      sel.value = ttsLanguagesCatalog.some(entry => entry.code === normalized)
+        ? normalized
+        : (ttsLanguagesCatalog[0]?.code || 'pt-br');
+      currentTtsLanguage = sel.value;
+    }
+
+    function renderTtsProviderOptions(preferredProvider) {
+      const sel = document.getElementById('ttsProviderSelect');
+      if (!sel || ttsModelsCatalog.length === 0) return;
+      const langShort = (ttsLanguagesCatalog.find(entry => entry.code === currentTtsLanguage)?.shortLabel)
+        || currentTtsLanguage.toUpperCase();
+
+      sel.innerHTML = '';
+      let blockedCount = 0;
+      let firstCompatible = null;
+      for (const m of ttsModelsCatalog) {
+        const compatible = isModelSupportingLanguage(m, currentTtsLanguage);
+        if (compatible && !firstCompatible) firstCompatible = m.id;
+        if (!compatible) blockedCount++;
+        const opt = document.createElement('option');
+        opt.value = m.id;
+        opt.disabled = !compatible;
+        const baseText = m.supportsZeroShotCloning ? `${m.label} · Zero-Shot` : m.label;
+        opt.textContent = compatible ? baseText : `${baseText} — bloqueado: não suporta ${langShort}`;
+        sel.appendChild(opt);
+      }
+
+      const desired = String(preferredProvider || currentTtsProvider || 'kokoro').toLowerCase();
+      const desiredModel = ttsModelsCatalog.find(m => m.id === desired);
+      const desiredCompatible = desiredModel && isModelSupportingLanguage(desiredModel, currentTtsLanguage);
+      const resolvedId = desiredCompatible ? desired : (firstCompatible || desired);
+
+      const noteEl = document.getElementById('ttsLanguageCompatibilityNote');
+      if (noteEl) {
+        if (!desiredCompatible && desiredModel) {
+          noteEl.textContent = `${getSelectedTtsShortName(desiredModel.id)} foi bloqueado por não suportar ${langShort}; selecionado automaticamente ${getSelectedTtsShortName(resolvedId)}.`;
+          noteEl.style.color = '#fbbf24';
+        } else if (blockedCount > 0) {
+          noteEl.textContent = `${blockedCount} motor(es) bloqueado(s) por não suportarem ${langShort}.`;
+          noteEl.style.color = '#94a3b8';
+        } else {
+          noteEl.textContent = `Todos os motores suportam ${langShort}.`;
+          noteEl.style.color = '#94a3b8';
+        }
+      }
+
+      selectTtsProvider(resolvedId);
+    }
+
+    function onTtsLanguageChange(langCode) {
+      currentTtsLanguage = normalizeClientTtsLang(langCode);
+      renderTtsProviderOptions(currentTtsProvider);
+    }
+
+    async function loadTtsModels(selectedId, selectedLanguage) {
       try {
         const res = await fetch('/api/tts/models');
         const data = await res.json();
         if (!data.ok || !Array.isArray(data.models)) return;
         ttsModelsCatalog = data.models;
-        const sel = document.getElementById('ttsProviderSelect');
-        if (sel) {
-          sel.innerHTML = ttsModelsCatalog.map(m =>
-            '<option value="' + m.id + '">' + escHtml(m.label) + '</option>'
-          ).join('');
-        }
-        selectTtsProvider(selectedId || data.active || 'kokoro');
+        ttsLanguagesCatalog = Array.isArray(data.languages) ? data.languages : [];
+        renderTtsLanguageOptions(selectedLanguage || data.activeLanguage || 'pt-br');
+        renderTtsProviderOptions(selectedId || data.active || 'kokoro');
       } catch (e) {}
+    }
+
+    function formatTtsVoiceTestLabel(voiceId, providerId) {
+      const p = String(providerId || '').toLowerCase();
+      if (p === 'neutts-mini') {
+        const map = {
+          beatriz: 'beatriz (PT-BR Fem)', rafael: 'rafael (PT-BR Masc)',
+          amelia: 'amelia (EN Fem)', oscar: 'oscar (EN Masc)'
+        };
+        if (map[voiceId]) return map[voiceId];
+      }
+      const prefixMap = {
+        pf: 'PT-BR Fem', pm: 'PT-BR Masc', af: 'EN-US Fem', am: 'EN-US Masc',
+        bf: 'EN-UK Fem', bm: 'EN-UK Masc', ef: 'ES Fem', em: 'ES Masc',
+        ff: 'FR Fem', hf: 'HI Fem', hm: 'HI Masc', if: 'IT Fem', im: 'IT Masc',
+        jf: 'JA Fem', jm: 'JA Masc', zf: 'ZH Fem', zm: 'ZH Masc'
+      };
+      const pref = String(voiceId || '').slice(0, 2);
+      return prefixMap[pref] ? `${voiceId} (${prefixMap[pref]})` : String(voiceId || '');
+    }
+
+    async function loadTtsTestVoices(preferredVoice = null) {
+      const sel = document.getElementById('ttsTestVoiceSelect');
+      const langBadge = document.getElementById('ttsTestActiveLangLabel');
+      if (langBadge) {
+        langBadge.textContent = getTtsLanguageLabel(savedTtsLanguage);
+      }
+      updateZeroShotPanelVisibility();
+      if (!sel || !configLoaded) return;
+      const prev = preferredVoice || sel.value;
+      try {
+        const res = await fetch('/api/voices?provider=' + encodeURIComponent(savedTtsProvider));
+        const data = await res.json();
+        if (!data.ok || !Array.isArray(data.voices)) return;
+        updateZeroShotPanelVisibility(data.supportsZeroShotCloning);
+        sel.innerHTML = '';
+        for (const v of data.voices) {
+          const opt = document.createElement('option');
+          opt.value = v;
+          opt.textContent = formatTtsVoiceTestLabel(v, savedTtsProvider);
+          sel.appendChild(opt);
+        }
+        const preferredDefault = data.presets?.[0]?.voice || data.voices[0] || '';
+        sel.value = (prev && data.voices.includes(prev)) ? prev : preferredDefault;
+      } catch (e) {}
+    }
+
+    function updateZeroShotPanelVisibility(explicitSupport) {
+      const panel = document.getElementById('ttsZeroShotPanel');
+      if (!panel) return;
+      const modelInfo = ttsModelsCatalog.find(model => model.id === savedTtsProvider);
+      const supported = typeof explicitSupport === 'boolean'
+        ? explicitSupport
+        : Boolean(modelInfo?.supportsZeroShotCloning);
+      panel.style.display = supported ? 'flex' : 'none';
+    }
+
+    function setZeroShotCloneProgress(percent, label) {
+      const wrap = document.getElementById('ttsCloneProgressWrap');
+      const fill = document.getElementById('ttsCloneProgressFill');
+      const text = document.getElementById('ttsCloneProgressText');
+      if (wrap) wrap.hidden = false;
+      const pct = Math.max(0, Math.min(100, Math.round(Number(percent) || 0)));
+      if (fill) fill.style.width = pct + '%';
+      if (text) text.textContent = label ? `${pct}% · ${label}` : `${pct}%`;
+    }
+
+    function setZeroShotCloneStatus(message, isError = false, isSuccess = false) {
+      const el = document.getElementById('ttsCloneStatus');
+      if (!el) return;
+      el.textContent = message || '';
+      el.style.color = isError ? '#fca5a5' : (isSuccess ? '#86efac' : '#94a3b8');
+    }
+
+    function encodeMonoPcmWav24k(samples) {
+      const sampleRate = 24000;
+      const dataBytes = samples.length * 2;
+      const buffer = new ArrayBuffer(44 + dataBytes);
+      const view = new DataView(buffer);
+      const writeAscii = (offset, str) => {
+        for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i));
+      };
+      writeAscii(0, 'RIFF');
+      view.setUint32(4, 36 + dataBytes, true);
+      writeAscii(8, 'WAVEfmt ');
+      view.setUint32(16, 16, true);
+      view.setUint16(20, 1, true);
+      view.setUint16(22, 1, true);
+      view.setUint32(24, sampleRate, true);
+      view.setUint32(28, sampleRate * 2, true);
+      view.setUint16(32, 2, true);
+      view.setUint16(34, 16, true);
+      writeAscii(36, 'data');
+      view.setUint32(40, dataBytes, true);
+      let offset = 44;
+      for (let i = 0; i < samples.length; i++) {
+        const s = Math.max(-1, Math.min(1, samples[i]));
+        view.setInt16(offset, s < 0 ? s * 32768 : s * 32767, true);
+        offset += 2;
+      }
+      return new Uint8Array(buffer);
+    }
+
+    function bytesToBase64(bytes) {
+      let binary = '';
+      const chunk = 0x8000;
+      for (let i = 0; i < bytes.length; i += chunk) {
+        binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+      }
+      return btoa(binary);
+    }
+
+    async function convertAudioFileToWavBase64(file) {
+      setZeroShotCloneProgress(15, 'Lendo arquivo...');
+      const arrayBuf = await file.arrayBuffer();
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) {
+        if (!file.name.toLowerCase().endsWith('.wav')) {
+          throw new Error('Navegador sem suporte a conversão Web Audio; envie um arquivo .wav.');
+        }
+        return bytesToBase64(new Uint8Array(arrayBuf));
+      }
+      setZeroShotCloneProgress(40, 'Decodificando áudio...');
+      const ctx = new AudioCtx();
+      try {
+        const decoded = await ctx.decodeAudioData(arrayBuf.slice(0));
+        const targetRate = 24000;
+        const length = Math.max(1, Math.ceil(decoded.duration * targetRate));
+        setZeroShotCloneProgress(62, 'Convertendo para 24 kHz mono...');
+        const offline = new OfflineAudioContext(1, length, targetRate);
+        const mono = offline.createBuffer(1, decoded.length, decoded.sampleRate);
+        const outCh = mono.getChannelData(0);
+        const channels = decoded.numberOfChannels || 1;
+        for (let c = 0; c < channels; c++) {
+          const chData = decoded.getChannelData(c);
+          for (let i = 0; i < decoded.length; i++) {
+            outCh[i] += chData[i] / channels;
+          }
+        }
+        const src = offline.createBufferSource();
+        src.buffer = mono;
+        src.connect(offline.destination);
+        src.start(0);
+        const rendered = await offline.startRendering();
+        const wavBytes = encodeMonoPcmWav24k(rendered.getChannelData(0));
+        return bytesToBase64(wavBytes);
+      } finally {
+        await ctx.close().catch(() => {});
+      }
+    }
+
+    async function createZeroShotVoice() {
+      const nameInput = document.getElementById('ttsCloneVoiceName');
+      const fileInput = document.getElementById('ttsCloneVoiceFile');
+      const saveBtn = document.getElementById('ttsCloneSaveBtn');
+      const wrap = document.getElementById('ttsCloneProgressWrap');
+      const rawName = nameInput?.value.trim() || '';
+      const file = fileInput?.files?.[0];
+
+      if (!rawName) {
+        setZeroShotCloneStatus('Informe um nome único para a nova voz.', true);
+        return;
+      }
+      if (!file) {
+        setZeroShotCloneStatus('Selecione um arquivo de áudio para clonar a voz.', true);
+        return;
+      }
+
+      const normalizedCheck = rawName.replace(/\s+/g, '_').toLowerCase();
+      const existingOpts = Array.from(document.getElementById('ttsTestVoiceSelect')?.options || []);
+      if (existingOpts.some(opt => String(opt.value || '').toLowerCase() === normalizedCheck)) {
+        setZeroShotCloneStatus(`Já existe uma voz chamada "${rawName}". Escolha outro nome.`, true);
+        return;
+      }
+
+      if (saveBtn) saveBtn.disabled = true;
+      setZeroShotCloneStatus('Preparando áudio de referência...', false);
+      try {
+        const audioBase64 = await convertAudioFileToWavBase64(file);
+        setZeroShotCloneProgress(82, 'Salvando no Bridge...');
+        const res = await fetch('/api/voices/clone', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            name: rawName,
+            provider: savedTtsProvider,
+            audioBase64
+          })
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          throw new Error(data.error || `HTTP ${res.status}`);
+        }
+        setZeroShotCloneProgress(95, 'Atualizando vozes...');
+        const createdId = data.voice?.id || rawName;
+        await loadTtsTestVoices(createdId);
+        if (window.NpcStudio?.refreshVoices) void window.NpcStudio.refreshVoices(savedTtsProvider);
+        setZeroShotCloneProgress(100, 'Voz salva!');
+        setZeroShotCloneStatus(`Voz "${createdId}" salva permanentemente e selecionada. Clique em Falar abaixo para testar!`, false, true);
+        if (nameInput) nameInput.value = '';
+        if (fileInput) fileInput.value = '';
+      } catch (err) {
+        if (wrap) wrap.hidden = true;
+        setZeroShotCloneStatus(err.message || 'Falha ao salvar a voz.', true);
+      } finally {
+        if (saveBtn) saveBtn.disabled = false;
+      }
     }
 
     function getSelectedTtsShortName(id) {
@@ -64,6 +354,7 @@ let currentProvider = "gemini";
 
     function updateTtsTestEngineLabel() {
       const engineEl = document.getElementById('ttsTestActiveEngineLabel');
+      updateZeroShotPanelVisibility();
       if (!engineEl) return;
       if (!configLoaded) {
         engineEl.textContent = 'Carregando o modelo TTS salvo nas Configurações...';
@@ -77,8 +368,13 @@ let currentProvider = "gemini";
     }
 
     let ttsSamplePlayback = null;
+    let ttsPendingRequestAbort = null;
 
     function discardTtsSamplePlayback() {
+      if (ttsPendingRequestAbort) {
+        try { ttsPendingRequestAbort.abort(); } catch (e) {}
+        ttsPendingRequestAbort = null;
+      }
       const current = ttsSamplePlayback;
       if (!current) return;
       ttsSamplePlayback = null;
@@ -89,7 +385,24 @@ let currentProvider = "gemini";
         current.audio.removeAttribute('src');
         current.audio.load();
       }
-      current.button.textContent = 'Falar esta frase';
+      current.button.textContent = 'Falar';
+    }
+
+    function resetTtsSample(sampleIndex) {
+      const card = document.querySelector('[data-tts-sample="' + Number(sampleIndex) + '"]');
+      const activeButton = card?.querySelector('[data-tts-test-button]');
+      const statusEl = card?.querySelector('[data-tts-status]');
+      if (ttsSamplePlayback?.sampleIndex === sampleIndex || ttsTestInProgress) {
+        discardTtsSamplePlayback();
+      }
+      if (activeButton) {
+        activeButton.disabled = false;
+        activeButton.textContent = 'Falar';
+      }
+      if (statusEl) {
+        statusEl.textContent = '';
+        statusEl.style.color = '';
+      }
     }
 
     async function playTtsSampleStream(response, current, statusEl, requestedAt) {
@@ -216,12 +529,24 @@ let currentProvider = "gemini";
           };
           context.resume().catch(() => {});
         }
+        const requestAbort = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        ttsPendingRequestAbort = requestAbort;
+        const selectedTestVoice = document.getElementById?.('ttsTestVoiceSelect')?.value || '';
+        const selectedTestLang = (typeof savedTtsLanguage !== 'undefined' && savedTtsLanguage) ? savedTtsLanguage : 'pt-br';
         const response = await fetch('/api/test-voice', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ text: phraseEl.textContent.trim(), lang: 'pt-br', mode: 'FACE_TO_FACE', browserPlayback: true, stream: Boolean(streamed) }),
-          signal: streamed?.abort.signal
+          body: JSON.stringify({
+            text: phraseEl.textContent.trim(),
+            lang: selectedTestLang,
+            ...(selectedTestVoice ? { voice: selectedTestVoice } : {}),
+            mode: 'FACE_TO_FACE',
+            browserPlayback: true,
+            stream: Boolean(streamed)
+          }),
+          signal: streamed?.abort.signal || requestAbort?.signal
         });
+        if (ttsPendingRequestAbort === requestAbort) ttsPendingRequestAbort = null;
         if (streamed && response.ok && response.headers.get('content-type')?.includes('application/x-ndjson')) {
           ttsSamplePlayback = streamed;
           await playTtsSampleStream(response, streamed, statusEl, requestedAt);
@@ -262,12 +587,15 @@ let currentProvider = "gemini";
       } catch (error) {
         if (streamed && ttsSamplePlayback === streamed) discardTtsSamplePlayback();
         else streamed?.dispose();
-        statusEl.textContent = 'Erro no teste TTS: ' + error.message;
-        statusEl.style.color = '#fca5a5';
+        if (error?.name !== 'AbortError') {
+          statusEl.textContent = 'Erro no teste TTS: ' + error.message;
+          statusEl.style.color = '#fca5a5';
+        }
       } finally {
+        ttsPendingRequestAbort = null;
         ttsTestInProgress = false;
         for (const button of buttons) button.disabled = false;
-        if (activeButton && ttsSamplePlayback?.sampleIndex !== sampleIndex) activeButton.textContent = 'Falar esta frase';
+        if (activeButton && ttsSamplePlayback?.sampleIndex !== sampleIndex) activeButton.textContent = 'Falar';
       }
     }
 
@@ -292,9 +620,11 @@ let currentProvider = "gemini";
       if (tagsBox) {
         if (info) {
           const tagsHtml = (info.tags && info.tags.length > 0)
-            ? info.tags.map(t => '<code style="color:#6ee7b7; background:rgba(16,185,129,0.12); padding:1px 5px; border-radius:4px;">' + escHtml(t.tag) + '</code> ' + escHtml(t.description)).join(' &bull; ')
-            : 'Nenhuma tag especial suportada neste motor.';
-          tagsBox.innerHTML = '<strong>Tags para a LLM (' + escHtml(info.id) + '):</strong> ' + tagsHtml;
+            ? '<div class="tts-tag-list">' + info.tags.map(t =>
+                '<div class="tts-tag-item"><code class="tts-tag-code">' + escHtml(t.tag) + '</code><span>' + escHtml(t.description) + '</span></div>'
+              ).join('') + '</div>'
+            : '<div class="tts-tag-empty">Nenhuma tag especial suportada neste motor.</div>';
+          tagsBox.innerHTML = '<strong>Tags para a LLM (' + escHtml(info.id) + '):</strong>' + tagsHtml;
         } else {
           tagsBox.textContent = '';
         }
@@ -381,8 +711,8 @@ let currentProvider = "gemini";
     }
 
     function switchTab(tab) {
-      const activeTab = ['settings', 'npc-studio', 'stt', 'tts-test', 'vision-test', 'animation-viewer', 'api-docs'].includes(tab) ? tab : 'console';
-      if (activeTab !== 'stt' && sttAudioPreviewState.recording) {
+      const activeTab = ['settings', 'npc-studio', 'stt', 'noise-test', 'tts-test', 'vision-test', 'animation-viewer', 'api-docs'].includes(tab) ? tab : 'console';
+      if (activeTab !== 'noise-test' && sttAudioPreviewState.recording) {
         void stopSttAudioPreviewRecording();
       }
       document.getElementById('tabSettings').style.display = activeTab === 'settings' ? 'flex' : 'none';
@@ -390,6 +720,8 @@ let currentProvider = "gemini";
       const npcStudioEl = document.getElementById('tabNpcStudio');
       if (npcStudioEl) npcStudioEl.style.display = activeTab === 'npc-studio' ? 'flex' : 'none';
       document.getElementById('tabStt').style.display = activeTab === 'stt' ? 'flex' : 'none';
+      const noiseTestEl = document.getElementById('tabNoiseTest');
+      if (noiseTestEl) noiseTestEl.style.display = activeTab === 'noise-test' ? 'flex' : 'none';
       document.getElementById('tabTtsTest').style.display = activeTab === 'tts-test' ? 'flex' : 'none';
       document.getElementById('tabVisionTest').style.display = activeTab === 'vision-test' ? 'flex' : 'none';
       document.getElementById('tabAnimationViewer').style.display = activeTab === 'animation-viewer' ? 'flex' : 'none';
@@ -399,6 +731,8 @@ let currentProvider = "gemini";
       const npcStudioBtn = document.getElementById('tabBtnNpcStudio');
       if (npcStudioBtn) npcStudioBtn.className = 'btn ' + (activeTab === 'npc-studio' ? 'btn-primary' : 'btn-secondary');
       document.getElementById('tabBtnStt').className = 'btn ' + (activeTab === 'stt' ? 'btn-primary' : 'btn-secondary');
+      const noiseTestBtn = document.getElementById('tabBtnNoiseTest');
+      if (noiseTestBtn) noiseTestBtn.className = 'btn ' + (activeTab === 'noise-test' ? 'btn-primary' : 'btn-secondary');
       document.getElementById('tabBtnTtsTest').className = 'btn ' + (activeTab === 'tts-test' ? 'btn-primary' : 'btn-secondary');
       document.getElementById('tabBtnVisionTest').className = 'btn ' + (activeTab === 'vision-test' ? 'btn-primary' : 'btn-secondary');
       document.getElementById('tabBtnAnimationViewer').className = 'btn ' + (activeTab === 'animation-viewer' ? 'btn-primary' : 'btn-secondary');
@@ -416,6 +750,7 @@ let currentProvider = "gemini";
         window.VisionTest?.open();
       } else if (activeTab === 'tts-test') {
         updateTtsTestEngineLabel();
+        void loadTtsTestVoices();
       } else if (activeTab === 'animation-viewer') {
         window.PzAnimationViewer?.open();
       } else if (activeTab === 'api-docs') {
@@ -504,9 +839,8 @@ let currentProvider = "gemini";
       const p = String(provider || 'local').toLowerCase();
       if (p === 'gemini') return 'Google Gemini (nuvem)';
       if (p === 'groq') return 'Groq Whisper Large v3 Turbo (nuvem)';
-      if (p === 'openai') return 'OpenAI Whisper (nuvem)';
       if (p === 'cohere') return 'Cohere Transcribe 2 Nano (local)';
-      return 'Local — Whisper (' + (localUrl || 'http://127.0.0.1:8000/v1/audio/transcriptions') + ')';
+      return 'Whisper - Local (' + (localUrl || 'http://127.0.0.1:8000/v1/audio/transcriptions') + ')';
     }
 
     function getVoiceIsolationLabel(mode) {
@@ -553,7 +887,6 @@ let currentProvider = "gemini";
         'local-whisper': 'local',
         'gemini-stt': 'gemini',
         'groq-whisper-large-v3-turbo': 'groq',
-        'openai-whisper-1': 'openai',
         'cohere-transcribe-2.0-nano-local': 'cohere'
       };
       const actualProvider = actualProviderById[provider];
@@ -621,7 +954,7 @@ let currentProvider = "gemini";
       const ready = Boolean(sttAudioPreviewState.rawWavBlob);
       if (recordButton) {
         recordButton.disabled = sttAudioPreviewState.busy;
-        recordButton.className = sttAudioPreviewState.recording ? 'btn btn-danger-active' : 'btn btn-secondary';
+        recordButton.className = sttAudioPreviewState.recording ? 'btn btn-danger-active' : 'btn btn-primary';
         recordButton.textContent = sttAudioPreviewState.recording ? 'Parar gravação' : 'Gravar áudio de teste';
       }
       if (playback) playback.style.display = ready ? 'flex' : 'none';
@@ -758,7 +1091,7 @@ let currentProvider = "gemini";
       sttAudioPreviewState.rawWavBlob = new Blob([wavBytes], { type: 'audio/wav' });
       sttAudioPreviewState.chunks = [];
       updateSttAudioPreviewUi();
-      setSttAudioPreviewStatus('Áudio pronto. Escolha um dos três modos para ouvir a mesma gravação.');
+      setSttAudioPreviewStatus('Áudio pronto. Escolha um modo abaixo para ouvir e comparar.');
     }
 
     async function playSttAudioPreview(mode) {
@@ -1411,10 +1744,19 @@ let currentProvider = "gemini";
         const group = document.getElementById(elementId);
         if (group) group.style.display = conversationSharedProviders.has(provider) ? 'block' : 'none';
       }
-      const geminiModel = document.getElementById('groupGeminiModel');
-      if (geminiModel) geminiModel.style.display = currentProvider === 'gemini' ? 'block' : 'none';
+      const conversationModelGroups = {
+        gemini: 'groupGeminiModel',
+        groq: 'groupGroqModel',
+        openai: 'groupOpenaiModel'
+      };
+      for (const [provider, elementId] of Object.entries(conversationModelGroups)) {
+        const modelGroup = document.getElementById(elementId);
+        if (modelGroup) modelGroup.style.display = currentProvider === provider ? 'block' : 'none';
+      }
       const cohereSttGpuGroup = document.getElementById('cohereSttGpuGroup');
       if (cohereSttGpuGroup) cohereSttGpuGroup.style.display = selectedSttProvider === 'cohere' ? 'block' : 'none';
+      const sttLocalUrlGroup = document.getElementById('sttLocalUrlGroup');
+      if (sttLocalUrlGroup) sttLocalUrlGroup.style.display = (!selectedSttProvider || selectedSttProvider === 'local') ? 'block' : 'none';
 
       const characterGroups = {
         gemini: 'characterGroupGemini',
@@ -1427,8 +1769,80 @@ let currentProvider = "gemini";
         const group = document.getElementById(elementId);
         if (group) group.style.display = currentCharacterProvider === provider ? 'block' : 'none';
       }
+      const characterModelGroups = {
+        gemini: 'characterGroupGeminiModel',
+        groq: 'characterGroupGroqModel',
+        openai: 'characterGroupOpenaiModel'
+      };
+      for (const [provider, elementId] of Object.entries(characterModelGroups)) {
+        const group = document.getElementById(elementId);
+        if (group) group.style.display = currentCharacterProvider === provider ? 'block' : 'none';
+      }
       const characterParams = document.getElementById('characterLlmParamsGroup');
       if (characterParams) characterParams.style.display = currentCharacterProvider !== 'same' ? 'block' : 'none';
+
+      const apiKeysSection = document.getElementById('settingsApiKeysSection');
+      if (apiKeysSection) {
+        const anyApiKeyVisible = ['gemini', 'groq', 'openai'].some(
+          p => conversationSharedProviders.has(p) || currentCharacterProvider === p
+        );
+        apiKeysSection.style.display = anyApiKeyVisible ? 'grid' : 'none';
+      }
+    }
+
+    function setSelectValuePreservingOption(selectEl, value) {
+      if (!selectEl || value === undefined || value === null) return;
+      const trimmed = String(value).trim();
+      if (!trimmed) return;
+      const exists = Array.from(selectEl.options).some(opt => opt.value === trimmed);
+      if (!exists) {
+        const opt = document.createElement('option');
+        opt.value = trimmed;
+        opt.textContent = trimmed;
+        selectEl.appendChild(opt);
+      }
+      selectEl.value = trimmed;
+    }
+
+    async function refreshLlmModelOptions(provider, scope = 'conversation') {
+      const normalized = String(provider || '').toLowerCase();
+      if (normalized !== 'groq' && normalized !== 'openai') return;
+      const isCharacter = scope === 'character';
+      const selectId = isCharacter
+        ? (normalized === 'groq' ? 'characterGroqModel' : 'characterOpenaiModel')
+        : (normalized === 'groq' ? 'groqModel' : 'openaiModel');
+      const keyInputId = isCharacter
+        ? (normalized === 'groq' ? 'characterGroqKey' : 'characterOpenaiKey')
+        : (normalized === 'groq' ? 'groqKey' : 'openaiKey');
+      const selectEl = document.getElementById(selectId);
+      if (!selectEl) return;
+
+      const previousValue = selectEl.value;
+      const rawKey = document.getElementById(keyInputId)?.value.trim() || '';
+      const apiKey = rawKey && !rawKey.includes('...') ? rawKey : '';
+
+      try {
+        const res = await fetch('/api/llm/provider-models', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ provider: normalized, scope, apiKey })
+        });
+        if (!res.ok) return;
+        const data = await res.json();
+        const models = Array.isArray(data?.models) ? data.models : [];
+        if (models.length === 0) return;
+
+        selectEl.innerHTML = '';
+        for (const m of models) {
+          const id = String(m?.id || '').trim();
+          if (!id) continue;
+          const opt = document.createElement('option');
+          opt.value = id;
+          opt.textContent = m?.label && m.label !== id ? `${m.label} (${id})` : id;
+          selectEl.appendChild(opt);
+        }
+        setSelectValuePreservingOption(selectEl, previousValue || data.defaultModel || models[0]?.id);
+      } catch (e) {}
     }
 
     function selectProvider(p) {
@@ -1436,6 +1850,7 @@ let currentProvider = "gemini";
       const sel = document.getElementById('providerSelect');
       if (sel) sel.value = p;
       updateProviderGroupsVisibility();
+      if (p === 'groq' || p === 'openai') void refreshLlmModelOptions(p, 'conversation');
     }
 
     function selectCharacterProvider(p) {
@@ -1443,25 +1858,28 @@ let currentProvider = "gemini";
       const sel = document.getElementById('characterProviderSelect');
       if (sel) sel.value = currentCharacterProvider;
       updateProviderGroupsVisibility();
+      if (currentCharacterProvider === 'groq' || currentCharacterProvider === 'openai') {
+        void refreshLlmModelOptions(currentCharacterProvider, 'character');
+      }
     }
 
     function updateKeyStatusHints(data) {
       const pairs = [
-        ['geminiKeyStatus', data?.hasGeminiKey || Boolean(data?.geminiKey), data?.geminiKey, 'Google Gemini'],
-        ['groqKeyStatus', data?.hasGroqKey || Boolean(data?.groqKey), data?.groqKey, 'Groq'],
-        ['openaiKeyStatus', data?.hasOpenaiKey || Boolean(data?.openaiKey), data?.openaiKey, 'OpenAI'],
-        ['characterGeminiKeyStatus', data?.hasCharacterGeminiKey || Boolean(data?.characterGeminiKey), data?.characterGeminiKey, 'Gemini para personagens'],
-        ['characterGroqKeyStatus', data?.hasCharacterGroqKey || Boolean(data?.characterGroqKey), data?.characterGroqKey, 'Groq para personagens'],
-        ['characterOpenaiKeyStatus', data?.hasCharacterOpenaiKey || Boolean(data?.characterOpenaiKey), data?.characterOpenaiKey, 'OpenAI para personagens']
+        ['geminiKeyStatus', data?.hasGeminiKey || Boolean(data?.geminiKey), data?.geminiKey],
+        ['groqKeyStatus', data?.hasGroqKey || Boolean(data?.groqKey), data?.groqKey],
+        ['openaiKeyStatus', data?.hasOpenaiKey || Boolean(data?.openaiKey), data?.openaiKey],
+        ['characterGeminiKeyStatus', data?.hasCharacterGeminiKey || Boolean(data?.characterGeminiKey), data?.characterGeminiKey],
+        ['characterGroqKeyStatus', data?.hasCharacterGroqKey || Boolean(data?.characterGroqKey), data?.characterGroqKey],
+        ['characterOpenaiKeyStatus', data?.hasCharacterOpenaiKey || Boolean(data?.characterOpenaiKey), data?.characterOpenaiKey]
       ];
-      for (const [elId, hasKey, masked, label] of pairs) {
+      for (const [elId, hasKey, masked] of pairs) {
         const el = document.getElementById(elId);
         if (!el) continue;
         if (hasKey && masked) {
-          el.textContent = 'Chave ' + label + ' salva no servidor (' + masked + '). Deixe como está para manter ou cole outra para substituir.';
+          el.textContent = 'Salva (' + masked + ')';
           el.style.color = '#34d399';
         } else {
-          el.textContent = 'Nenhuma chave ' + label + ' salva no servidor.';
+          el.textContent = 'Nenhuma chave salva.';
           el.style.color = '#94a3b8';
         }
       }
@@ -1481,9 +1899,11 @@ let currentProvider = "gemini";
         if (data.provider) selectProvider(data.provider);
         if (data.geminiKey) document.getElementById('geminiKey').value = data.geminiKey;
         if (data.geminiModel && document.getElementById('geminiModel')) document.getElementById('geminiModel').value = data.geminiModel;
+        if (data.groqModel) setSelectValuePreservingOption(document.getElementById('groqModel'), data.groqModel);
+        if (data.openaiModel) setSelectValuePreservingOption(document.getElementById('openaiModel'), data.openaiModel);
         if (document.getElementById('sttProvider')) {
           const sttSelect = document.getElementById('sttProvider');
-          savedSttProvider = ['local', 'gemini', 'groq', 'openai', 'cohere'].includes(data.sttProvider) ? data.sttProvider : 'local';
+          savedSttProvider = ['local', 'gemini', 'groq', 'cohere'].includes(data.sttProvider) ? data.sttProvider : 'local';
           sttSelect.value = savedSttProvider;
           const cohereSttGpu = document.getElementById('cohereSttGpu');
           if (cohereSttGpu) {
@@ -1515,7 +1935,15 @@ let currentProvider = "gemini";
         ];
         for (const field of characterTextFields) {
           const element = document.getElementById(field);
-          if (element && data[field] !== undefined && data[field] !== null) element.value = data[field];
+          if (!element || data[field] === undefined || data[field] === null) continue;
+          if (element.tagName === 'SELECT') setSelectValuePreservingOption(element, data[field]);
+          else element.value = data[field];
+        }
+        if (data.provider === 'groq' || data.provider === 'openai') {
+          void refreshLlmModelOptions(data.provider, 'conversation');
+        }
+        if (data.characterProvider === 'groq' || data.characterProvider === 'openai') {
+          void refreshLlmModelOptions(data.characterProvider, 'character');
         }
         for (const field of ['clearCharacterGeminiKey', 'clearCharacterGroqKey', 'clearCharacterOpenaiKey']) {
           const element = document.getElementById(field);
@@ -1526,7 +1954,9 @@ let currentProvider = "gemini";
         if (data.characterLlmTimeoutSec !== undefined) document.getElementById('characterLlmTimeoutSec').value = data.characterLlmTimeoutSec;
         await loadLmStudioDevices(data.lmstudioGpu, data.lmstudioGgufPath);
       savedTtsProvider = data.ttsProvider || 'kokoro';
-      await loadTtsModels(savedTtsProvider);
+      savedTtsLanguage = normalizeClientTtsLang(data.ttsLanguage || 'pt-br');
+      await loadTtsModels(savedTtsProvider, savedTtsLanguage);
+      void loadTtsTestVoices();
         await loadKokoroDevices(data.kokoroGpu);
         await loadChatterboxDevices(data.chatterboxGpu);
         await loadChatterboxDevices(data.chatterboxMultilingualGpu, 0, true);
@@ -1690,6 +2120,7 @@ let currentProvider = "gemini";
       const chatterboxMultilingualGpu = document.getElementById('chatterboxMultilingualGpu')?.value || 'auto';
       const zonos3MiniGpu = document.getElementById('zonos3MiniGpu')?.value || 'auto';
       const ttsProvider = document.getElementById('ttsProviderSelect')?.value || currentTtsProvider || 'kokoro';
+      const ttsLanguage = document.getElementById('ttsLanguageSelect')?.value || currentTtsLanguage || 'pt-br';
       const characterProvider = document.getElementById('characterProviderSelect')?.value || 'same';
       const lmstudioGpu = document.getElementById('lmstudioGpu')?.value || 'app';
       const lmstudioGgufPath = document.getElementById('lmstudioGguf')?.value || '';
@@ -1713,8 +2144,11 @@ let currentProvider = "gemini";
         characterLlmTemperature: Math.max(0, Math.min(2, Number(document.getElementById('characterLlmTemperature')?.value ?? 0.8))),
         characterLlmTimeoutSec: Math.max(5, Math.min(600, Math.round(Number(document.getElementById('characterLlmTimeoutSec')?.value) || 60))),
         ttsProvider,
+        ttsLanguage,
         geminiKey: document.getElementById('geminiKey').value.trim(),
         geminiModel: document.getElementById('geminiModel')?.value || 'gemini-2.5-flash-lite',
+        groqModel: document.getElementById('groqModel')?.value || 'llama-3.3-70b-versatile',
+        openaiModel: document.getElementById('openaiModel')?.value || 'gpt-4o-mini',
         sttProvider: document.getElementById('sttProvider')?.value || 'local',
         sttLocalUrl: document.getElementById('sttLocalUrl')?.value.trim() || 'http://127.0.0.1:8000/v1/audio/transcriptions',
         cohereSttGpu: document.getElementById('cohereSttGpu')?.value || 'auto',
@@ -1755,6 +2189,7 @@ let currentProvider = "gemini";
           savedSttLocalUrl = payload.sttLocalUrl;
           savedSttVoiceIsolation = payload.sttVoiceIsolation;
           savedTtsProvider = payload.ttsProvider;
+          savedTtsLanguage = payload.ttsLanguage;
           if (document.getElementById('sttIsolationQuickSelect')) {
             document.getElementById('sttIsolationQuickSelect').value = savedSttVoiceIsolation;
           }
@@ -1762,6 +2197,7 @@ let currentProvider = "gemini";
           updateTtsTestEngineLabel();
           applyLiveBrowserAudioFilters();
           await loadConfig();
+          void loadTtsTestVoices();
         }
         showAlert(data.message || 'Configuração salva!', false);
         if (window.NpcStudio?.refreshVoices) void window.NpcStudio.refreshVoices(ttsProvider);
@@ -2002,6 +2438,17 @@ let currentProvider = "gemini";
       button.title = action + ' ' + label;
       button.setAttribute('aria-pressed', String(isVisible));
     });
+
+    for (const [keyInputId, provider, scope] of [
+      ['groqKey', 'groq', 'conversation'],
+      ['openaiKey', 'openai', 'conversation'],
+      ['characterGroqKey', 'groq', 'character'],
+      ['characterOpenaiKey', 'openai', 'character']
+    ]) {
+      document.getElementById(keyInputId)?.addEventListener('change', () => {
+        void refreshLlmModelOptions(provider, scope);
+      });
+    }
 
     loadConfig();
     pollStatus();

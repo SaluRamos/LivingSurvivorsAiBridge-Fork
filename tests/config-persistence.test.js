@@ -118,3 +118,21 @@ test("sanitizeConfigUpdates preserves only boolean values for the LLM action swi
 
   assert.deepEqual(updates.llmActionSwitches, { CUT_TREES: false, FISH: true, GATHER: true, EAT: false, DRINK: true });
 });
+
+test("sanitizeConfigUpdates validates ttsLanguage and rejects incompatible ttsProvider", () => {
+  const valid = sanitizeConfigUpdates({ ttsLanguage: "pt", ttsProvider: "kokoro" }, {});
+  assert.equal(valid.updates.ttsLanguage, "pt-br");
+  assert.equal(valid.updates.ttsProvider, "kokoro");
+
+  assert.throws(
+    () => sanitizeConfigUpdates({ ttsLanguage: "pt-br", ttsProvider: "chatterbox-turbo" }, {}),
+    /não suporta o idioma/
+  );
+
+  const autoSwitched = sanitizeConfigUpdates(
+    { ttsLanguage: "pt-br" },
+    { ttsLanguage: "en-us", ttsProvider: "chatterbox-turbo" }
+  );
+  assert.equal(autoSwitched.updates.ttsLanguage, "pt-br");
+  assert.equal(autoSwitched.updates.ttsProvider, "kokoro");
+});
