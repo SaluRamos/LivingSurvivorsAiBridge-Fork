@@ -150,7 +150,8 @@ function findBestNpcMatchFromTranscript(transcript, characters, options = {}) {
 
       if (ch.id && nearbySet.has(String(ch.id))) {
         score += 12;
-      } else if (ch.id && preferredId && String(ch.id) === preferredId) {
+      }
+      if (ch.id && preferredId && String(ch.id) === preferredId) {
         score += 6;
       }
 
@@ -187,7 +188,7 @@ function findRecordIndexByRef(characters, targetRef) {
   });
 }
 
-function resolveVoiceTargetCharacter({ characters = [], transcript = "", cmdData = null, heartbeatNearestNpc = null } = {}) {
+function resolveVoiceTargetCharacter({ characters = [], transcript = "", cmdData = null, heartbeatNearestNpc = null, heartbeatNearbyIds = null } = {}) {
   if (!Array.isArray(characters) || characters.length === 0) {
     return { index: -1, record: null, routeReason: "no_characters", matchedBy: null, matchedToken: null };
   }
@@ -209,22 +210,29 @@ function resolveVoiceTargetCharacter({ characters = [], transcript = "", cmdData
   }
 
   const nearbyIds = new Set();
-  if (Array.isArray(cmdData?.nearbyNpcIds)) {
-    for (const id of cmdData.nearbyNpcIds) {
+  for (const source of [cmdData?.nearbyNpcIds, heartbeatNearbyIds]) {
+    if (!Array.isArray(source)) continue;
+    for (const id of source) {
       if (id) nearbyIds.add(String(id));
     }
   }
   if (cmdNpc?.id) nearbyIds.add(String(cmdNpc.id));
   if (heartbeatNearestNpc?.id) nearbyIds.add(String(heartbeatNearestNpc.id));
 
-  const transcriptMatch = findBestNpcMatchFromTranscript(transcript, characters, {
+  const nearbyPool = nearbyIds.size > 0
+    ? characters.filter((c) => c && c.id && nearbyIds.has(String(c.id)))
+    : characters;
+  const candidatePool = nearbyPool.length > 0 ? nearbyPool : characters;
+
+  const transcriptMatch = findBestNpcMatchFromTranscript(transcript, candidatePool, {
     nearbyIds,
     preferredFallbackId: cmdNpc?.id || heartbeatNearestNpc?.id || ""
   });
 
   if (transcriptMatch) {
+    const originalIndex = characters.indexOf(transcriptMatch.character);
     return {
-      index: transcriptMatch.index,
+      index: originalIndex >= 0 ? originalIndex : transcriptMatch.index,
       record: transcriptMatch.character,
       routeReason: "transcript_name_match",
       matchedBy: transcriptMatch.matchedBy,

@@ -621,7 +621,8 @@ async function runCharacterDialogueTurn({
           pitchFactor: record.pitchFactor || charEntity.pitchFactor,
           kokoroSpeed: record.speed || 1.0
         },
-        record
+        record,
+        { streaming: true }
       );
       ttsMs = Date.now() - tTtsStart;
       if (!deps && !isGameActive() && !isZomboidProcAlive) {
@@ -630,10 +631,14 @@ async function runCharacterDialogueTurn({
       } else if (vRes && vRes.ok) {
         if (vRes.playbackStarted) {
           npcSpeechStartedAt = await vRes.playbackStarted;
+          if (vRes.streaming) ttsMs = Date.now() - tTtsStart;
         } else {
           npcSpeechStartedAt = Date.now();
         }
-        logFn("VOZ", `🔊 Tocando voz de ${charEntity.fullname} (${vRes.durationSec}s | ${vRes.ttsSource})`);
+        if (npcSpeechStartedAt !== null) {
+          const audio = vRes.streaming ? `streaming | ${vRes.ttsSource}` : `${vRes.durationSec}s | ${vRes.ttsSource}`;
+          logFn("VOZ", `🔊 Tocando voz de ${charEntity.fullname} (${audio})`);
+        }
       } else {
         npcSpeechStartedAt = Date.now();
       }
@@ -732,6 +737,12 @@ async function runCharacterDialogueTurn({
   return responsePayload;
 }
 
+function extractHeartbeatNearbyNpcIds(heartbeat) {
+  const nearby = heartbeat?.worldTelemetry?.nearbyNpcs;
+  if (!Array.isArray(nearby)) return [];
+  return nearby.map((entry) => String(entry?.id || "").trim()).filter(Boolean);
+}
+
 async function handleVadUtterance(utterance) {
   const wavFile = utterance?.filePath;
   const playerAudioEndedAt = Date.now();
@@ -781,7 +792,8 @@ async function handleVadUtterance(utterance) {
     const routing = resolveVoiceTargetCharacter({
       characters,
       transcript,
-      heartbeatNearestNpc: nearestNpc
+      heartbeatNearestNpc: nearestNpc,
+      heartbeatNearbyIds: extractHeartbeatNearbyNpcIds(latestHeartbeatData)
     });
     const resolvedTarget = routing.record || nearestNpc;
 
@@ -888,7 +900,8 @@ async function handlePttStopAndSend(cmdData) {
       characters,
       transcript,
       cmdData,
-      heartbeatNearestNpc: latestHeartbeatData?.nearestNpc || null
+      heartbeatNearestNpc: latestHeartbeatData?.nearestNpc || null,
+      heartbeatNearbyIds: extractHeartbeatNearbyNpcIds(latestHeartbeatData)
     });
 
     if (!routing.record) {

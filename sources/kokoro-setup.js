@@ -6,7 +6,8 @@
 
 const fs = require("fs");
 const path = require("path");
-const { spawn } = require("child_process");
+const { execFile, spawn } = require("child_process");
+const { promisify } = require("node:util");
 
 const ROOT_DIR = path.join(__dirname, "..");
 const KOKORO_DIR = path.join(ROOT_DIR, "kokoro-tts");
@@ -14,6 +15,36 @@ const MODELS_DIR = path.join(KOKORO_DIR, "models");
 const VENV_DIR = path.join(KOKORO_DIR, ".venv");
 const PY_EXE = path.join(VENV_DIR, "Scripts", "python.exe");
 const PIP_EXE = path.join(VENV_DIR, "Scripts", "pip.exe");
+const CUDA_DIR = path.join(VENV_DIR, "onnx-cuda");
+const CUDA_PACKAGE = "onnxruntime-gpu[cuda,cudnn]==1.26.0";
+const execFileAsync = promisify(execFile);
+let cudaSetup;
+
+async function listKokoroCudaDevices() {
+  try {
+    const { stdout } = await execFileAsync("nvidia-smi", ["--query-gpu=name", "--format=csv,noheader"], {
+      timeout: 3000, windowsHide: true
+    });
+    return stdout.trim().split(/\r?\n/).filter(Boolean).map((name, index) => ({
+      id: `cuda:${index}`, label: `CUDA ${index}: ${name.trim()}`
+    }));
+  } catch {
+    return [];
+  }
+}
+
+async function ensureCudaRuntime(log) {
+  const marker = path.join(CUDA_DIR, ".installed");
+  if (fs.existsSync(marker) && fs.readFileSync(marker, "utf8") === CUDA_PACKAGE) return;
+  if (!cudaSetup) {
+    cudaSetup = (async () => {
+      log("[KokoroSetup] Instalando ONNX Runtime CUDA 12 e cuDNN no ambiente do Kokoro...");
+      await runCmd(PY_EXE, ["-m", "pip", "install", "--target", CUDA_DIR, "--upgrade", CUDA_PACKAGE], KOKORO_DIR);
+      fs.writeFileSync(marker, CUDA_PACKAGE);
+    })().finally(() => { cudaSetup = null; });
+  }
+  return cudaSetup;
+}
 
 const MODEL_FILES = [
   {
@@ -36,7 +67,7 @@ function runCmd(bin, args, cwd) {
     child.on("error", reject);
     child.on("exit", (code) => {
       if (code === 0) resolve();
-      else reject(new Error(`${bin} ${args.join(" ")} falhou (code ${code}): ${errOut.slice(0, 200)}`));
+      else reject(new Error(`${bin} ${args.join(" ")} falhou (code ${code}): ${errOut.trim()}`));
     });
   });
 }
@@ -90,7 +121,7 @@ async function downloadFile(url, destPath, log) {
   }
 }
 
-async function ensureKokoroInstalled(onLog = null) {
+async function ensureKokoroInstalled(onLog = null, device = "cpu") {
   const log = (msg) => {
     if (typeof onLog === "function") onLog("VOZ", msg);
     else console.log(msg);
@@ -103,7 +134,7 @@ async function ensureKokoroInstalled(onLog = null) {
   if (!fs.existsSync(PY_EXE)) {
     const sysPy = await findSystemPython();
     if (!sysPy) {
-      log("[KokoroSetup] Python 3 não encontrado no sistema; usando fallback SAPI/Gemini.");
+      log("[KokoroSetup] Python 3 não encontrado no sistema; usando fallback SAPI.");
       return false;
     }
     log("[KokoroSetup] Criando ambiente Python (.venv) para o Kokoro-82M...");
@@ -124,10 +155,13 @@ async function ensureKokoroInstalled(onLog = null) {
     }
   }
 
+  if (/^cuda:\d+$/.test(device)) await ensureCudaRuntime(log);
   return fs.existsSync(PY_EXE) && fs.existsSync(path.join(KOKORO_DIR, "kokoro_server.py"));
 }
 
 module.exports = {
   ensureKokoroInstalled,
+  listKokoroCudaDevices,
+  CUDA_DIR,
   PY_EXE
 };

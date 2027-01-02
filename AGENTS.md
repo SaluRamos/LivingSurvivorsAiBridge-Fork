@@ -7,7 +7,7 @@
 - **`status`:** atributos do `character` (ex.: confiança, amizade, romance, vida máxima, níveis de habilidades, etc.), exibidos na tela de detalhes do `character` no `mod` (`LivingNpcDetailsUI.lua`).
 - **`PZ` / `B42`:** Project Zomboid / Build 42.
 - **`LLM`:** modelo de linguagem que gera respostas, fichas e deltas (`gemini`, `groq`, `ollama`, `lmstudio`, `openai`).
-- **`TTS`:** motor de síntese de voz (`kokoro`, `chatterbox-turbo`, `qwen3-tts`, `gemini`, `sapi`).
+- **`TTS`:** motor de síntese de voz (`kokoro`, `chatterbox-turbo`, `chatterbox-multilingual`, `neutts-mini`, `zonos3-mini`, `sapi`).
 - **`STT`:** transcrição de voz do jogador para texto.
 - **`PTT`:** *Push-to-Talk* — segurar `V` para gravar áudio e soltar para enviar ao `character`.
 - **`IPC`:** troca de arquivos JSON entre `bridge` e `mod` (`living_*.json`).
@@ -25,7 +25,7 @@
 - **Bridge Server (Node.js):** `C:\Users\SaluC\Zomboid\LivingSurvivorsAI-Bridge`
   - `sources/`: todo o código Node.js (`server.js`, `ipc-bridge.js`, `ai-providers.js`, `voice-engine.js`, `tts-servers.js`, `tts-models.js`, `*-setup.js`, `config-store.js`, `map-data.js`, `audio-io.js`, `lmstudio-gpu.js`, `routes/`).
   - `resources/`: dados, configurações, mapas do Project Zomboid e frontend web (`pz-map-index.json`, `pz-map-vector.json`, `pz-map-zlevels.json`, `config.json`, `config.example.json`, `generated-survivors.json`, `character-memories.json`, `public/`).
-  - Raiz: `iniciar_servidor.bat`, `package.json`, `README.md`, `TODO.md`, `.gitignore` e os ambientes Python isolados `kokoro-tts/`, `chatterbox-tts/`, `qwen3-tts/` (mantidos na raiz para não quebrar os `.venv/`).
+  - Raiz: `iniciar_servidor.bat`, `package.json`, `README.md`, `TODO.md`, `.gitignore` e os ambientes Python isolados `kokoro-tts/`, `chatterbox-tts/`, `chatterbox-multilingual-tts/`, `neutts-mini-tts/`, `zonos3-mini-tts/`, `whisper-stt/` e `cohere-stt/` (mantidos na raiz para não quebrar os `.venv/`).
 - **Fork Local do Mod (Project Zomboid Build 42):** `C:\Users\SaluC\Zomboid\mods\LivingSurvivorsAI-Fork\42\media\lua\`
   - ID: `LivingSurvivorsAI_Fork` (`name=Living Survivors AI (Fork)`).
   - **Regra absoluta:** nunca modificar a pasta original da Workshop (`G:\Steam\steamapps\workshop\content\108600\3856520832\mods\LivingSurvivorsAI`).
@@ -61,14 +61,13 @@
 ---
 
 ## 5. Motores de TTS Locais & Regras de Áudio
-- **Sem fallback silencioso em modo estrito:** quando `ttsProvider` é `chatterbox-turbo` ou `qwen3-tts`, falhas **não** podem cair silenciosamente para Kokoro, Gemini ou SAPI — devem retornar erro explícito (`HTTP 503` em `/api/test-voice` e log `[ERRO]`).
-- **Sem cache de áudio TTS:** não reintroduzir `ttsPcmCache` (`CACHE_LEDA` / `CACHE_PUCK` / `CACHE_AOEDE`). Cache de *speaker embedding* no servidor Python (Qwen3-TTS) é permitido pois não armazena o áudio de saída.
-- **Inicialização síncrona:** o `sources/server.js` aguarda `/health` dos servidores TTS locais selecionados (`startKokoroServerIfInstalled`, `startChatterboxServerIfSelected`, `startQwen3ServerIfSelected`).
+- **Sem fallback silencioso em modo estrito:** quando `ttsProvider` é um motor local estrito (`kokoro`, `chatterbox-turbo`, `chatterbox-multilingual`, `neutts-mini`, `zonos3-mini`), falhas **não** podem cair silenciosamente para outro motor ou SAPI — devem retornar erro explícito (`HTTP 503` em `/api/test-voice` e log `[ERRO]`).
+- **Sem cache de áudio TTS:** não reintroduzir `ttsPcmCache` (`CACHE_LEDA` / `CACHE_PUCK` / `CACHE_AOEDE`).
+- **Inicialização síncrona:** o `sources/server.js` aguarda `/health` dos servidores TTS locais selecionados (`startKokoroServerIfInstalled`, `startChatterboxServerIfSelected`, `startChatterboxMultilingualIfSelected`, `startNeuTtsMiniServerIfSelected`, `startZonos3MiniServerIfSelected`).
 - **Auto-instalação CUDA:** ao detectar GPU NVIDIA via `nvidia-smi` sem CUDA no `.venv`, os scripts `*-setup.js` devem instalar automaticamente `torch` e `torchaudio` com `--index-url https://download.pytorch.org/whl/cu128` (compatível com RTX 50-series Blackwell / Python 3.14).
 - **Portas padrão:**
   - `8880`: Kokoro-82M (usar CPU no Windows devido ao erro DirectML `80070057` em `ConvTranspose`).
   - `8881`: Chatterbox Turbo (focado em inglês + tags paralinguísticas; mantém shim no-op para `perth.PerthImplicitWatermarker` e conversão `float32` em `norm_loudness` / `log_mel_spectrogram`).
-  - `8882`: Qwen3-TTS 0.6B (`Qwen/Qwen3-TTS-12Hz-0.6B-Base`, suporte nativo a `Portuguese`, reutiliza os 54 presets `.wav` de `chatterbox-tts/voices/` via `x_vector_only_mode=True`).
 - **Rótulos da UI:** nunca hardcodar nomes de motor TTS (como `Kokoro-82M`); usar sempre `getSelectedTtsShortName(currentTtsProvider)`.
 
 ### 5.1 Padrão de Projeto (Contrato Obrigatório) para Novos Motores TTS
@@ -105,6 +104,11 @@ Para testar e adicionar novos motores TTS sem quebrar os existentes, **todo** mo
 - **Sem fallback silencioso:** falhas no provedor LLM selecionado devem propagar o erro explicitamente — **nunca** alternar silenciosamente para outro provedor (ex.: `gemini` → `groq`) nem para resposta offline fixa.
 - Para adicionar um novo provedor LLM, basta criar o adaptador em `adapters/<id>.js` e registrá-lo em `registry.js`.
 
+### 5.3 Cohere Transcribe 2 Nano — STT local
+- O provedor STT `cohere` deve executar localmente os pesos abertos `CohereLabs/cohere-transcribe-2.0-nano`; nunca enviar áudio à API da Cohere nem exigir chave Cohere.
+- O ambiente Python é isolado em `cohere-stt/.venv/`, criado por `sources/cohere-stt-setup.js`. O servidor local atende somente em `127.0.0.1:8001` e carrega os pesos do Hugging Face na primeira inicialização.
+- Falha de instalação, download ou inferência deve ser exibida/logada explicitamente. Não fazer fallback silencioso para STT em nuvem.
+
 ---
 
 ## 6. Privacidade & Telemetria do Jogo
@@ -135,6 +139,12 @@ Todo código novo ou refatorado neste projeto deve seguir os princípios **SOLID
 - Após editar arquivos Lua: rodar `luac -p <arquivo>` (usando `Lua 5.1.5` em `C:\Program Files (x86)\Lua\5.1\luac.exe`).
 - Rodar testes automatizados: `npm test` (`node --test --test-force-exit tests/*.test.js`), que inclui validação de sintaxe de todos os `.lua` do `LivingSurvivorsAI-Fork` (`tests/lua-syntax.test.js`).
 - Nunca commitar chaves pessoais, dados locais ou ambientes pesados (`resources/config.json`, `resources/generated-survivors.json`, `resources/character-memories.json`, `resources/pz-map-*.json`, `*-tts/.venv/`, `kokoro-tts/models/`, `*.onnx`, `*.bin`, `*.gguf`).
+
+### 9.1 Sincronização obrigatória da documentação da API
+- Sempre que qualquer API do Bridge ou contrato IPC mudar, atualizar na mesma alteração a aba **Documentação API** do painel (`resources/public/api-docs.js`). Isso inclui endpoints HTTP, arquivos IPC, campos, tipos, comandos, validações, valores padrão, respostas e erros observáveis pelo mod ou por clientes locais.
+- Manter exemplos e descrições coerentes com o comportamento implementado. Ao adicionar, remover ou renomear canais IPC, atualizar também os agrupamentos e contagens exibidos pela tela.
+- Se a tela passar a carregar novos arquivos estáticos, registrá-los em `STATIC_FILES` no `sources/server.js` e verificar que as rotas retornam HTTP 200.
+- Considerar a atualização da documentação parte obrigatória da conclusão da mudança de API.
 
 ---
 

@@ -193,7 +193,7 @@ test("runCharacterDialogueTurn still records responseLatencyMs when TTS fails or
       voiceReplyEnabled: true,
       playerAudioEndedAt,
       deps: {
-        getConfig: () => ({ provider: "gemini", ttsProvider: "qwen3-tts" }),
+        getConfig: () => ({ provider: "gemini", ttsProvider: "chatterbox-turbo" }),
         loadGeneratedCharacters: () => [{ ...npc }],
         saveGeneratedCharacters: () => {},
         syncNpcRosterToIpc: () => {},
@@ -203,7 +203,7 @@ test("runCharacterDialogueTurn still records responseLatencyMs when TTS fails or
           reply: "Estou ouvindo!",
           deltas: { trustDelta: 0, friendshipDelta: 0, romanceDelta: 0 }
         }),
-        speakElenaReply: async () => ({ ok: false, reason: "qwen3_error", error: "offline" }),
+        speakElenaReply: async () => ({ ok: false, reason: "chatterbox_error", error: "offline" }),
         safeWriteFileSync: () => true,
         stopPlayback: async () => {},
         addLog: () => {}

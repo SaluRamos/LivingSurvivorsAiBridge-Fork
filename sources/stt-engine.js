@@ -76,6 +76,24 @@ async function transcribeWithOpenAI(apiKey, wavBuffer) {
   return cleanTranscript(data?.text || "");
 }
 
+async function transcribeWithCohereLocal(wavBuffer) {
+  const form = new FormData();
+  form.append("model", "cohere-transcribe-2.0-nano");
+  form.append("language", "pt");
+  form.append("file", new Blob([wavBuffer], { type: "audio/wav" }), "speech.wav");
+
+  const res = await fetch("http://127.0.0.1:8001/v1/audio/transcriptions", {
+    method: "POST",
+    body: form,
+    signal: AbortSignal.timeout(120000)
+  });
+  if (!res.ok) {
+    throw new Error(`Cohere STT local (${res.status}): ${(await res.text()).slice(0, 240)}`);
+  }
+  const data = await res.json();
+  return cleanTranscript(data?.text || "");
+}
+
 async function transcribeWithLocal(url, wavBuffer, timeoutMs = 18000) {
   const endpoint = String(url || "").trim();
   if (!/^https?:\/\//i.test(endpoint)) {
@@ -217,6 +235,10 @@ async function transcribeWavBuffer(config, wavBuffer, options = {}) {
     if (openaiKeys.length === 0) throw new Error("OpenAI STT foi selecionado, mas a chave OpenAI não está configurada.");
     const transcript = await transcribeWithOpenAI(openaiKeys[0], workingBuffer);
     return { ok: true, transcript, provider: "openai-whisper-1", voiceIsolation: isolationInfo };
+  }
+  if (provider === "cohere") {
+    const transcript = await transcribeWithCohereLocal(workingBuffer);
+    return { ok: true, transcript, provider: "cohere-transcribe-2.0-nano-local", voiceIsolation: isolationInfo };
   }
   if (provider === "gemini") {
     if (geminiKeys.length === 0) throw new Error("Gemini STT foi selecionado, mas a chave Gemini não está configurada.");

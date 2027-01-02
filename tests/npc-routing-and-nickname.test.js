@@ -156,6 +156,42 @@ test("resolveVoiceTargetCharacter respects visualTargeted direct override vs fre
   });
   assert.equal(alone.record, null);
   assert.equal(alone.routeReason, "no_target_found");
+
+  // 5) Multiplos NPCs perto sem olhar diretamente: mencao a palavra/nome de NPC distante nao rouba dos locais
+  const charsWithDistant = [
+    ...chars,
+    { id: "distant_dias", fullname: "Marcos Dias", nickname: "" }
+  ];
+  const localOnly = resolveVoiceTargetCharacter({
+    characters: charsWithDistant,
+    transcript: "estamos sem agua ha dois dias!",
+    cmdData: {
+      visualTargeted: false,
+      npc: { id: "martha", fullname: "Martha Higgins", visualTargeted: false },
+      nearbyNpcIds: ["martha", "luke"]
+    },
+    heartbeatNearestNpc: { id: "martha", fullname: "Martha Higgins" }
+  });
+  assert.equal(localOnly.record?.id, "martha");
+  assert.equal(localOnly.routeReason, "nearest_npc_fallback");
+
+  // 6) Dois NPCs proximos com o mesmo primeiro nome: desempata pelo mais proximo (preferredFallbackId)
+  const sharedFirst = [
+    { id: "joao_far", fullname: "João Carlos Pereira", nickname: "" },
+    { id: "joao_near", fullname: "João Paulo Costa", nickname: "" }
+  ];
+  const tieBroken = resolveVoiceTargetCharacter({
+    characters: sharedFirst,
+    transcript: "Joao, vem cobrir a porta!",
+    cmdData: {
+      visualTargeted: false,
+      npc: { id: "joao_near", fullname: "João Paulo Costa", visualTargeted: false },
+      nearbyNpcIds: ["joao_far", "joao_near"]
+    },
+    heartbeatNearestNpc: { id: "joao_near", fullname: "João Paulo Costa" }
+  });
+  assert.equal(tieBroken.record?.id, "joao_near");
+  assert.equal(tieBroken.routeReason, "transcript_name_match");
 });
 
 test("generateCharacterChatReply parses LLM-assigned nickname alongside spoken confirmation reply", async () => {

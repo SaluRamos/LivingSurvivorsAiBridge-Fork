@@ -1,15 +1,23 @@
+import asyncio
 import ctypes
 import ctypes.wintypes as w
 import http.server
 import json
 import os
 import re
+import subprocess
+import sys
 import threading
+from contextlib import closing
+from pathlib import Path
 import numpy as np
 import onnxruntime as ort
 from kokoro_onnx import Kokoro
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(os.path.dirname(BASE_DIR), "sources"))
+from tts_pcm_stream import send_pcm_stream
+
 MODEL_PATH = os.path.join(BASE_DIR, "models", "kokoro-v1.0.onnx")
 VOICES_PATH = os.path.join(BASE_DIR, "models", "voices-v1.0.bin")
 PORT = int(os.environ.get("KOKORO_PORT", "8880"))
@@ -19,6 +27,17 @@ KOKORO_LOCK = threading.Lock()
 ACTIVE_DEVICE = "cpu"
 kokoro = None
 AVAILABLE_VOICES = set()
+CUDA_DLL_HANDLES = []
+
+
+def preload_cuda():
+    if os.name == "nt" and not CUDA_DLL_HANDLES:
+        nvidia_path = Path(ort.__file__).resolve().parent.parent / "nvidia"
+        dll_dirs = sorted(nvidia_path.glob("*/bin"))
+        # cuDNN loads some engine DLLs only when the first convolution runs.
+        os.environ["PATH"] = os.pathsep.join([*(str(p) for p in dll_dirs), os.environ.get("PATH", "")])
+        CUDA_DLL_HANDLES.extend(os.add_dll_directory(str(p)) for p in dll_dirs)
+    ort.preload_dlls(directory="")
 
 
 def enum_dml_devices():
@@ -96,34 +115,65 @@ def enum_dml_devices():
 def load_kokoro_on_device(device_spec: str) -> str:
     global kokoro, AVAILABLE_VOICES, ACTIVE_DEVICE
     spec = (device_spec or "cpu").strip().lower()
-    has_dml = "DmlExecutionProvider" in ort.get_available_providers()
+    available = ort.get_available_providers()
     providers = ["CPUExecutionProvider"]
-    used = "cpu"
-    if spec.startswith("dml:") and has_dml:
-        try:
-            dev_id = int(spec.split(":", 1)[1])
-            providers = [("DmlExecutionProvider", {"device_id": dev_id}), "CPUExecutionProvider"]
-            used = f"dml:{dev_id}"
-        except Exception:
-            providers = ["CPUExecutionProvider"]
-            used = "cpu"
+    options = ort.SessionOptions()
+    gpu = re.fullmatch(r"(cuda|dml):(\d+)", spec)
+    if gpu:
+        backend, index = gpu.groups()
+        provider = "CUDAExecutionProvider" if backend == "cuda" else "DmlExecutionProvider"
+        if provider not in available:
+            raise RuntimeError(f"{provider} indisponível para {spec}. Reinicie o Bridge após salvar o dispositivo.")
+        args = {"device_id": int(index)}
+        if backend == "cuda":
+            preload_cuda()
+            args["cudnn_conv_algo_search"] = "HEURISTIC"
+        else:
+            options.enable_mem_pattern = False
+        providers.insert(0, (provider, args))
+    elif spec != "cpu":
+        raise ValueError(f"Dispositivo Kokoro inválido: {spec}")
 
-    print(f"[KokoroTTS] Loading {MODEL_PATH} on [{used}]...", flush=True)
-    sess = ort.InferenceSession(MODEL_PATH, providers=providers)
+    print(f"[KokoroTTS] onnxruntime={ort.__version__} providers={available} requested={spec}", flush=True)
+    sess = ort.InferenceSession(MODEL_PATH, sess_options=options, providers=providers)
+    sess.disable_fallback()
+    expected_provider = providers[0][0] if gpu else providers[0]
+    if sess.get_providers()[0] != expected_provider:
+        raise RuntimeError(f"Kokoro não ativou {expected_provider}: {sess.get_providers()}")
     new_kokoro = Kokoro.from_session(sess, VOICES_PATH)
+    if gpu:
+        # Validate the full model before announcing that the GPU is ready.
+        new_kokoro.create("Olá, tudo bem?", voice="pf_dora", lang="pt-br", speed=1.0)
     voices = set(new_kokoro.get_voices()) if hasattr(new_kokoro, "get_voices") else set()
     with KOKORO_LOCK:
         kokoro = new_kokoro
         AVAILABLE_VOICES = voices
-        ACTIVE_DEVICE = used
-    print(f"[KokoroTTS] Ready on 127.0.0.1:{PORT} [{used}] ({len(AVAILABLE_VOICES)} voices)", flush=True)
-    return used
+        ACTIVE_DEVICE = spec
+    print(f"[KokoroTTS] Ready on 127.0.0.1:{PORT} [{spec}] ({len(AVAILABLE_VOICES)} voices)", flush=True)
+    return spec
+
+
+def list_devices():
+    devices = enum_dml_devices()
+    if "CUDAExecutionProvider" in ort.get_available_providers():
+        try:
+            names = subprocess.check_output(
+                ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+                text=True, timeout=3, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            ).splitlines()
+        except (OSError, subprocess.SubprocessError):
+            names = []
+        devices.extend(
+            {"id": f"cuda:{index}", "label": f"CUDA {index}: {name.strip()}"}
+            for index, name in enumerate(names) if name.strip()
+        )
+    return devices
 
 
 load_kokoro_on_device(INITIAL_DEVICE)
 
 
-def synthesize_with_pauses(text: str, voice: str, speed: float, lang: str):
+def split_pauses(text):
     tag_re = re.compile(r"\[(stop|pausa|pause)(?:\s+([0-9]+(?:\.[0-9]+)?)s?)?\]", re.IGNORECASE)
     parts = []
     pos = 0
@@ -138,23 +188,47 @@ def synthesize_with_pauses(text: str, voice: str, speed: float, lang: str):
     tail = text[pos:].strip()
     if tail:
         parts.append(("text", tail))
-    if not parts:
-        return np.zeros(0, dtype=np.float32)
+    return parts
 
+
+def pcm_at_24k(samples, sr):
+    arr = np.asarray(samples, dtype=np.float32)
+    if sr != 24000 and len(arr) > 0:
+        new_len = max(1, int(round(len(arr) * (24000.0 / float(sr)))))
+        x_old = np.linspace(0.0, 1.0, len(arr), endpoint=False)
+        x_new = np.linspace(0.0, 1.0, new_len, endpoint=False)
+        arr = np.interp(x_new, x_old, arr).astype(np.float32)
+    return arr
+
+
+def synthesize_with_pauses(text: str, voice: str, speed: float, lang: str):
     chunks = []
-    for kind, val in parts:
+    for kind, val in split_pauses(text):
         if kind == "pause":
             chunks.append(np.zeros(int(24000 * val), dtype=np.float32))
             continue
         samples, sr = kokoro.create(val, voice=voice, speed=speed, lang=lang)
-        arr = np.asarray(samples, dtype=np.float32)
-        if sr != 24000 and len(arr) > 0:
-            new_len = max(1, int(round(len(arr) * (24000.0 / float(sr)))))
-            x_old = np.linspace(0.0, 1.0, len(arr), endpoint=False)
-            x_new = np.linspace(0.0, 1.0, new_len, endpoint=False)
-            arr = np.interp(x_new, x_old, arr).astype(np.float32)
-        chunks.append(arr)
+        chunks.append(pcm_at_24k(samples, sr))
     return np.concatenate(chunks) if chunks else np.zeros(0, dtype=np.float32)
+
+
+def stream_pcm(text, voice, speed, lang):
+    with asyncio.Runner() as runner:
+        for kind, value in split_pauses(text):
+            if kind == "pause":
+                yield bytes(2 * int(24000 * value))
+                continue
+            stream = kokoro.create_stream(value, voice=voice, speed=speed, lang=lang, max_phoneme_length=150)
+            try:
+                while True:
+                    samples, sr = runner.run(anext(stream))
+                    pcm = (np.clip(pcm_at_24k(samples, sr), -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
+                    if pcm:
+                        yield pcm
+            except StopAsyncIteration:
+                pass
+            finally:
+                runner.run(stream.aclose())
 
 
 def pick_voice(requested: str) -> str:
@@ -176,6 +250,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(json.dumps({
                 "ok": True,
+                "engine": "kokoro",
+                "model": "kokoro-v1.0",
                 "voices": len(AVAILABLE_VOICES),
                 "device": ACTIVE_DEVICE,
             }).encode("utf-8"))
@@ -193,15 +269,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(json.dumps({
                 "ok": True,
                 "activeDevice": ACTIVE_DEVICE,
+                "hasCuda": "CUDAExecutionProvider" in ort.get_available_providers(),
                 "hasDirectML": "DmlExecutionProvider" in ort.get_available_providers(),
-                "devices": enum_dml_devices(),
+                "devices": list_devices(),
             }).encode("utf-8"))
             return
         self.send_response(404)
         self.end_headers()
 
     def do_POST(self):
-        global kokoro, ACTIVE_DEVICE
         if self.path == "/device":
             try:
                 length = int(self.headers.get("Content-Length", "0"))
@@ -241,25 +317,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
             speed = float(data.get("speed", 1.0))
 
             with KOKORO_LOCK:
-                try:
-                    arr = synthesize_with_pauses(text, voice, speed, lang)
-                except Exception as gpu_err:
-                    if ACTIVE_DEVICE != "cpu":
-                        print(f"[KokoroTTS] {ACTIVE_DEVICE} falhou ({gpu_err}); usando CPU fallback.", flush=True)
-                        sess_cpu = ort.InferenceSession(MODEL_PATH, providers=["CPUExecutionProvider"])
-                        kokoro = Kokoro.from_session(sess_cpu, VOICES_PATH)
-                        ACTIVE_DEVICE = "cpu"
-                        arr = synthesize_with_pauses(text, voice, speed, lang)
-                    else:
-                        raise
+                if data.get("stream") is True:
+                    send_pcm_stream(self, closing(stream_pcm(text, voice, speed, lang)), {
+                        "X-TTS-Device": ACTIVE_DEVICE,
+                    })
+                    return
+                arr = synthesize_with_pauses(text, voice, speed, lang)
+                device = ACTIVE_DEVICE
 
             pcm16 = (np.clip(arr, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
             self.send_response(200)
             self.send_header("Content-Type", "audio/pcm")
+            self.send_header("X-TTS-Device", device)
             self.send_header("Content-Length", str(len(pcm16)))
             self.end_headers()
             self.wfile.write(pcm16)
         except Exception as e:
+            print(f"[KokoroTTS] Síntese falhou no dispositivo {ACTIVE_DEVICE}: {e}", flush=True)
             msg = json.dumps({"error": str(e)}).encode("utf-8")
             self.send_response(500)
             self.send_header("Content-Type", "application/json")

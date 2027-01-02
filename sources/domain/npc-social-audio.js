@@ -26,27 +26,69 @@ async function playNpcSocialVoiceCommand({
   if (!text || !speaker) throw new Error("Fala ou NPC emissor não encontrado para o áudio NPC-NPC.");
   if (typeof speak !== "function") throw new Error("Motor TTS indisponível para a fala NPC-NPC.");
 
+  const savedLang = String(speaker.lang || "pt-br").toLowerCase();
+  const questContext = {
+    npcSocial: true,
+    communicationMode: "FACE_TO_FACE",
+    selectedLanguage: savedLang.startsWith("en") ? "EN" : (savedLang.startsWith("es") ? "ES" : "PT"),
+    characterName: String(speaker.nickname || speaker.fullname || "Sobrevivente")
+  };
+  const aiMeta = {
+    mood: String(command.mood || "NEUTRAL"),
+    kokoroVoice: speaker.kokoroVoice,
+    kokoroLang: speaker.lang || "pt-br",
+    pitchFactor: speaker.pitchFactor,
+    kokoroSpeed: speaker.speed || 1.0
+  };
+
   const voice = await speak(
     config,
     text,
-    { npcSocial: true, characterName: String(speaker.nickname || speaker.fullname || "Sobrevivente") },
+    questContext,
     log,
-    { mood: String(command.mood || "NEUTRAL") },
-    speaker
+    aiMeta,
+    speaker,
+    { streaming: true }
   );
   if (!voice?.ok) throw new Error(voice?.error || `Não foi possível sintetizar a fala de ${speaker.fullname || "NPC"}.`);
-  if (voice.playbackStarted && typeof voice.playbackStarted.then === "function") {
-    await voice.playbackStarted;
+
+  const hasFinishedPromise = Boolean(voice.playbackFinished && typeof voice.playbackFinished.then === "function");
+  const startedAt = (voice.playbackStarted && typeof voice.playbackStarted.then === "function")
+    ? await voice.playbackStarted
+    : Date.now();
+  if (startedAt === null && hasFinishedPromise) {
+    const failed = await voice.playbackFinished;
+    throw new Error(failed?.error || `Não foi possível sintetizar a fala de ${speaker.fullname || "NPC"}.`);
   }
 
-  const durationMs = Math.max(500, Math.ceil((Number(voice.durationSec) || 1) * 1000));
   const settings = normalizeNpcSocialConfig(config.npcSocial || {});
-  const baseStatus = { id, conversationId, turnIndex, durationMs };
-  publishStatus({ ...baseStatus, status: "started", ts: Date.now() });
-  await wait(durationMs + Math.round(settings.pauseBetweenTurnsSeconds * 1000));
-  publishStatus({ ...baseStatus, status: "finished", ts: Date.now() });
+  const baseStatus = { id, conversationId, turnIndex };
+  const initialDurationMs = Number(voice.durationSec) > 0
+    ? Math.max(500, Math.ceil(Number(voice.durationSec) * 1000))
+    : undefined;
+  publishStatus({
+    ...baseStatus,
+    ...(initialDurationMs !== undefined ? { durationMs: initialDurationMs } : {}),
+    status: "started",
+    ts: Date.now()
+  });
+
+  let durationMs;
+  if (hasFinishedPromise) {
+    const finished = await voice.playbackFinished;
+    if (finished && finished.ok === false) {
+      throw new Error(finished.error || `Falha na reprodução TTS de ${speaker.fullname || "NPC"}.`);
+    }
+    durationMs = Math.max(500, Math.ceil((Number(finished?.durationSec ?? voice.durationSec) || 1) * 1000));
+    await wait(Math.round(settings.pauseBetweenTurnsSeconds * 1000));
+  } else {
+    durationMs = Math.max(500, Math.ceil((Number(voice.durationSec) || 1) * 1000));
+    await wait(durationMs + Math.round(settings.pauseBetweenTurnsSeconds * 1000));
+  }
+
+  publishStatus({ ...baseStatus, durationMs, status: "finished", ts: Date.now() });
   log("SOCIAL", `[NPC-NPC] Áudio concluído para ${speaker.fullname || speaker.id}.`);
-  return { ok: true, ...baseStatus };
+  return { ok: true, ...baseStatus, durationMs };
 }
 
 module.exports = { findSpeaker, playNpcSocialVoiceCommand };

@@ -73,6 +73,72 @@ public static class WinAudioRecorder {
     [DllImport("winmm.dll")] public static extern int waveInReset(IntPtr hwi);
     [DllImport("winmm.dll")] public static extern int waveInClose(IntPtr hwi);
 
+    [DllImport("winmm.dll")] private static extern int waveOutOpen(out IntPtr output, UIntPtr device, ref WAVEFORMATEX format, IntPtr callback, IntPtr instance, uint flags);
+    [DllImport("winmm.dll")] private static extern int waveOutPrepareHeader(IntPtr output, IntPtr header, uint size);
+    [DllImport("winmm.dll")] private static extern int waveOutUnprepareHeader(IntPtr output, IntPtr header, uint size);
+    [DllImport("winmm.dll")] private static extern int waveOutWrite(IntPtr output, IntPtr header, uint size);
+    [DllImport("winmm.dll")] private static extern int waveOutReset(IntPtr output);
+    [DllImport("winmm.dll")] private static extern int waveOutClose(IntPtr output);
+    private static IntPtr pcmOutput = IntPtr.Zero;
+    private static readonly List<IntPtr> pcmHeaders = new List<IntPtr>();
+    private static readonly uint pcmHeaderSize = (uint)Marshal.SizeOf(typeof(WAVEHDR));
+
+    private static void CheckWaveOut(int result) {
+        if (result != 0) throw new InvalidOperationException("waveOut error " + result);
+    }
+
+    public static void OpenPcm() {
+        ClosePcm();
+        var format = new WAVEFORMATEX {
+            wFormatTag = 1, nChannels = 1, nSamplesPerSec = 24000,
+            nAvgBytesPerSec = 48000, nBlockAlign = 2, wBitsPerSample = 16
+        };
+        CheckWaveOut(waveOutOpen(out pcmOutput, new UIntPtr(UInt32.MaxValue), ref format, IntPtr.Zero, IntPtr.Zero, 0));
+    }
+
+    public static int PendingPcm() {
+        for (int i = pcmHeaders.Count - 1; i >= 0; i--) {
+            IntPtr pointer = pcmHeaders[i];
+            var header = (WAVEHDR)Marshal.PtrToStructure(pointer, typeof(WAVEHDR));
+            if ((header.dwFlags & 1) == 0) continue;
+            CheckWaveOut(waveOutUnprepareHeader(pcmOutput, pointer, pcmHeaderSize));
+            Marshal.FreeHGlobal(header.lpData);
+            Marshal.FreeHGlobal(pointer);
+            pcmHeaders.RemoveAt(i);
+        }
+        return pcmHeaders.Count;
+    }
+
+    public static void QueuePcm(string base64) {
+        if (pcmOutput == IntPtr.Zero) throw new InvalidOperationException("PCM output is closed.");
+        PendingPcm();
+        byte[] bytes = Convert.FromBase64String(base64);
+        IntPtr data = Marshal.AllocHGlobal(bytes.Length);
+        IntPtr pointer = Marshal.AllocHGlobal((int)pcmHeaderSize);
+        bool prepared = false;
+        try {
+            Marshal.Copy(bytes, 0, data, bytes.Length);
+            Marshal.StructureToPtr(new WAVEHDR { lpData = data, dwBufferLength = (uint)bytes.Length }, pointer, false);
+            CheckWaveOut(waveOutPrepareHeader(pcmOutput, pointer, pcmHeaderSize));
+            prepared = true;
+            CheckWaveOut(waveOutWrite(pcmOutput, pointer, pcmHeaderSize));
+            pcmHeaders.Add(pointer);
+        } catch {
+            if (prepared) waveOutUnprepareHeader(pcmOutput, pointer, pcmHeaderSize);
+            Marshal.FreeHGlobal(data);
+            Marshal.FreeHGlobal(pointer);
+            throw;
+        }
+    }
+
+    public static void ClosePcm() {
+        if (pcmOutput == IntPtr.Zero) return;
+        CheckWaveOut(waveOutReset(pcmOutput));
+        PendingPcm();
+        CheckWaveOut(waveOutClose(pcmOutput));
+        pcmOutput = IntPtr.Zero;
+    }
+
     private static IntPtr hWaveIn = IntPtr.Zero;
     private static IntPtr[] hdrPtrs = null;
     private static IntPtr[] dataPtrs = null;
@@ -464,7 +530,7 @@ public static class WinAudioRecorder {
 }
 "@
 
-Add-Type -TypeDefinition $csharp -Language CSharp
+Add-Type -TypeDefinition $csharp -Language CSharp -ErrorAction Stop
 try { [WinAudioRecorder]::waveOutSetVolume([IntPtr]::Zero, [uint32]::MaxValue) | Out-Null } catch {}
 
 $player = New-Object System.Media.SoundPlayer
@@ -545,7 +611,17 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
         }
         elseif ($cmd -eq "stop_play") {
             try { $player.Stop() } catch {}
+            [WinAudioRecorder]::ClosePcm()
             $resp = @{ id = $id; ok = $true } | ConvertTo-Json -Compress
+            [WinAudioRecorder]::WriteStdout($resp)
+        }
+        elseif ($cmd -eq "open_pcm" -or $cmd -eq "queue_pcm" -or $cmd -eq "pending_pcm" -or $cmd -eq "close_pcm") {
+            $pending = 0
+            if ($cmd -eq "open_pcm") { [WinAudioRecorder]::OpenPcm() }
+            elseif ($cmd -eq "queue_pcm") { [WinAudioRecorder]::QueuePcm([string]$req.pcm) }
+            elseif ($cmd -eq "pending_pcm") { $pending = [WinAudioRecorder]::PendingPcm() }
+            else { [WinAudioRecorder]::ClosePcm() }
+            $resp = @{ id = $id; ok = $true; pending = $pending } | ConvertTo-Json -Compress
             [WinAudioRecorder]::WriteStdout($resp)
         }
         elseif ($cmd -eq "sapi_tts") {
@@ -691,6 +767,7 @@ class WindowsAudioIO {
       }, 6500);
 
       this.proc.stdout.setEncoding("utf8");
+      this.proc.stderr.on("data", chunk => console.error("[Audio worker]", chunk.toString().trim()));
       this.proc.stdout.on("data", (chunk) => {
         this.stdoutBuf += chunk;
         let idx;
@@ -729,6 +806,8 @@ class WindowsAudioIO {
       });
 
       this.proc.on("exit", () => {
+        clearTimeout(initTimeout);
+        resolve();
         this.proc = null;
         this.ready = false;
         this.isRecording = false;
@@ -848,6 +927,7 @@ class WindowsAudioIO {
   }
 
   async stopPlayback() {
+    this.pcmPlaybackAbort?.abort();
     if (this.vadResumeTimer) {
       clearTimeout(this.vadResumeTimer);
       this.vadResumeTimer = null;
@@ -856,6 +936,49 @@ class WindowsAudioIO {
       }
     }
     return this.sendCommand("stop_play", {}, 3000);
+  }
+
+  async playPcmStream(createStream, onFirstAudio) {
+    const abort = new AbortController();
+    this.pcmPlaybackAbort = abort;
+    let opened = false;
+    let pausedVad = false;
+    let expectedEndAt = 0;
+    const command = async (id, args = {}) => {
+      const result = await this.sendCommand(id, args, 6000);
+      if (!result.ok) throw new Error(result.error || `Falha no áudio PCM (${id}).`);
+      return result;
+    };
+    try {
+      for await (const event of createStream(abort.signal)) {
+        abort.signal.throwIfAborted();
+        if (event.type !== "audio") continue;
+        const first = !opened;
+        if (first) {
+          if (this.isVadActive) {
+            await this.setVadPaused(true);
+            pausedVad = true;
+          }
+          abort.signal.throwIfAborted();
+          await command("open_pcm");
+          opened = true;
+        }
+        abort.signal.throwIfAborted();
+        await command("queue_pcm", { pcm: event.pcm.toString("base64") });
+        expectedEndAt = Math.max(expectedEndAt, Date.now()) + event.pcm.length / 48;
+        if (first) onFirstAudio(event);
+      }
+      while (opened && !abort.signal.aborted && (await command("pending_pcm")).pending > 0) {
+        if (Date.now() > expectedEndAt + 10000) throw new Error("A saída de áudio PCM parou de avançar.");
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+    } catch (error) {
+      if (!abort.signal.aborted) throw error;
+    } finally {
+      if (opened) await command("close_pcm").catch(() => {});
+      if (pausedVad && this.isVadActive) await this.setVadPaused(false).catch(() => {});
+      if (this.pcmPlaybackAbort === abort) this.pcmPlaybackAbort = null;
+    }
   }
 
   async synthesizeSapiFallbackPcm(text, rate = 2) {

@@ -107,6 +107,48 @@ test("transcribeWavBuffer uses Gemini STT when geminiKey is configured alongside
   );
 });
 
+test("transcribeWavBuffer sends Cohere Transcribe 2 Nano audio to the local server without API credentials", async () => {
+  const dummyWav = Buffer.alloc(3200, 1);
+  await withMockFetch(
+    async (url, options) => {
+      assert.equal(String(url), "http://127.0.0.1:8001/v1/audio/transcriptions");
+      assert.equal(options.method, "POST");
+      assert.equal(options.headers, undefined);
+      assert.deepEqual(Array.from(options.body.keys()), ["model", "language", "file"]);
+      assert.equal(options.body.get("model"), "cohere-transcribe-2.0-nano");
+      assert.equal(options.body.get("language"), "pt");
+      assert.match(options.body.get("file").name, /speech\.wav/);
+      return { ok: true, async json() { return { text: "Olá, sobrevivente." }; } };
+    },
+    async () => {
+      const result = await transcribeWavBuffer(
+        { sttProvider: "cohere" },
+        dummyWav
+      );
+      assert.equal(result.provider, "cohere-transcribe-2.0-nano-local");
+      assert.equal(result.transcript, "Olá, sobrevivente.");
+    }
+  );
+});
+
+test("selected local Cohere STT reports local-server failures without trying another provider", async () => {
+  const dummyWav = Buffer.alloc(3200, 1);
+  let calls = 0;
+  await withMockFetch(async () => {
+    calls += 1;
+    return { ok: false, status: 429, async text() { return "rate limited"; } };
+  }, async () => {
+    await assert.rejects(
+      () => transcribeWavBuffer({
+        sttProvider: "cohere",
+        groqKey: "gsk_test_key_that_is_long_enough"
+      }, dummyWav),
+      /Cohere STT local \(429\): rate limited/
+    );
+  });
+  assert.equal(calls, 1);
+});
+
 test("stt-live stream resampler preserves continuous sample count across chunk boundaries", () => {
   const resampler = sttLive.createStreamResampler(48000, 16000);
   const block1 = new Float32Array(2048);
@@ -157,8 +199,9 @@ test("stt-live composes committed and partial transcripts cleanly", () => {
   assert.equal(sttLive.formatLiveTranscript(committed, ""), "Olá pessoal. Tudo bem?");
 });
 
-test("Transcripter UI uses real-time mic and clear button without file upload or principal config button", () => {
+test("Transcriber UI uses real-time mic, editable text, and clear button without file upload", () => {
   const html = fs.readFileSync(path.join(__dirname, "..", "resources", "public", "index.html"), "utf8");
+  const appJs = fs.readFileSync(path.join(__dirname, "..", "resources", "public", "app.js"), "utf8");
   const serverJs = fs.readFileSync(path.join(__dirname, "..", "sources", "server.js"), "utf8");
 
   assert.doesNotMatch(html, /id="sttTestFile"/);
@@ -167,6 +210,18 @@ test("Transcripter UI uses real-time mic and clear button without file upload or
   assert.match(html, /id="btnSttMicToggle"/);
   assert.match(html, /id="btnSttClear"/);
   assert.match(html, /id="sttTestResult"/);
+  assert.match(html, /id="sttTestResult"[^>]*spellcheck="true"/);
+  assert.doesNotMatch(html, /<textarea[^>]*id="sttTestResult"[^>]*readonly/i);
+  assert.match(html, />Transcriber<\/button>/);
+  assert.match(appJs, /syncManualSttTranscriptEdit/);
+  assert.match(html, /id="sttProviderVerificationLabel"/);
+  assert.match(appJs, /Configurado nas Configurações:/);
+  assert.match(appJs, /recordSttProviderResult\(data\.provider\)/);
+  assert.match(appJs, /diferente do método configurado/);
+  assert.match(html, /<option value="cohere">Cohere Transcribe 2 Nano — local \(450M\)<\/option>/);
+  assert.match(html, /id="cohereSttGpu"/);
+  assert.match(html, /value="cuda:0">GPU NVIDIA — CUDA 0/);
+  assert.doesNotMatch(html, /id="cohereKey"/);
   assert.match(html, /src="\/stt-live\.js"/);
   assert.match(serverJs, /"\/stt-live\.js"/);
   assert.match(serverJs, /startWhisperServerIfSelected/);

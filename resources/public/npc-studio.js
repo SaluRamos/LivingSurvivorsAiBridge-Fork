@@ -803,6 +803,25 @@
       };
       return map[id] || id;
     }
+    if (p === "zonos3-mini") {
+      const map = {
+        Leonor: "Leonor (PT Fem)", Thiago: "Thiago (PT Masc)",
+        Savannah: "Savannah (EN Fem)", Wyatt: "Wyatt (EN Masc)",
+        Cillian: "Cillian (EN-IE Masc)", Imogen: "Imogen (EN-UK Fem)",
+        Jett: "Jett (EN Masc)", Morgana: "Morgana (EN Fem)",
+        Rupert: "Rupert (EN-UK Masc)", Sakura: "Sakura (EN Fem)",
+        Thaddeus: "Thaddeus (EN Masc)", Willow: "Willow (EN Fem)",
+        Rodrigo: "Rodrigo (ES Masc)", Ximena: "Ximena (ES Fem)",
+        Gaspard: "Gaspard (FR Masc)", Liesel: "Liesel (DE Fem)",
+        Wolfgang: "Wolfgang (DE Masc)", Ginevra: "Ginevra (IT Fem)",
+        Lorenzo: "Lorenzo (IT Masc)", Minjun: "Minjun (KO Masc)",
+        Seoyeon: "Seoyeon (KO Fem)", Haoran: "Haoran (ZH Masc)",
+        Meilin: "Meilin (ZH Fem)", Ananya: "Ananya (HI Fem)",
+        Arjun: "Arjun (HI Masc)", Chaitanya: "Chaitanya (TE Masc)",
+        Sravya: "Sravya (TE Fem)"
+      };
+      if (map[id]) return map[id];
+    }
     const prefixMap = {
       pf: "PT-BR Fem", pm: "PT-BR Masc", af: "EN-US Fem", am: "EN-US Masc",
       bf: "EN-UK Fem", bm: "EN-UK Masc", ef: "ES Fem", em: "ES Masc",
@@ -1356,25 +1375,41 @@
       if (t) addBoosts(t.xpBoosts);
     }
 
-    // Clamp 0..10 e remove skills zeradas (exceto Fitness e Strength que sempre aparecem)
+    // Clamp os níveis iniciais e inclui todas as habilidades, mesmo sem XPBoost.
     const majorSkills = [];
     const modSkills = { ...DEFAULT_MOD_SKILLS };
+    const activeTraitIds = [...(chosenTraits || []), ...(freeTraits || [])];
 
-    for (const [perk, rawLvl] of Object.entries(perkLevels)) {
+    const allPerks = [...Object.keys(PERK_DEFINITIONS)];
+    for (const perk of Object.keys(perkLevels)) {
+      if (!allPerks.includes(perk)) allPerks.push(perk);
+    }
+
+    for (const perk of allPerks) {
+      const rawLvl = perkLevels[perk] || 0;
       const level = Math.max(0, Math.min(10, Math.round(rawLvl)));
       const perkDef = PERK_DEFINITIONS[perk] || { label: perk, modKey: perk };
       if (perkDef.modKey && Object.prototype.hasOwnProperty.call(modSkills, perkDef.modKey)) {
         modSkills[perkDef.modKey] = level;
       }
-      if (level > 0 || perk === "Fitness" || perk === "Strength") {
-        majorSkills.push({
-          perk,
-          label: perkDef.label,
-          level,
-          isPassive: perk === "Fitness" || perk === "Strength",
-          xpBonus: level === 1 ? "+ 75%" : (level === 2 ? "+ 100%" : (level >= 3 ? "+ 125%" : ""))
-        });
-      }
+      const xpMultiplier = window.PzXpMultipliers.getBuildXpMultiplier({
+        perkId: perk,
+        boostLevel: level,
+        traitIds: activeTraitIds
+      });
+      const xpRate = window.PzXpMultipliers.getBuildXpRate({
+        perkId: perk,
+        boostLevel: level,
+        traitIds: activeTraitIds
+      });
+      majorSkills.push({
+        perk,
+        label: perkDef.label,
+        level,
+        xpMultiplier,
+        xpMultiplierLabel: window.PzXpMultipliers.formatXpMultiplier(xpMultiplier),
+        xpMultiplierTitle: `AddXP da Build 42: ×${xpRate.toLocaleString("pt-BR", { maximumFractionDigits: 3 })} de XP. Na escala 0,25× = ×1,00, isso equivale a ${window.PzXpMultipliers.formatXpMultiplier(xpMultiplier)}. Inclui XPBoost e traços que alteram ganho de XP. Não inclui sandbox nem multiplicadores temporários.`
+      });
     }
 
     majorSkills.sort((a, b) => a.label.localeCompare(b.label, "pt-BR"));
@@ -2245,7 +2280,7 @@
       disposeSpawnMap();
     }
     if (state.screen === "chat" && nextScreen !== "chat") {
-      window.LivingTranscripter?.stopExternal?.({ flushPending: false });
+      window.LivingTranscriber?.stopExternal?.({ flushPending: false });
     }
     state.screen = nextScreen;
     if (typeof nextScreen === "number" && nextScreen > 0) {
@@ -3132,15 +3167,16 @@
             <div class="ns-trait-action-row is-left">
               <button type="button" class="ns-btn ns-btn-sm" id="nsBtnRemoveTrait" ${canRemoveSelected ? "" : "disabled"}>&lt; Remover Traço</button>
             </div>
-            <div class="ns-pz-col-heading" style="margin-top:2px;"><span>Habilidades Principais</span></div>
+            <div class="ns-pz-col-heading" style="margin-top:2px;"><span>Habilidades e multiplicador de XP</span></div>
+            <div class="ns-skill-scale-note">Base do cálculo: 0,25× XP no jogo = 1,00× aqui</div>
             <div class="ns-pz-listbox ns-skills-list">
-              ${majorSkills.map((sk) => `
+              ${majorSkills.filter((sk) => sk.xpMultiplier !== 1).map((sk) => `
                 <div class="ns-skill-row">
                   <span class="ns-skill-name">${esc(sk.label)}</span>
                   <div class="ns-skill-segments" title="Nível ${sk.level}/10">
                     ${Array.from({ length: 10 }, (_, idx) => `<span class="ns-skill-seg ${idx < sk.level ? "is-filled" : ""}"></span>`).join("")}
                   </div>
-                  <span class="ns-skill-pct">${sk.isPassive ? "" : esc(sk.xpBonus)}</span>
+                  <span class="ns-skill-pct" title="${esc(sk.xpMultiplierTitle)}">${esc(sk.xpMultiplierLabel)}</span>
                 </div>
               `).join("")}
             </div>
@@ -5177,7 +5213,7 @@
     const target = state.characters.find((c) => c.id === npcId) || state.characters[0];
     if (!target) return;
     if (state.chatTargetId && state.chatTargetId !== target.id) {
-      window.LivingTranscripter?.stopExternal?.({ flushPending: false });
+      window.LivingTranscriber?.stopExternal?.({ flushPending: false });
     }
     state.chatTargetId = target.id;
     if (state.chatSenderKey === target.id) {
@@ -5192,7 +5228,7 @@
   }
 
   function applyChatMicDomState(container, targetNpc) {
-    const st = window.LivingTranscripter?.getState?.() || {};
+    const st = window.LivingTranscriber?.getState?.() || {};
     const active = Boolean(st.externalActive && (st.enabled || st.starting || st.inFlight));
     const btn = container?.querySelector("#nsChatMicBtn") || document.querySelector("#nsChatMicBtn");
     const statusEl = container?.querySelector("#nsChatMicStatus") || document.querySelector("#nsChatMicStatus");
@@ -5202,8 +5238,8 @@
       btn.classList.toggle("is-speaking", Boolean(st.externalActive && st.enabled && st.isSpeaking));
       btn.classList.toggle("is-transcribing", Boolean(st.externalActive && st.inFlight));
       btn.title = (st.externalActive && st.enabled)
-        ? "Parar microfone (Transcripter)"
-        : "Gravar áudio com Transcripter para preencher o texto";
+        ? "Parar microfone (Transcriber)"
+        : "Gravar áudio com Transcriber para preencher o texto";
     }
     if (statusEl) {
       if (!active) {
@@ -5211,24 +5247,24 @@
         statusEl.textContent = "";
       } else {
         statusEl.style.display = "flex";
-        if (st.starting) statusEl.textContent = "Iniciando microfone (Transcripter)...";
-        else if (st.inFlight) statusEl.textContent = "Transcrevendo áudio no Transcripter para o campo de texto...";
+        if (st.starting) statusEl.textContent = "Iniciando microfone (Transcriber)...";
+        else if (st.inFlight) statusEl.textContent = "Transcrevendo áudio no Transcriber para o campo de texto...";
         else if (st.isSpeaking) statusEl.textContent = "Captando voz... o texto aparecerá abaixo (não envia sozinho).";
-        else statusEl.textContent = "Ouvindo microfone (Transcripter)... fale ou clique no microfone para parar.";
+        else statusEl.textContent = "Ouvindo microfone (Transcriber)... fale ou clique no microfone para parar.";
       }
     }
   }
 
   async function toggleChatMicForTarget(targetNpc, container) {
     if (!targetNpc) return;
-    if (!window.LivingTranscripter || typeof window.LivingTranscripter.toggleForExternal !== "function") {
-      state.chatError = "Transcripter indisponível neste navegador.";
+    if (!window.LivingTranscriber || typeof window.LivingTranscriber.toggleForExternal !== "function") {
+      state.chatError = "Transcriber indisponível neste navegador.";
       renderCurrentScreen();
       return;
     }
     const basePrefix = String(state.chatInputByTarget[targetNpc.id] || "").trim();
     state.chatError = null;
-    await window.LivingTranscripter.toggleForExternal({
+    await window.LivingTranscriber.toggleForExternal({
       onTranscript(spokenText, _committed, _partial, meta) {
         const cleanSpoken = String(spokenText || "").trim();
         const combined = basePrefix
@@ -5248,7 +5284,7 @@
         applyChatMicDomState(container, targetNpc);
       },
       onError(errMsg) {
-        state.chatError = errMsg || "Erro no microfone/Transcripter.";
+        state.chatError = errMsg || "Erro no microfone/Transcriber.";
         renderCurrentScreen();
       }
     });
@@ -6013,7 +6049,7 @@
                   type="button"
                   class="ns-wa-mic-btn"
                   id="nsChatMicBtn"
-                  title="Gravar áudio com Transcripter para preencher o texto"
+                  title="Gravar áudio com Transcriber para preencher o texto"
                   aria-label="Gravar áudio e transcrever para o campo de texto"
                   ${state.chatSending ? "disabled" : ""}
                 >

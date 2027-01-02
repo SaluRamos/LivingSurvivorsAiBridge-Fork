@@ -5,10 +5,14 @@ import re
 import sys
 import threading
 import traceback
+from contextlib import closing
 import numpy as np
 from neutts import NeuTTSMini
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(os.path.dirname(BASE_DIR), "sources"))
+from tts_pcm_stream import send_pcm_stream
+
 LOCAL_MODELS_DIR = os.path.join(BASE_DIR, "models")
 PORT = int(os.environ.get("NEUTTS_MINI_PORT", "8883"))
 _HAS_LOCAL_MODEL = (
@@ -307,6 +311,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self._send_json(503, {"error": "Japones indisponivel: falta o dicionario neutts-mini-tts/models/japanese/sys.dic. Salve o Token Hugging Face no painel para baixar automaticamente."})
                 return
             chunks = split_text_chunks(text, max_chars=240)
+
+            if data.get("stream") is True:
+                def stream_pcm():
+                    if int(getattr(MODEL, "sample_rate", 24000)) != 24000:
+                        raise ValueError("Streaming NeuTTS requer saída de 24 kHz.")
+                    for chunk in chunks:
+                        with closing(MODEL.infer_stream(chunk, speaker=speaker, language=lang)) as audio:
+                            for wav in audio:
+                                arr = np.asarray(wav, dtype=np.float32).reshape(-1)
+                                if arr.size:
+                                    yield (np.clip(arr, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
+
+                with LOCK:
+                    send_pcm_stream(self, closing(stream_pcm()), {"X-NeuTTS-Voice": speaker})
+                return
 
             audio_parts = []
             with LOCK:

@@ -7,24 +7,30 @@ node_modules/
 *.pcm
 
 # Ambiente Python e modelos locais (baixados localmente)
+sources/__pycache__/
 kokoro-tts/.venv/
 kokoro-tts/models/
 kokoro-tts/__pycache__/
 chatterbox-tts/.venv/
 chatterbox-tts/__pycache__/
-qwen3-tts/.venv/
-qwen3-tts/__pycache__/
+chatterbox-multilingual-tts/.venv/
+chatterbox-multilingual-tts/__pycache__/
 neutts-mini-tts/.venv/
 neutts-mini-tts/models/
 neutts-mini-tts/__pycache__/
+zonos3-mini-tts/.venv/
+zonos3-mini-tts/__pycache__/
 whisper-stt/.venv/
 whisper-stt/models/
 whisper-stt/__pycache__/
+cohere-stt/.venv/
+cohere-stt/__pycache__/
 *.onnx
 *.bin
 *.gguf
 
 # Dados locais gerados em runtime
+resources/vision-models/
 resources/animation-previews/
 generated-survivors.json
 character-memories.json

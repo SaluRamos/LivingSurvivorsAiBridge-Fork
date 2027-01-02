@@ -5,16 +5,19 @@
 
 const fs = require("fs");
 const path = require("path");
-const { speakElenaReply } = require("../voice-engine");
+const { speakElenaReply, streamElenaReply } = require("../voice-engine");
+const { writeTtsEvent } = require("../tts-stream");
 const lmGpu = require("../lmstudio-gpu");
-const { getAllTtsModels } = require("../tts-models");
+const { getAllTtsModels, getTtsModelInfo } = require("../tts-models");
+const { listKokoroCudaDevices } = require("../kokoro-setup");
 const { getAllLlmProviders } = require("../providers/llm/registry");
 const { getConfig, saveConfig, addLog } = require("../config-store");
 const {
   startKokoroServerIfInstalled,
   startChatterboxServerIfSelected,
-  startQwen3ServerIfSelected,
-  startNeuTtsMiniServerIfSelected
+  startChatterboxMultilingualIfSelected,
+  startNeuTtsMiniServerIfSelected,
+  startZonos3MiniServerIfSelected
 } = require("../tts-servers");
 
 module.exports = async function handleProviderRoutes(req, res, url) {
@@ -90,65 +93,6 @@ module.exports = async function handleProviderRoutes(req, res, url) {
     return true;
   }
 
-  // API: Listar GPUs disponíveis para o Qwen3-TTS 0.6B (CUDA + CPU)
-  if (url.pathname === "/api/qwen3/devices" && req.method === "GET") {
-    const baseUrl = String(config.qwen3Url || "http://127.0.0.1:8882").replace(/\/+$/, "");
-    let devices = [
-      { id: "auto", label: "Automático (CUDA se disponível, senão CPU)" },
-      { id: "cuda:0", label: "CUDA 0 (GPU NVIDIA)" },
-      { id: "cpu", label: "CPU (Processador — Lento)" }
-    ];
-    let activeDevice = config.qwen3Gpu || "auto";
-    let online = false;
-    try {
-      const q3Res = await fetch(`${baseUrl}/devices`, { signal: AbortSignal.timeout(2500) });
-      if (q3Res.ok) {
-        const q3Data = await q3Res.json();
-        if (Array.isArray(q3Data.devices) && q3Data.devices.length > 0) devices = q3Data.devices;
-        if (q3Data.activeDevice) activeDevice = q3Data.activeDevice;
-        online = true;
-      }
-    } catch (e) {}
-    res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
-    res.end(JSON.stringify({ ok: true, online, activeDevice, selectedGpu: config.qwen3Gpu || "auto", devices }));
-    return true;
-  }
-
-  // API: Aplicar e salvar GPU do Qwen3-TTS 0.6B
-  if (url.pathname === "/api/qwen3/gpu" && req.method === "POST") {
-    let body = "";
-    req.on("data", chunk => body += chunk);
-    req.on("end", async () => {
-      try {
-        const payload = JSON.parse(body || "{}");
-        const device = String(payload.device || "auto").trim();
-        saveConfig({ qwen3Gpu: device });
-        const baseUrl = String(config.qwen3Url || "http://127.0.0.1:8882").replace(/\/+$/, "");
-        let used = device;
-        try {
-          const q3Res = await fetch(`${baseUrl}/device`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ device }),
-            signal: AbortSignal.timeout(30000)
-          });
-          const q3Data = await q3Res.json();
-          if (!q3Res.ok || !q3Data.ok) throw new Error(q3Data.error || `HTTP ${q3Res.status}`);
-          used = q3Data.device || device;
-        } catch (q3Err) {
-          addLog("AVISO", `GPU do Qwen3-TTS salva (${device}), será usada ao iniciar o motor: ${q3Err.message}`);
-        }
-        addLog("VOZ", `Dispositivo do Qwen3-TTS alterado para [${used}] e salvo nas configurações!`);
-        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
-        res.end(JSON.stringify({ ok: true, device: used, message: `Qwen3-TTS configurado para [${used}] e salvo!` }));
-      } catch (err) {
-        res.writeHead(500, { "Content-Type": "application/json; charset=utf-8" });
-        res.end(JSON.stringify({ ok: false, error: err.message }));
-      }
-    });
-    return true;
-  }
-
   // API: Listar GPUs disponíveis para o Chatterbox Turbo (CUDA + CPU)
   if (url.pathname === "/api/chatterbox/devices" && req.method === "GET") {
     const baseUrl = String(config.chatterboxUrl || "http://127.0.0.1:8881").replace(/\/+$/, "");
@@ -208,11 +152,121 @@ module.exports = async function handleProviderRoutes(req, res, url) {
     return true;
   }
 
-  // API: Listar GPUs disponíveis para o Kokoro-TTS (DirectML + CPU)
+  const multilingual = getTtsModelInfo("chatterbox-multilingual");
+  if (url.pathname === "/api/chatterbox-multilingual/devices" && req.method === "GET") {
+    const baseUrl = String(config[multilingual.configUrlKey] || multilingual.defaultUrl).replace(/\/+$/, "");
+    const selectedGpu = config[multilingual.configGpuKey] || "auto";
+    let activeDevice = null;
+    let devices;
+    try {
+      const upstream = await fetch(`${baseUrl}/devices`, { signal: AbortSignal.timeout(2000) });
+      if (upstream.ok) {
+        const data = await upstream.json();
+        if (Array.isArray(data.devices)) devices = data.devices;
+        activeDevice = data.activeDevice || null;
+      }
+    } catch {}
+    devices ??= [...await listKokoroCudaDevices(), { id: "cpu", label: "CPU (Processador)" }];
+    devices.unshift({ id: "auto", label: "Automático (CUDA se disponível, senão CPU)" });
+    res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+    res.end(JSON.stringify({ ok: true, online: Boolean(activeDevice), activeDevice, selectedGpu, devices }));
+    return true;
+  }
+
+  if (url.pathname === "/api/chatterbox-multilingual/gpu" && req.method === "POST") {
+    let body = "";
+    req.on("data", chunk => { body += chunk; });
+    req.on("end", async () => {
+      let status = 400;
+      try {
+        const device = String(JSON.parse(body || "{}").device || "auto").trim().toLowerCase();
+        if (!/^(auto|cpu|cuda:\d+)$/.test(device)) throw new Error("Dispositivo inválido.");
+        const baseUrl = String(config[multilingual.configUrlKey] || multilingual.defaultUrl).replace(/\/+$/, "");
+        const health = await fetch(`${baseUrl}/health`, { signal: AbortSignal.timeout(2000) }).catch(() => null);
+        let activeDevice = null;
+        if (health?.ok) {
+          status = 503;
+          const upstream = await fetch(`${baseUrl}/device`, {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ device }), signal: AbortSignal.timeout(120000)
+          });
+          const data = await upstream.json();
+          if (!upstream.ok || !data.ok) throw new Error(data.error || `HTTP ${upstream.status}`);
+          activeDevice = data.device;
+        }
+        saveConfig({ [multilingual.configGpuKey]: device });
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: true, selectedGpu: device, activeDevice, applied: Boolean(activeDevice),
+          message: activeDevice ? `Dispositivo ativo: ${activeDevice}.` : `Dispositivo ${device} salvo para a próxima inicialização do motor.` }));
+      } catch (error) {
+        addLog("ERRO", `${multilingual.shortLabel}: ${error.message}`);
+        res.writeHead(status, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: error.message }));
+      }
+    });
+    return true;
+  }
+
+  const zonos3Mini = getTtsModelInfo("zonos3-mini");
+  if (url.pathname === "/api/zonos3-mini/devices" && req.method === "GET") {
+    const baseUrl = String(config[zonos3Mini.configUrlKey] || zonos3Mini.defaultUrl).replace(/\/+$/, "");
+    const selectedGpu = config[zonos3Mini.configGpuKey] || "auto";
+    let activeDevice = null;
+    let devices;
+    try {
+      const upstream = await fetch(`${baseUrl}/devices`, { signal: AbortSignal.timeout(2000) });
+      if (upstream.ok) {
+        const data = await upstream.json();
+        if (Array.isArray(data.devices)) devices = data.devices;
+        activeDevice = data.activeDevice || null;
+      }
+    } catch {}
+    devices ??= [...await listKokoroCudaDevices(), { id: "cpu", label: "CPU (Processador)" }];
+    devices.unshift({ id: "auto", label: "Automático (CUDA se disponível, senão CPU)" });
+    res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+    res.end(JSON.stringify({ ok: true, online: Boolean(activeDevice), activeDevice, selectedGpu, devices }));
+    return true;
+  }
+
+  if (url.pathname === "/api/zonos3-mini/gpu" && req.method === "POST") {
+    let body = "";
+    req.on("data", chunk => { body += chunk; });
+    req.on("end", async () => {
+      let status = 400;
+      try {
+        const device = String(JSON.parse(body || "{}").device || "auto").trim().toLowerCase();
+        if (!/^(auto|cpu|cuda:\d+)$/.test(device)) throw new Error("Dispositivo inválido.");
+        const baseUrl = String(config[zonos3Mini.configUrlKey] || zonos3Mini.defaultUrl).replace(/\/+$/, "");
+        const health = await fetch(`${baseUrl}/health`, { signal: AbortSignal.timeout(2000) }).catch(() => null);
+        let activeDevice = null;
+        if (health?.ok) {
+          status = 503;
+          const upstream = await fetch(`${baseUrl}/device`, {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ device }), signal: AbortSignal.timeout(120000)
+          });
+          const data = await upstream.json();
+          if (!upstream.ok || !data.ok) throw new Error(data.error || `HTTP ${upstream.status}`);
+          activeDevice = data.device;
+        }
+        saveConfig({ [zonos3Mini.configGpuKey]: device });
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: true, selectedGpu: device, activeDevice, applied: Boolean(activeDevice),
+          message: activeDevice ? `Dispositivo ativo: ${activeDevice}.` : `Dispositivo ${device} salvo para a próxima inicialização do motor.` }));
+      } catch (error) {
+        addLog("ERRO", `${zonos3Mini.shortLabel}: ${error.message}`);
+        res.writeHead(status, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: error.message }));
+      }
+    });
+    return true;
+  }
+
+  // API: Listar os dispositivos do Kokoro e as GPUs CUDA disponíveis para instalação
   if (url.pathname === "/api/kokoro/devices" && req.method === "GET") {
     const baseUrl = String(config.kokoroUrl || "http://127.0.0.1:8880").replace(/\/+$/, "");
     let devices = [{ id: "cpu", label: "CPU (Processador — Padrão)" }];
-    let activeDevice = config.kokoroGpu || "cpu";
+    let activeDevice = null;
     let online = false;
     try {
       const kRes = await fetch(`${baseUrl}/devices`, { signal: AbortSignal.timeout(2500) });
@@ -231,6 +285,9 @@ module.exports = async function handleProviderRoutes(req, res, url) {
         });
       } catch (e) {}
     }
+    for (const device of await listKokoroCudaDevices()) {
+      if (!devices.some(entry => entry.id === device.id)) devices.push(device);
+    }
     res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
     res.end(JSON.stringify({ ok: true, online, activeDevice, selectedGpu: config.kokoroGpu || "cpu", devices }));
     return true;
@@ -244,6 +301,7 @@ module.exports = async function handleProviderRoutes(req, res, url) {
       try {
         const payload = JSON.parse(body || "{}");
         const device = String(payload.device || "cpu").trim();
+        if (!/^(cpu|(?:cuda|dml):\d+)$/.test(device)) throw new Error("Dispositivo Kokoro inválido.");
         saveConfig({ kokoroGpu: device });
         const baseUrl = String(config.kokoroUrl || "http://127.0.0.1:8880").replace(/\/+$/, "");
         let used = device;
@@ -260,11 +318,15 @@ module.exports = async function handleProviderRoutes(req, res, url) {
           }
           used = kData.device || device;
         } catch (kErr) {
-          addLog("AVISO", `GPU do Kokoro salva (${device}), será usada ao iniciar o Kokoro: ${kErr.message}`);
+          const message = `Dispositivo [${device}] salvo. Reinicie o Bridge para aplicá-lo. ${kErr.message}`;
+          addLog("AVISO", message);
+          res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+          res.end(JSON.stringify({ ok: true, device, applied: false, message }));
+          return;
         }
         addLog("VOZ", `Dispositivo do Kokoro-TTS alterado para [${used}] e salvo nas configurações!`);
         res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
-        res.end(JSON.stringify({ ok: true, device: used, message: `Kokoro-TTS configurado para [${used}] e salvo!` }));
+        res.end(JSON.stringify({ ok: true, device: used, applied: true, message: `Kokoro-TTS configurado para [${used}] e salvo!` }));
       } catch (e) {
         res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
         res.end(JSON.stringify({ ok: false, error: e.message }));
@@ -306,9 +368,9 @@ module.exports = async function handleProviderRoutes(req, res, url) {
       : (activeProvider === "neutts-mini" ? neuttsMiniVoices : fallbackVoices);
     let engineOnline = false;
     let engineUrl = "";
-    if (activeProvider === "kokoro") engineUrl = config.kokoroUrl || "http://127.0.0.1:8880";
+    if (modelInfo.id === activeProvider && modelInfo.configUrlKey) engineUrl = config[modelInfo.configUrlKey] || modelInfo.defaultUrl;
+    else if (activeProvider === "kokoro") engineUrl = config.kokoroUrl || "http://127.0.0.1:8880";
     else if (activeProvider === "chatterbox-turbo") engineUrl = config.chatterboxUrl || "http://127.0.0.1:8881";
-    else if (activeProvider === "qwen3-tts") engineUrl = config.qwen3Url || "http://127.0.0.1:8882";
     else if (activeProvider === "neutts-mini") engineUrl = config.neuttsMiniUrl || "http://127.0.0.1:8883";
 
     if (engineUrl) {
@@ -401,23 +463,55 @@ module.exports = async function handleProviderRoutes(req, res, url) {
         const activeTts = String(config.ttsProvider || "kokoro").toLowerCase();
         if (activeTts === "neutts-mini") {
           await startNeuTtsMiniServerIfSelected(false);
-        } else if (activeTts === "qwen3-tts") {
-          await startQwen3ServerIfSelected();
         } else if (activeTts === "chatterbox-turbo") {
           await startChatterboxServerIfSelected();
+        } else if (activeTts === multilingual.id) {
+          await startChatterboxMultilingualIfSelected();
+        } else if (activeTts === zonos3Mini.id) {
+          await startZonos3MiniServerIfSelected();
         } else if (activeTts === "kokoro") {
           await startKokoroServerIfInstalled();
         }
 
         const voiceDesc = aiMeta.kokoroVoice || (survivor ? survivor.fullname : "NPC");
         addLog("VOZ", `Testando voz [${voiceDesc}] (${commMode}, ${langCode}, pitch=${aiMeta.pitchFactor ?? "auto"}): "${sampleLine.slice(0, 70)}${sampleLine.length > 70 ? "..." : ""}"`);
-        const vRes = await speakElenaReply(config, sampleLine, sampleCtx, addLog, aiMeta, survivor);
+        if (payload.stream === true) {
+          if (res.destroyed) return;
+          const abort = new AbortController();
+          const onClose = () => abort.abort();
+          res.once("close", onClose);
+          try {
+            for await (const event of streamElenaReply(config, sampleLine, sampleCtx, addLog, aiMeta, survivor, abort.signal)) {
+              if (!res.headersSent) {
+                res.writeHead(200, { "Content-Type": "application/x-ndjson; charset=utf-8", "Cache-Control": "no-store" });
+              }
+              const data = event.type === "audio" ? { ...event, pcm: event.pcm.toString("base64") } : event;
+              await writeTtsEvent(res, data, abort.signal);
+            }
+            res.end();
+          } catch (error) {
+            if (abort.signal.aborted) return;
+            addLog("ERRO", `Falha no streaming TTS: ${error.message}`);
+            if (res.headersSent) {
+              res.end(JSON.stringify({ type: "error", error: error.message }) + "\n");
+            } else {
+              res.writeHead(503, { "Content-Type": "application/json; charset=utf-8" });
+              res.end(JSON.stringify({ success: false, error: error.message }));
+            }
+          } finally {
+            res.off("close", onClose);
+          }
+          return;
+        }
+        const vRes = await speakElenaReply(config, sampleLine, sampleCtx, addLog, aiMeta, survivor, {
+          browserPlayback: payload.browserPlayback === true
+        });
         if (!vRes || !vRes.ok) {
           res.writeHead(503, { "Content-Type": "application/json; charset=utf-8" });
           res.end(JSON.stringify({ success: false, error: vRes?.error || `Falha no TTS (${vRes?.reason || "desconhecido"}).`, voice: vRes }));
           return;
         }
-        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
         res.end(JSON.stringify({ success: true, voice: vRes, text: sampleLine }));
       } catch (err) {
         addLog("ERRO", `Erro no teste de voz: ${err.message}`);

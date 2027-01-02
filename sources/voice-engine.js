@@ -1,31 +1,21 @@
 /**
  * Living Survivors AI - voice-engine.js
- * Motor de Sintese de Voz Infantil Emocional da Clementine (12 anos - Voz fixa "Leda" + Formant/Pitch Infantil)
- * com Pool Multi-Modelo Gemini TTS (evita queda para voz robotica em limite 429),
- * Cache em RAM e Processador DSP de Walkie-Talkie em Alto Volume (AGC + Limiter).
+ * Motor de Sintese de Voz e Processador DSP de Walkie-Talkie em Alto Volume (AGC + Limiter).
  */
 
 const fs = require("fs");
 const path = require("path");
 const os = require("os");
 const { audioIO } = require("./audio-io");
+const { getTtsModelInfo } = require("./tts-models");
+const { decodePcmEvents, splitTtsSentences } = require("./tts-stream");
 
 const SAMPLE_RATE = 24000;
-const CLEMENTINE_VOICE_NAME = "Leda";
-// Elevacao de formantes e pitch (+24% / ~+3.8 semitons) sobre a voz juvenil "Leda",
-// produzindo comprovadamente o timbre genuino, doce e natural da Clarice (12 anos)!
 const CHILD_PITCH_FACTOR = 1.24;
 
 // Perfis vocais FIXOS e EXCLUSIVOS para cada sobrevivente do mod:
-// - Clarice (12 anos): Voz fixa "Leda" + pitchFactor 1.24 (intocada, exatamente como aprovado!)
-// - Frank (~50 anos): Voz masculina grave e calejada de veterano de 50 anos ("Enceladus", ~102 Hz)
-// - Hannah (~25 anos): Voz feminina jovem-adulta firme de 25 anos ("Aoede", ~196 Hz)
-// - Daniel (~30 anos): Voz masculina jovem-adulta agil de 30 anos ("Puck", ~132 Hz)
-// - Xerife Marcus Vance (~45 anos): Voz masculina forte, grave e imponente de lider de 45 anos ("Charon", ~112 Hz)
-// - O Comandante: Voz masculina fria, grave e ameacadora de vilao ("Fenrir", pitchFactor 0.88)
 const SURVIVOR_VOICE_PROFILES = {
   survivor_clementine_01: {
-    voiceName: "Leda",
     kokoroVoice: "pf_dora",
     kokoroPitch: 1.18,
     pitchFactor: 1.24,
@@ -35,7 +25,6 @@ const SURVIVOR_VOICE_PROFILES = {
     sapiRate: 1
   },
   survivor_elena_01: {
-    voiceName: "Leda",
     kokoroVoice: "pf_dora",
     kokoroPitch: 1.18,
     pitchFactor: 1.24,
@@ -45,52 +34,42 @@ const SURVIVOR_VOICE_PROFILES = {
     sapiRate: 1
   },
   survivor_kenny_01: {
-    voiceName: "Enceladus",
     kokoroVoice: "pm_santa",
     kokoroPitch: 0.96,
     pitchFactor: 0.98,
     highPassHz: 110,
-    stylePrompt: "Say naturally in Portuguese:",
     label: "FRANK_HOMEM_50A",
     sapiRate: -1
   },
   survivor_maggie_01: {
-    voiceName: "Aoede",
     kokoroVoice: "pf_dora",
     kokoroPitch: 1.00,
     pitchFactor: 1.00,
     highPassHz: 170,
-    stylePrompt: "Say naturally in Portuguese:",
     label: "HANNAH_MULHER_25A",
     sapiRate: 0
   },
   survivor_glenn_01: {
-    voiceName: "Puck",
     kokoroVoice: "pm_alex",
     kokoroPitch: 1.00,
     pitchFactor: 1.00,
     highPassHz: 120,
-    stylePrompt: "Say naturally in Portuguese:",
     label: "DANIEL_HOMEM_30A",
     sapiRate: 1
   },
   survivor_rick_01: {
-    voiceName: "Charon",
     kokoroVoice: "pm_alex",
     kokoroPitch: 0.94,
     pitchFactor: 1.00,
     highPassHz: 110,
-    stylePrompt: "Say naturally in Portuguese:",
     label: "MARCUS_FORTE_45A",
     sapiRate: -1
   },
   survivor_governor_01: {
-    voiceName: "Fenrir",
     kokoroVoice: "pm_santa",
     kokoroPitch: 0.88,
     pitchFactor: 0.88,
     highPassHz: 95,
-    stylePrompt: "Say coldly, menacingly and arrogantly like a ruthless villain in Portuguese:",
     label: "COMANDANTE_VILAO",
     sapiRate: -2
   }
@@ -123,7 +102,6 @@ function getSurvivorVoiceProfile(survivor = null, questContext = null, aiMeta = 
       ? String(survivor.fullname).toUpperCase().replace(/\s+/g, "_")
       : customVoice.toUpperCase();
     return {
-      voiceName: isMale ? (age >= 42 ? "Charon" : "Puck") : "Aoede",
       kokoroVoice: customVoice,
       kokoroPitch: pitch,
       pitchFactor: pitch,
@@ -141,7 +119,6 @@ function getSurvivorVoiceProfile(survivor = null, questContext = null, aiMeta = 
     return SURVIVOR_VOICE_PROFILES.survivor_glenn_01;
   }
   return {
-    voiceName: "Aoede",
     kokoroVoice: "pf_dora",
     kokoroPitch: 1.0,
     pitchFactor: 1.0,
@@ -151,17 +128,6 @@ function getSurvivorVoiceProfile(survivor = null, questContext = null, aiMeta = 
     sapiRate: 0
   };
 }
-
-// Pool de modelos Gemini TTS (priorizando gemini-3.8-flash-lite-tts e gemini-3.1-flash-tts-preview de alta disponibilidade):
-const GEMINI_TTS_MODELS = [
-  "gemini-3.8-flash-lite-tts",
-  "gemini-3.1-flash-tts-preview",
-  "gemini-3.8-flash-tts",
-  "gemini-2.5-flash-preview-tts",
-  "gemini-2.5-pro-preview-tts"
-];
-
-const modelCooldownUntil = new Map();
 
 // Fila FIFO de reproducao de voz: garante que nenhum NPC seja cortado no meio de uma fala
 // (ex.: Clementine lendo a carta dos pais) quando outra mensagem chegar logo em seguida!
@@ -178,6 +144,18 @@ async function drainVoicePlaybackQueue() {
   try {
     while (voicePlaybackQueue.length > 0) {
       const item = voicePlaybackQueue.shift();
+      if (item?.playStream) {
+        try {
+          const result = await item.playStream();
+          item.resolveFinish?.(result || { ok: true });
+        } catch (error) {
+          item.onLog?.("ERRO", `Falha na reprodução TTS em streaming: ${error.message}`);
+          item.resolveFinish?.({ ok: false, error: error.message });
+        } finally {
+          item.resolveStart(null);
+        }
+        continue;
+      }
       if (!item || !item.wavPath || !fs.existsSync(item.wavPath)) {
         if (item && typeof item.resolveStart === "function") {
           item.resolveStart(Date.now());
@@ -309,129 +287,6 @@ function extractRawPcm24k(audioBuf) {
     return audioBuf.subarray(44);
   }
   return audioBuf;
-}
-
-// Monta apenas o prefixo curto oficial em ingles para os modelos 2.5/3.1 (os modelos 3.8 recebem SOMENTE spokenText!)
-function buildShortStylePrefix(questContext, aiMeta = {}) {
-  const mode = questContext?.communicationMode || "RADIO";
-  const stage = questContext?.stage || "STAGE_1_HOUSE_JOURNEY";
-  const urg = questContext?.urgencyLevel || "MODERADA";
-  const mood = String(aiMeta?.mood || "").toUpperCase();
-  const isAngry = mood === "ANGRY" || aiMeta?.offTopic === true || (typeof aiMeta?.trustDelta === "number" && aiMeta.trustDelta <= -4);
-  const isHeartbroken =
-    mood === "HEARTBROKEN" ||
-    mood === "CRYING" ||
-    aiMeta?.parentsDeathAcknowledged === true ||
-    stage === "STAGE_5_TOLD_CLEM_BY_RADIO";
-
-  if (isAngry) {
-    return "Say in an upset, angry young girl voice (12 years old):";
-  }
-
-  if (isHeartbroken) {
-    return "Say slowly in a heartbroken, crying, trembling young girl voice (12 years old):";
-  }
-
-  if (mode !== "RADIO") {
-    if (stage === "STAGE_2_CLEM_RESCUED") {
-      return "Say in a sweet, hopeful, slightly scared young girl voice (12 years old):";
-    }
-    return "Say in a gentle, emotional young girl voice (12 years old):";
-  }
-
-  if (urg === "CRITICA") {
-    return "Say in a terrified, crying, breathless young girl voice (12 years old):";
-  }
-  return "Say in a scared, innocent, pleading young girl voice (12 years old):";
-}
-
-async function callGeminiEmotionalTts(geminiKey, spokenText, questContext, aiMeta = {}, onLog = null, survivor = null) {
-  if (!geminiKey) {
-    throw new Error("Sem geminiKey para Gemini TTS.");
-  }
-
-  const profile = getSurvivorVoiceProfile(survivor, questContext, aiMeta);
-  const voiceName = profile.voiceName || CLEMENTINE_VOICE_NAME;
-
-  let lastErr = null;
-  const retryDelays = [0, 2000, 3500, 5000];
-
-  for (let pass = 0; pass < retryDelays.length; pass++) {
-    if (retryDelays[pass] > 0) {
-      await sleep(retryDelays[pass]);
-    }
-
-    const now = Date.now();
-    const orderedEntries = [
-      ...GEMINI_TTS_MODELS.filter((m) => (modelCooldownUntil.get(m) || 0) <= now),
-      ...GEMINI_TTS_MODELS.filter((m) => (modelCooldownUntil.get(m) || 0) > now)
-    ];
-
-    for (const model of orderedEntries) {
-      if (pass === 0 && (modelCooldownUntil.get(model) || 0) > Date.now()) {
-        continue;
-      }
-
-      const useStylePrefix = !model.includes("3.8") && !profile.isChild && profile.stylePrompt;
-      const textPayload = useStylePrefix ? `${profile.stylePrompt} ${spokenText}` : spokenText;
-
-      const body = {
-        contents: [
-          {
-            parts: [{ text: textPayload }]
-          }
-        ],
-        generationConfig: {
-          responseModalities: ["AUDIO"],
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: {
-                voiceName: voiceName
-              }
-            }
-          }
-        }
-      };
-
-      try {
-        const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${geminiKey}`;
-        const res = await fetch(url, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(body),
-          signal: AbortSignal.timeout(7500)
-        });
-
-        if (!res.ok) {
-          const errTxt = await res.text();
-          if (res.status === 429 || res.status === 503) {
-            const isDaily = /PerDay|daily|QuotaExceeded/i.test(errTxt) && !model.includes("lite") && !model.includes("3.1");
-            modelCooldownUntil.set(model, Date.now() + (isDaily ? 10 * 60 * 1000 : 18 * 1000));
-          } else if (res.status === 404) {
-            modelCooldownUntil.set(model, Date.now() + 60 * 60 * 1000);
-          }
-          lastErr = new Error(`Gemini TTS HTTP ${res.status} (${model}): ${errTxt.slice(0, 140)}`);
-          continue;
-        }
-
-        const json = await res.json();
-        const inline = json.candidates?.[0]?.content?.parts?.[0]?.inlineData;
-        if (!inline || !inline.data) {
-          lastErr = new Error(`Gemini TTS (${model}) retornou payload sem inlineData de audio.`);
-          continue;
-        }
-
-        const rawBytes = Buffer.from(inline.data, "base64");
-        const pcm24k = extractRawPcm24k(rawBytes);
-
-        return { pcm: pcm24k, modelUsed: model, profile };
-      } catch (e) {
-        lastErr = e;
-      }
-    }
-  }
-
-  throw lastErr || new Error(`Falha ao sintetizar voz ${voiceName} no Gemini TTS.`);
 }
 
 // ---------------------------------------------------------------------------
@@ -797,7 +652,7 @@ function resolveKokoroLang(questContext) {
   return "pt-br";
 }
 
-async function callKokoroTts(kokoroUrl, spokenText, questContext, survivor, aiMeta = {}) {
+async function callKokoroTts(kokoroUrl, spokenText, questContext, survivor, aiMeta = {}, expectedDevice, options = {}) {
   const baseUrl = String(kokoroUrl || "http://127.0.0.1:8880").replace(/\/+$/, "");
   const profile = getSurvivorVoiceProfile(survivor, questContext, aiMeta);
   const voice = aiMeta?.kokoroVoice || profile.kokoroVoice || "pf_dora";
@@ -812,25 +667,37 @@ async function callKokoroTts(kokoroUrl, spokenText, questContext, survivor, aiMe
       text: spokenText,
       voice: voice,
       lang: lang,
-      speed: speed
+      speed,
+      ...(options.stream ? { stream: true } : {})
     }),
-    signal: AbortSignal.timeout(12000)
+    signal: ttsSignal(options, options.stream ? 60000 : 12000)
   });
 
   if (!res.ok) {
     const errText = await res.text();
     throw new Error(`Erro Kokoro (${res.status}): ${errText.slice(0, 120)}`);
   }
+  const device = res.headers?.get("X-TTS-Device");
+  if (expectedDevice?.startsWith("cuda:") && device !== expectedDevice) {
+    await res.body?.cancel();
+    throw new Error(`Dispositivo Kokoro ativo: ${device || "desconhecido"}. Esperado: ${expectedDevice}. Reinicie o Bridge.`);
+  }
+  if (options.stream) return { chunks: decodePcmEvents(res), voice, device };
 
   const ab = await res.arrayBuffer();
   const pcm = Buffer.from(ab);
   if (pcm.length < 64) {
     throw new Error("Kokoro retornou audio vazio");
   }
-  return { pcm, voice };
+  return { pcm, voice, device };
 }
 
-async function callChatterboxTurboTts(chatterboxUrl, spokenText, aiMeta = {}, survivor = null) {
+function ttsSignal(options, timeoutMs) {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  return options.signal ? AbortSignal.any([timeout, options.signal]) : timeout;
+}
+
+async function callChatterboxTurboTts(chatterboxUrl, spokenText, aiMeta = {}, survivor = null, options = {}) {
   const baseUrl = String(chatterboxUrl || "http://127.0.0.1:8881").replace(/\/+$/, "");
   const voice = String(aiMeta?.kokoroVoice || aiMeta?.voice || survivor?.kokoroVoice || "pf_dora").trim();
   const res = await fetch(`${baseUrl}/tts`, {
@@ -841,7 +708,7 @@ async function callChatterboxTurboTts(chatterboxUrl, spokenText, aiMeta = {}, su
       voice,
       audio_prompt_path: aiMeta?.audioPromptPath || ""
     }),
-    signal: AbortSignal.timeout(25000)
+    signal: ttsSignal(options, 25000)
   });
   if (!res.ok) {
     const errText = await res.text();
@@ -855,33 +722,7 @@ async function callChatterboxTurboTts(chatterboxUrl, spokenText, aiMeta = {}, su
   return { pcm, voice };
 }
 
-async function callQwen3Tts(qwen3Url, spokenText, questContext, aiMeta = {}, survivor = null) {
-  const baseUrl = String(qwen3Url || "http://127.0.0.1:8882").replace(/\/+$/, "");
-  const voice = String(aiMeta?.kokoroVoice || aiMeta?.voice || survivor?.kokoroVoice || "pf_dora").trim();
-  const lang = String(aiMeta?.kokoroLang || resolveKokoroLang(questContext) || "pt-br").trim();
-  const res = await fetch(`${baseUrl}/tts`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      text: spokenText,
-      voice,
-      lang
-    }),
-    signal: AbortSignal.timeout(45000)
-  });
-  if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(`Erro Qwen3-TTS (${res.status}): ${errText.slice(0, 180)}`);
-  }
-  const ab = await res.arrayBuffer();
-  const pcm = Buffer.from(ab);
-  if (pcm.length < 64) {
-    throw new Error("Qwen3-TTS retornou audio vazio");
-  }
-  return { pcm, voice };
-}
-
-async function callNeuTtsMini(neuttsMiniUrl, spokenText, questContext, aiMeta = {}, survivor = null) {
+async function callNeuTtsMini(neuttsMiniUrl, spokenText, questContext, aiMeta = {}, survivor = null, options = {}) {
   const baseUrl = String(neuttsMiniUrl || "http://127.0.0.1:8883").replace(/\/+$/, "");
   const voice = String(aiMeta?.kokoroVoice || aiMeta?.voice || survivor?.kokoroVoice || "beatriz").trim();
   const lang = String(aiMeta?.kokoroLang || resolveKokoroLang(questContext) || "pt-br").trim();
@@ -892,33 +733,165 @@ async function callNeuTtsMini(neuttsMiniUrl, spokenText, questContext, aiMeta = 
       text: spokenText,
       voice,
       lang,
-      gender: survivor?.gender || ""
+      gender: survivor?.gender || "",
+      ...(options.stream ? { stream: true } : {})
     }),
-    signal: AbortSignal.timeout(30000)
+    signal: ttsSignal(options, options.stream ? 60000 : 30000)
   });
   if (!res.ok) {
     const errText = await res.text();
     throw new Error(`Erro NeuTTS Mini 1 (${res.status}): ${errText.slice(0, 180)}`);
   }
+  const resolvedVoice = res.headers?.get("x-neutts-voice") || voice;
+  if (options.stream) return { chunks: decodePcmEvents(res), voice: resolvedVoice };
   const ab = await res.arrayBuffer();
   const pcm = Buffer.from(ab);
   if (pcm.length < 64) {
     throw new Error("NeuTTS Mini 1 retornou audio vazio");
   }
-  const resolvedVoice = (res.headers && typeof res.headers.get === "function" && res.headers.get("x-neutts-voice")) || voice;
   return { pcm, voice: resolvedVoice };
 }
 
+function kokoroSpeech(replyText, spokenText) {
+  return String(replyText || "")
+    .replace(/\[(?!(?:stop|pausa|pause)(?:\s+[\d.]+s?)?\])[^\]]{1,38}\]/gi, " ")
+    .replace(/\s+/g, " ").trim() || spokenText;
+}
+
+function getVoiceStreamingMode(config, questContext) {
+  const id = String(config?.ttsProvider || "kokoro").toLowerCase();
+  if ((questContext?.communicationMode || "RADIO") === "RADIO") return "buffered";
+  const model = getTtsModelInfo(id);
+  return model?.id === id ? model.streaming || "buffered" : "buffered";
+}
+
+async function* streamElenaReply(config, text, context, onLog, aiMeta = {}, survivor = null, signal) {
+  const started = performance.now();
+  const mode = getVoiceStreamingMode(config, context);
+  let firstAudioMs;
+  let samples = 0;
+  let ttsSource;
+
+  async function* generate() {
+    if (mode === "native") {
+      const profile = getSurvivorVoiceProfile(survivor, context, aiMeta);
+      const provider = String(config.ttsProvider || "kokoro").toLowerCase();
+      const isKokoro = provider === "kokoro";
+      const spoken = cleanTextForSpeech(text, context);
+      if (!spoken) throw new Error("Texto vazio.");
+      const streamOptions = { stream: true, signal };
+      const native = isKokoro
+        ? await callKokoroTts(config.kokoroUrl, kokoroSpeech(text, spoken), context, survivor, aiMeta, config.kokoroGpu, streamOptions)
+        : await callNeuTtsMini(config.neuttsMiniUrl, spoken, context, aiMeta, survivor, streamOptions);
+      ttsSource = isKokoro
+        ? `${profile.label} (Kokoro:${native.voice})${native.device ? ` [${native.device}]` : ""}`
+        : `${profile.label} (NeuTTSMini:${native.voice})`;
+      const requestedPitch = Number(aiMeta.pitchFactor);
+      const pitch = requestedPitch >= 0.5 && requestedPitch <= 1.6
+        ? requestedPitch : (isKokoro ? profile.kokoroPitch || profile.pitchFactor : 1);
+      for await (const pcm of native.chunks) {
+        yield extractRawPcm24k(renderElenaVoiceWav(pcm, context, config.voiceVolume, pitch, survivor));
+      }
+      return;
+    }
+
+    const parts = mode === "segmented" ? splitTtsSentences(text, aiMeta.kokoroLang) : [text];
+    for (const part of parts) {
+      signal?.throwIfAborted();
+      const result = await speakElenaReply(config, part, context, onLog, aiMeta, survivor, { browserPlayback: true, signal });
+      if (!result.ok) throw new Error(result.error || `Falha TTS (${result.reason}).`);
+      ttsSource = result.ttsSource;
+      yield extractRawPcm24k(Buffer.from(result.audioBase64, "base64"));
+    }
+  }
+
+  for await (const pcm of generate()) {
+    signal?.throwIfAborted();
+    if (!pcm?.length) continue;
+    if (firstAudioMs === undefined) firstAudioMs = Math.round(performance.now() - started);
+    samples += pcm.length / 2;
+    yield { type: "audio", pcm, ttsSource, firstAudioMs, mode };
+  }
+  if (!samples) throw new Error("O motor não gerou áudio.");
+  yield { type: "done", ttsSource, firstAudioMs, mode, durationSec: samples / SAMPLE_RATE,
+    generationMs: Math.round(performance.now() - started) };
+}
+
 // Pipeline completo: Sintetiza a voz exclusiva do sobrevivente + Filtro Walkie-Talkie + Toca no Windows
-async function speakElenaReply(config, replyText, questContext, onLog, aiMeta = {}, survivor = null) {
+async function speakElenaReply(config, replyText, questContext, onLog, aiMeta = {}, survivor = null, options = {}) {
+  const generationStartedAt = performance.now();
   const spokenText = cleanTextForSpeech(replyText, questContext);
   if (!spokenText) return { ok: false, reason: "empty_text" };
+  const streaming = options.streaming && !options.browserPlayback ? getVoiceStreamingMode(config, questContext) : "buffered";
+  if (streaming !== "buffered") {
+    let resolveStart;
+    let resolveFinish;
+    const playbackStarted = new Promise((resolve) => {
+      resolveStart = resolve;
+    });
+    const playbackFinished = new Promise((resolve) => {
+      resolveFinish = resolve;
+    });
+    const playStream = async () => {
+      let doneEvent = null;
+      await audioIO.playPcmStream(
+        async function* (signal) {
+          for await (const event of streamElenaReply(config, replyText, questContext, onLog, aiMeta, survivor, signal)) {
+            if (event.type === "done") {
+              doneEvent = event;
+              onLog?.("VOZ", `${event.ttsSource} [${event.mode}] geração=${event.generationMs}ms áudio=${event.durationSec.toFixed(1)}s`);
+            }
+            yield event;
+          }
+        },
+        event => {
+          resolveStart(Date.now());
+          onLog?.("VOZ", `${event.ttsSource} [${event.mode}] TTFA=${event.firstAudioMs}ms`);
+        }
+      );
+      return {
+        ok: true,
+        ttsSource: doneEvent?.ttsSource || (config.ttsProvider || "kokoro"),
+        mode: doneEvent?.mode || streaming,
+        durationSec: doneEvent?.durationSec || 0,
+        generationMs: doneEvent?.generationMs || 0
+      };
+    };
+    voicePlaybackQueue.push({ playStream, resolveStart, resolveFinish, onLog });
+    void drainVoicePlaybackQueue();
+    return { ok: true, ttsSource: config.ttsProvider || "kokoro", streaming, playbackStarted, playbackFinished };
+  }
 
   const profile = getSurvivorVoiceProfile(survivor, questContext, aiMeta);
   const ttsMode = String(config?.ttsProvider || "kokoro").toLowerCase();
   let rawPcm = null;
-  let ttsSource = profile.label || "GEMINI_TTS";
+  let ttsSource = profile.label || "OFFLINE_SAPI_PTBR";
   let pitchOverride = profile.pitchFactor;
+
+  const selectedModel = getTtsModelInfo(ttsMode);
+  if (typeof selectedModel.synthesize === "function") {
+    try {
+      const voice = aiMeta.kokoroVoice || aiMeta.voice || survivor?.kokoroVoice || "default";
+      const result = await selectedModel.synthesize({
+        url: String(config[selectedModel.configUrlKey] || selectedModel.defaultUrl),
+        text: spokenText,
+        language: aiMeta.kokoroLang || resolveKokoroLang(questContext),
+        voice,
+        referenceAudio: aiMeta.audioPromptPath || "",
+        gender: survivor?.gender || "",
+        speed: aiMeta.kokoroSpeed,
+        signal: options.signal
+      });
+      rawPcm = result.pcm;
+      ttsSource = `${selectedModel.shortLabel}:${result.voice}`;
+      const pitch = Number(aiMeta.pitchFactor);
+      pitchOverride = pitch >= 0.5 && pitch <= 1.6 ? pitch : 1.0;
+    } catch (cause) {
+      const error = `${selectedModel.shortLabel} indisponível/falhou: ${cause.message}`;
+      onLog?.("ERRO", error);
+      return { ok: false, reason: `${selectedModel.id}_error`, error };
+    }
+  }
 
   if (ttsMode === "neutts-mini") {
     try {
@@ -930,29 +903,14 @@ async function speakElenaReply(config, replyText, questContext, onLog, aiMeta = 
     } catch (nmErr) {
       const errMsg = `NeuTTS Mini 1 indisponível/falhou: ${nmErr.message}`;
       if (onLog) onLog("ERRO", errMsg);
-      // Modo estrito: quando NeuTTS Mini 1 esta selecionado, NAO cai silenciosamente para Kokoro/Gemini!
+      // Modo estrito: quando NeuTTS Mini 1 esta selecionado, NAO cai silenciosamente para Kokoro/SAPI!
       return { ok: false, reason: "neutts_mini_error", error: errMsg };
-    }
-  }
-
-  if (ttsMode === "qwen3-tts") {
-    try {
-      const q3Res = await callQwen3Tts(config.qwen3Url, spokenText, questContext, aiMeta, survivor);
-      rawPcm = q3Res.pcm;
-      ttsSource = `${profile.label} (Qwen3TTS:${q3Res.voice})`;
-      const customPitch = Number(aiMeta?.pitchFactor);
-      pitchOverride = Number.isFinite(customPitch) && customPitch >= 0.5 && customPitch <= 1.6 ? customPitch : 1.0;
-    } catch (q3Err) {
-      const errMsg = `Qwen3-TTS 0.6B indisponível/falhou: ${q3Err.message}`;
-      if (onLog) onLog("ERRO", errMsg);
-      // Modo estrito: quando Qwen3-TTS esta selecionado, NAO cai silenciosamente para Kokoro/Gemini!
-      return { ok: false, reason: "qwen3_error", error: errMsg };
     }
   }
 
   if (ttsMode === "chatterbox-turbo") {
     try {
-      const cbRes = await callChatterboxTurboTts(config.chatterboxUrl, replyText, aiMeta, survivor);
+      const cbRes = await callChatterboxTurboTts(config.chatterboxUrl, replyText, aiMeta, survivor, options);
       rawPcm = cbRes.pcm;
       ttsSource = `${profile.label} (ChatterboxTurbo:${cbRes.voice})`;
       const customPitch = Number(aiMeta?.pitchFactor);
@@ -962,66 +920,48 @@ async function speakElenaReply(config, replyText, questContext, onLog, aiMeta = 
       if (onLog) {
         onLog("ERRO", errMsg);
       }
-      // Modo estrito: quando Chatterbox Turbo esta selecionado, NAO cai silenciosamente para Kokoro/Gemini!
+      // Modo estrito: quando Chatterbox Turbo esta selecionado, NAO cai silenciosamente para Kokoro/SAPI!
       return { ok: false, reason: "chatterbox_error", error: errMsg };
     }
   }
 
-  if (!rawPcm && (ttsMode === "kokoro" || (ttsMode === "auto" && !config.geminiKey))) {
+  if (!rawPcm && (ttsMode === "kokoro" || ttsMode === "auto")) {
     try {
-      const kokoroText = String(replyText || "")
-        .replace(/\[(?!(?:stop|pausa|pause)(?:\s+[\d.]+s?)?\])[^\]]{1,38}\]/gi, " ")
-        .replace(/\s+/g, " ")
-        .trim() || spokenText;
-      const kRes = await callKokoroTts(config.kokoroUrl, kokoroText, questContext, survivor, aiMeta);
+      const kokoroText = kokoroSpeech(replyText, spokenText);
+      const kRes = await callKokoroTts(config.kokoroUrl, kokoroText, questContext, survivor, aiMeta, config.kokoroGpu);
       rawPcm = kRes.pcm;
-      ttsSource = `${profile.label} (Kokoro:${kRes.voice})`;
+      ttsSource = `${profile.label} (Kokoro:${kRes.voice})${kRes.device ? ` [${kRes.device}]` : ""}`;
       const customPitch = Number(aiMeta?.pitchFactor);
       pitchOverride = Number.isFinite(customPitch) && customPitch >= 0.5 && customPitch <= 1.6
         ? customPitch
         : (profile.kokoroPitch || profile.pitchFactor);
     } catch (kErr) {
+      if (ttsMode === "kokoro") {
+        const error = `Kokoro-82M indisponível/falhou: ${kErr.message}`;
+        if (onLog) onLog("ERRO", error);
+        return { ok: false, reason: "kokoro_error", error };
+      }
       if (onLog) {
         onLog("VOZ", `Aviso Kokoro-82M: ${kErr.message.slice(0, 120)}`);
       }
     }
   }
 
-  if (!rawPcm && config.geminiKey && ttsMode !== "sapi") {
-    try {
-      const ttsRes = await callGeminiEmotionalTts(config.geminiKey, spokenText, questContext, aiMeta, onLog, survivor);
-      rawPcm = ttsRes.pcm;
-      ttsSource = `${profile.label} (${ttsRes.modelUsed})`;
-      pitchOverride = profile.pitchFactor;
-    } catch (err) {
-      if (onLog) {
-        onLog("VOZ", `Aviso: Aguardando liberação de canal Gemini TTS para ${profile.label} (${err.message.slice(0, 70)})...`);
-      }
-      try {
-        await sleep(3500);
-        modelCooldownUntil.clear();
-        const retryRes = await callGeminiEmotionalTts(config.geminiKey, spokenText, questContext, aiMeta, onLog, survivor);
-        rawPcm = retryRes.pcm;
-        ttsSource = `${profile.label} (${retryRes.modelUsed})`;
-        pitchOverride = profile.pitchFactor;
-      } catch (retryErr) {
-        if (onLog) {
-          onLog("VOZ", `Erro Gemini TTS após nova tentativa: ${retryErr.message.slice(0, 80)}`);
-        }
-      }
-    }
-  }
-
   if (!rawPcm) {
-    if (config.geminiKey && ttsMode === "gemini") {
-      return { ok: false, reason: "tts_busy" };
-    }
     ttsSource = "OFFLINE_SAPI_PTBR";
     rawPcm = await audioIO.synthesizeSapiFallbackPcm(spokenText, profile.sapiRate ?? 1);
   }
 
   const volumeBoost = config?.voiceVolume ?? 1.5;
   const finalWavBuf = renderElenaVoiceWav(rawPcm, questContext, volumeBoost, pitchOverride, survivor);
+  const durationSec = Math.round(((finalWavBuf.length - 44) / (SAMPLE_RATE * 2)) * 10) / 10;
+  const generationMs = Math.round(performance.now() - generationStartedAt);
+  if (options.browserPlayback) {
+    return {
+      ok: true, ttsSource, durationSec, generationMs,
+      audioBase64: finalWavBuf.toString("base64")
+    };
+  }
   const outDir = path.join(os.tmpdir(), "living_survivors_ai_audio");
   if (!fs.existsSync(outDir)) {
     fs.mkdirSync(outDir, { recursive: true });
@@ -1030,13 +970,13 @@ async function speakElenaReply(config, replyText, questContext, onLog, aiMeta = 
   const outWavPath = path.join(outDir, `npc_voice_${Date.now()}_${voiceWavSeq}.wav`);
   fs.writeFileSync(outWavPath, finalWavBuf);
 
-  const durationSec = Math.round(((finalWavBuf.length - 44) / (SAMPLE_RATE * 2)) * 10) / 10;
   const playback = enqueueVoicePlayback(outWavPath, durationSec, ttsSource, onLog);
 
   return {
     ok: true,
     ttsSource,
     durationSec,
+    generationMs,
     queued: playback.queued,
     playbackDelayMs: playback.playbackDelayMs,
     playbackStarted: playback.playbackStarted,
@@ -1046,6 +986,8 @@ async function speakElenaReply(config, replyText, questContext, onLog, aiMeta = 
 
 module.exports = {
   speakElenaReply,
+  streamElenaReply,
+  getVoiceStreamingMode,
   speakClementineReply: speakElenaReply,
   renderElenaVoiceWav,
   renderClementineVoiceWav: renderElenaVoiceWav,

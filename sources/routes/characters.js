@@ -12,6 +12,7 @@ const { speakElenaReply } = require("../voice-engine");
 const lmGpu = require("../lmstudio-gpu");
 const { getConfig, saveConfig, loadGeneratedCharacters, saveGeneratedCharacters: _saveGeneratedCharacters, normalizeJsonBackstory, getCharacterMemory, updateCharacterMemory, getGroupChatMemory, updateGroupChatMemory, mutateGroupChatMessage, addLog } = require("../config-store");
 const { syncNpcRosterToIpc, getRuntimeWorldContextForNpc } = require("../ipc-bridge");
+const { resolveCharacterLlmConfig } = require("../providers/llm/character-config");
 
 function parseJsonObjectSafe(rawText) {
   const trimmed = String(rawText || "").trim();
@@ -212,13 +213,19 @@ module.exports = async function handleCharacterRoutes(req, res, url) {
         const payload = body.trim() ? JSON.parse(body) : {};
         const existingList = loadGeneratedCharacters();
         const charProvider = (config.characterProvider && config.characterProvider !== "same") ? config.characterProvider : config.provider;
-        if (charProvider === "lmstudio" && config.lmstudioGpu && config.lmstudioGpu !== "app" && config.lmstudioGgufPath) {
+        let managedCharacterLmStudioUrl = "";
+        const usesManagedCharacterLmStudio = !config.characterLlmConfigInitialized || config.characterLmstudioUrl === config.lmstudioUrl;
+        if (charProvider === "lmstudio" && usesManagedCharacterLmStudio && config.lmstudioGpu && config.lmstudioGpu !== "app" && config.lmstudioGgufPath) {
           try {
             const started = await lmGpu.startOnGpu(config.lmstudioGpu, config.lmstudioGgufPath, 1235, addLog);
-            if (started?.url && config.lmstudioUrl !== started.url) saveConfig({ lmstudioUrl: started.url });
+            if (started?.url) {
+              managedCharacterLmStudioUrl = started.url;
+              if (config.lmstudioUrl !== started.url) saveConfig({ lmstudioUrl: started.url });
+            }
           } catch (e) {}
         }
-        const charConfig = { ...config, provider: charProvider };
+        const charConfig = resolveCharacterLlmConfig(config, charProvider);
+        if (managedCharacterLmStudioUrl) charConfig.lmstudioUrl = managedCharacterLmStudioUrl;
         const descNote = String(payload.description || "").trim() ? ", com descrição base" : "";
         addLog("IA", `Gerando rascunho aleatório via [${charProvider.toUpperCase()}] (Cidade: ${payload.city || "Aleatória"}, thinking ${payload.thinking === true ? "ligado" : "desligado"}${descNote})...`);
         const character = await generateRandomCharacter(charConfig, { ...payload, existingCharacters: existingList });
@@ -456,13 +463,19 @@ module.exports = async function handleCharacterRoutes(req, res, url) {
         const payload = body.trim() ? JSON.parse(body) : {};
         const existingList = loadGeneratedCharacters();
         const charProvider = (config.characterProvider && config.characterProvider !== "same") ? config.characterProvider : config.provider;
-        if (charProvider === "lmstudio" && config.lmstudioGpu && config.lmstudioGpu !== "app" && config.lmstudioGgufPath) {
+        let managedCharacterLmStudioUrl = "";
+        const usesManagedCharacterLmStudio = !config.characterLlmConfigInitialized || config.characterLmstudioUrl === config.lmstudioUrl;
+        if (charProvider === "lmstudio" && usesManagedCharacterLmStudio && config.lmstudioGpu && config.lmstudioGpu !== "app" && config.lmstudioGgufPath) {
           try {
             const started = await lmGpu.startOnGpu(config.lmstudioGpu, config.lmstudioGgufPath, 1235, addLog);
-            if (started?.url && config.lmstudioUrl !== started.url) saveConfig({ lmstudioUrl: started.url });
+            if (started?.url) {
+              managedCharacterLmStudioUrl = started.url;
+              if (config.lmstudioUrl !== started.url) saveConfig({ lmstudioUrl: started.url });
+            }
           } catch (e) {}
         }
-        const charConfig = { ...config, provider: charProvider };
+        const charConfig = resolveCharacterLlmConfig(config, charProvider);
+        if (managedCharacterLmStudioUrl) charConfig.lmstudioUrl = managedCharacterLmStudioUrl;
         addLog("IA", `Gerando novo sobrevivente aleatório via [${charProvider.toUpperCase()}] (Cidade: ${payload.city || "Aleatória"}, thinking ${payload.thinking === true ? "ligado" : "desligado"})...`);
         const character = await generateRandomCharacter(charConfig, { ...payload, existingCharacters: existingList });
         existingList.unshift(character);

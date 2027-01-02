@@ -732,6 +732,12 @@
   height: 238px;
 }
 
+.ns-skill-scale-note {
+  margin: -2px 0 5px;
+  color: #94a3b8;
+  font-size: 10px;
+}
+
 .ns-prof-row {
   display: flex;
   align-items: center;

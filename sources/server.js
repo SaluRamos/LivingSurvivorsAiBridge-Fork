@@ -11,8 +11,8 @@ const { audioIO } = require("./audio-io");
 const lmGpu = require("./lmstudio-gpu");
 const { getConfig, addLog, loadGeneratedCharacters } = require("./config-store");
 const { getCandidateIpcDirs, isGameActive, syncRelationshipEnumsToIpc, syncNpcRosterToIpc, startIpcPolling } = require("./ipc-bridge");
-const { startKokoroServerIfInstalled, startChatterboxServerIfSelected, startQwen3ServerIfSelected, startNeuTtsMiniServerIfSelected } = require("./tts-servers");
-const { startWhisperServerIfSelected } = require("./stt-server");
+const { startKokoroServerIfInstalled, startChatterboxServerIfSelected, startChatterboxMultilingualIfSelected, startNeuTtsMiniServerIfSelected, startZonos3MiniServerIfSelected } = require("./tts-servers");
+const { startWhisperServerIfSelected, startCohereSttServerIfSelected } = require("./stt-server");
 const { resolveStaticAssetPath } = require("./static-assets");
 
 const handleSystemRoutes = require("./routes/system");
@@ -22,6 +22,7 @@ const handleCharacterRoutes = require("./routes/characters");
 const handleAnimationViewerRoutes = require("./routes/animation-viewer");
 const handleNpcSocialRoutes = require("./routes/npc-social");
 const handlePzAssetsRoutes = require("./routes/pz-assets");
+const handleVisionRoutes = require("./routes/vision-test");
 
 // Proteção global anti-crash: mantém o servidor online mesmo em erros transitórios
 process.on("uncaughtException", (err) => {
@@ -34,6 +35,7 @@ process.on("unhandledRejection", (reason) => {
 const ROOT_DIR = path.join(__dirname, "..");
 const PUBLIC_DIR = path.join(ROOT_DIR, "resources", "public");
 const STATIC_FILES = {
+  "/vision-test.js": { file: "vision-test.js", type: "application/javascript; charset=utf-8" },
   "/": { file: "index.html", type: "text/html; charset=utf-8" },
   "/index.html": { file: "index.html", type: "text/html; charset=utf-8" },
   "/styles.css": { file: "styles.css", type: "text/css; charset=utf-8" },
@@ -42,6 +44,9 @@ const STATIC_FILES = {
   "/animation-viewer.js": { file: "animation-viewer.js", type: "application/javascript; charset=utf-8" },
   "/npc-studio-3d.js": { file: "npc-studio-3d.js", type: "application/javascript; charset=utf-8" },
   "/npc-studio.js": { file: "npc-studio.js", type: "application/javascript; charset=utf-8" },
+  "/api-docs.css": { file: "api-docs.css", type: "text/css; charset=utf-8" },
+  "/api-docs.js": { file: "api-docs.js", type: "application/javascript; charset=utf-8" },
+  "/pz-xp-multipliers.js": { file: "pz-xp-multipliers.js", type: "application/javascript; charset=utf-8" },
   "/vendor/XLoader.js": { file: "vendor/XLoader.js", type: "application/javascript; charset=utf-8" },
   "/vendor/THREE-LICENSE.txt": { file: "vendor/THREE-LICENSE.txt", type: "text/plain; charset=utf-8" },
   "/app.js": { file: "app.js", type: "application/javascript; charset=utf-8" }
@@ -53,6 +58,7 @@ const VENDOR_FILES = {
 };
 
 const routeHandlers = [
+  handleVisionRoutes,
   handleSystemRoutes,
   handleProviderRoutes,
   handleMapRoutes,
@@ -130,12 +136,17 @@ server.listen(PORT, async () => {
   } catch (e) {}
   await startKokoroServerIfInstalled();
   await startChatterboxServerIfSelected();
-  await startQwen3ServerIfSelected();
+  await startChatterboxMultilingualIfSelected();
   await startNeuTtsMiniServerIfSelected();
+  await startZonos3MiniServerIfSelected();
   await startWhisperServerIfSelected();
+  await startCohereSttServerIfSelected();
 
   const cur = getConfig();
-  const usesLmStudio = cur.provider === "lmstudio" || cur.characterProvider === "lmstudio";
+  const usesManagedCharacterLmStudio = cur.characterProvider === "lmstudio" && (
+    !cur.characterLlmConfigInitialized || cur.characterLmstudioUrl === cur.lmstudioUrl
+  );
+  const usesLmStudio = cur.provider === "lmstudio" || usesManagedCharacterLmStudio;
   if (usesLmStudio && cur.lmstudioGpu && cur.lmstudioGpu !== "app" && cur.lmstudioGgufPath) {
     lmGpu.startOnGpu(cur.lmstudioGpu, cur.lmstudioGgufPath, 1235, addLog).catch((e) => {
       addLog("AVISO", `GPU dedicada (${cur.lmstudioGpu}) não iniciou automaticamente: ${e.message}`);

@@ -15,12 +15,14 @@ const { processSttAudioPreview } = require("../stt-audio-preview");
 const {
   startKokoroServerIfInstalled,
   startChatterboxServerIfSelected,
-  startQwen3ServerIfSelected,
-  startNeuTtsMiniServerIfSelected
+  startChatterboxMultilingualIfSelected,
+  startNeuTtsMiniServerIfSelected,
+  startZonos3MiniServerIfSelected
 } = require("../tts-servers");
-const { startWhisperServerIfSelected } = require("../stt-server");
+const { startWhisperServerIfSelected, startCohereSttServerIfSelected } = require("../stt-server");
+const { CHARACTER_FIELD_MAP, initializeCharacterLlmConfig } = require("../providers/llm/character-config");
 
-const SECRET_FIELDS = ["geminiKey", "groqKey", "openaiKey", "hfToken"];
+const SECRET_FIELDS = ["geminiKey", "groqKey", "openaiKey", "characterGeminiKey", "characterGroqKey", "characterOpenaiKey", "hfToken"];
 const ALLOWED_GEMINI_MODELS = [
   "gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-3.5-flash-lite",
   "gemini-3.1-flash-lite", "gemini-flash-lite-latest", "gemini-3.5-flash",
@@ -52,26 +54,57 @@ function sanitizeConfigUpdates(rawUpdates, currentConfig = {}) {
     }
   }
 
-  if (updates.llmMaxTokens !== undefined) {
-    const mt = Number(updates.llmMaxTokens);
-    updates.llmMaxTokens = Number.isFinite(mt) ? Math.max(128, Math.min(32768, Math.round(mt))) : 1800;
-  }
-  if (updates.llmTemperature !== undefined) {
-    const temp = Number(updates.llmTemperature);
-    updates.llmTemperature = Number.isFinite(temp) ? Math.round(Math.max(0, Math.min(2, temp)) * 100) / 100 : 0.8;
-  }
-  if (updates.llmTimeoutSec !== undefined) {
-    const tSec = Number(updates.llmTimeoutSec);
-    updates.llmTimeoutSec = Number.isFinite(tSec) ? Math.max(5, Math.min(600, Math.round(tSec))) : 60;
-  }
   if (updates.geminiModel !== undefined && !ALLOWED_GEMINI_MODELS.includes(String(updates.geminiModel))) {
     updates.geminiModel = "gemini-2.5-flash-lite";
   }
-  if (updates.sttProvider !== undefined && !["local", "gemini", "groq", "openai"].includes(String(updates.sttProvider))) {
+  if (updates.characterGeminiModel !== undefined && !ALLOWED_GEMINI_MODELS.includes(String(updates.characterGeminiModel))) {
+    updates.characterGeminiModel = "gemini-2.5-flash-lite";
+  }
+  for (const field of ["llmMaxTokens", "characterLlmMaxTokens"]) {
+    if (updates[field] !== undefined) {
+      const maxTokens = Number(updates[field]);
+      updates[field] = Number.isFinite(maxTokens) ? Math.max(128, Math.min(32768, Math.round(maxTokens))) : 1800;
+    }
+  }
+  for (const field of ["llmTemperature", "characterLlmTemperature"]) {
+    if (updates[field] !== undefined) {
+      const temperature = Number(updates[field]);
+      updates[field] = Number.isFinite(temperature) ? Math.round(Math.max(0, Math.min(2, temperature)) * 100) / 100 : 0.8;
+    }
+  }
+  for (const field of ["llmTimeoutSec", "characterLlmTimeoutSec"]) {
+    if (updates[field] !== undefined) {
+      const timeoutSec = Number(updates[field]);
+      updates[field] = Number.isFinite(timeoutSec) ? Math.max(5, Math.min(600, Math.round(timeoutSec))) : 60;
+    }
+  }
+  for (const field of ["characterGroqModel", "characterOpenaiModel", "characterOllamaUrl", "characterOllamaModel", "characterLmstudioUrl", "characterLmstudioModel"]) {
+    if (updates[field] !== undefined) updates[field] = String(updates[field] || "").trim();
+  }
+  if (updates.characterProvider !== undefined && !["same", "gemini", "groq", "openai", "ollama", "lmstudio"].includes(String(updates.characterProvider))) {
+    updates.characterProvider = "same";
+  }
+  if (updates.sttProvider !== undefined && !["local", "gemini", "groq", "openai", "cohere"].includes(String(updates.sttProvider))) {
     updates.sttProvider = "local";
   }
   if (updates.sttLocalUrl !== undefined) {
     updates.sttLocalUrl = String(updates.sttLocalUrl || "http://127.0.0.1:8000/v1/audio/transcriptions").trim();
+  }
+  if (updates.chatterboxMultilingualGpu !== undefined) {
+    const device = String(updates.chatterboxMultilingualGpu || "auto").trim().toLowerCase();
+    if (!/^(auto|cpu|cuda:\d+)$/.test(device)) throw new Error("Dispositivo inválido para Chatterbox Multilingual.");
+    updates.chatterboxMultilingualGpu = device;
+  }
+  if (updates.zonos3MiniGpu !== undefined) {
+    const device = String(updates.zonos3MiniGpu || "auto").trim().toLowerCase();
+    if (!/^(auto|cpu|cuda:\d+)$/.test(device)) throw new Error("Dispositivo inválido para ZONOS3-Mini.");
+    updates.zonos3MiniGpu = device;
+  }
+  if (updates.cohereSttGpu !== undefined) {
+    const requestedDevice = String(updates.cohereSttGpu || "auto").trim().toLowerCase();
+    updates.cohereSttGpu = /^(auto|cpu|cuda(?::\d+)?)$/.test(requestedDevice)
+      ? (requestedDevice === "cuda" ? "cuda:0" : requestedDevice)
+      : "auto";
   }
   if (updates.sttVoiceIsolation !== undefined) {
     updates.sttVoiceIsolation = normalizeIsolationMode(updates.sttVoiceIsolation);
@@ -90,7 +123,8 @@ function sanitizeConfigUpdates(rawUpdates, currentConfig = {}) {
 
   const hfTokenChanged = typeof updates.hfToken === "string" && updates.hfToken !== (currentConfig.hfToken || "");
   const sttUrlChanged = updates.sttLocalUrl !== undefined && updates.sttLocalUrl !== currentConfig.sttLocalUrl;
-  return { updates, hfTokenChanged, sttUrlChanged };
+  const cohereSttDeviceChanged = updates.cohereSttGpu !== undefined && updates.cohereSttGpu !== (currentConfig.cohereSttGpu || "auto");
+  return { updates, hfTokenChanged, sttUrlChanged, cohereSttDeviceChanged };
 }
 
 async function handleSystemRoutes(req, res, url) {
@@ -131,6 +165,15 @@ async function handleSystemRoutes(req, res, url) {
         hasOpenaiKey: Boolean(String(config.openaiKey || "").trim()),
         hasHfToken: Boolean(String(config.hfToken || "").trim())
       };
+      const characterConfigSource = config.characterLlmConfigInitialized ? config : Object.fromEntries(
+        Object.entries(CHARACTER_FIELD_MAP).map(([sharedField, characterField]) => [characterField, config[sharedField]])
+      );
+      safeConfig.characterGeminiKey = maskSecret(characterConfigSource.characterGeminiKey);
+      safeConfig.characterGroqKey = maskSecret(characterConfigSource.characterGroqKey);
+      safeConfig.characterOpenaiKey = maskSecret(characterConfigSource.characterOpenaiKey);
+      safeConfig.hasCharacterGeminiKey = Boolean(String(characterConfigSource.characterGeminiKey || "").trim());
+      safeConfig.hasCharacterGroqKey = Boolean(String(characterConfigSource.characterGroqKey || "").trim());
+      safeConfig.hasCharacterOpenaiKey = Boolean(String(characterConfigSource.characterOpenaiKey || "").trim());
       res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
       res.end(JSON.stringify(safeConfig));
       return true;
@@ -142,22 +185,27 @@ async function handleSystemRoutes(req, res, url) {
       req.on("end", () => {
         try {
           const parsed = JSON.parse(body);
-          const { updates, hfTokenChanged, sttUrlChanged } = sanitizeConfigUpdates(parsed, config);
+          let { updates, hfTokenChanged, sttUrlChanged, cohereSttDeviceChanged } = sanitizeConfigUpdates(parsed, config);
+          updates = initializeCharacterLlmConfig(updates, config);
 
           saveConfig(updates);
           const nextCfg = getConfig();
           const nextTts = String(nextCfg.ttsProvider || "kokoro").toLowerCase();
           if (nextTts === "chatterbox-turbo") {
             startChatterboxServerIfSelected();
-          } else if (nextTts === "qwen3-tts") {
-            startQwen3ServerIfSelected();
+          } else if (nextTts === "chatterbox-multilingual") {
+            startChatterboxMultilingualIfSelected();
           } else if (nextTts === "neutts-mini") {
             startNeuTtsMiniServerIfSelected(hfTokenChanged);
+          } else if (nextTts === "zonos3-mini") {
+            startZonos3MiniServerIfSelected();
           } else if (nextTts === "kokoro") {
             startKokoroServerIfInstalled();
           }
           if (String(nextCfg.sttProvider || "local").toLowerCase() === "local") {
             startWhisperServerIfSelected(sttUrlChanged);
+          } else if (String(nextCfg.sttProvider || "").toLowerCase() === "cohere") {
+            startCohereSttServerIfSelected(cohereSttDeviceChanged).catch((error) => addLog("ERRO", `Cohere STT local falhou ao iniciar: ${error.message}`));
           }
           addLog("CONFIG", `Configuração atualizada! Provedor: [${nextCfg.provider.toUpperCase()}] | TTS: [${nextTts.toUpperCase()}] | MaxTokens=${nextCfg.llmMaxTokens} | Temp=${nextCfg.llmTemperature} | Timeout=${nextCfg.llmTimeoutSec}s`);
           res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });

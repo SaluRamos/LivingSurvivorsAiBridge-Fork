@@ -407,7 +407,7 @@ test("Interactive PZ Build 42 map is moved from NPCs tab (#tabVoices) to Step 5 
   assert.ok(studioJs.includes('id="nsWaShell"'), "npc-studio.js must implement WhatsApp chat shell");
   assert.ok(studioJs.includes('id="nsChatSenderSelect"'), "WhatsApp composer must let user pick sender per message");
   assert.ok(studioJs.includes("ns-wa-rel-panel"), "WhatsApp chat must display Player and NPC relationships");
-  assert.ok(studioJs.includes('id="nsChatMicBtn"') && studioJs.includes("LivingTranscripter"), "WhatsApp input must include Transcripter mic button that fills text box without sending");
+  assert.ok(studioJs.includes('id="nsChatMicBtn"') && studioJs.includes("LivingTranscriber"), "WhatsApp input must include Transcriber mic button that fills text box without sending");
   assert.ok(!studioJs.includes('id="nsChatEditNpc"') && !studioJs.includes('id="nsChatActiveRelPills"'), "Removed Editar header button and composer rel pills per user feedback");
   assert.ok(studioJs.includes("ns-wa-bubble-timings") && studioJs.includes("&group=1"), "WhatsApp chat must display response total time breakdown and load unified group memory");
   assert.ok(studioJs.includes('id="nsChatDetailedToggle"') && studioJs.includes("DETAILED"), "WhatsApp chat must provide DETAILED toggle showing exact LLM prompt");

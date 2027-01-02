@@ -213,6 +213,8 @@ test("sanitizeConfigUpdates validates sttVoiceIsolation and UI exposes isolation
   assert.equal(sanitizeConfigUpdates({ sttVoiceIsolation: "invalid" }, {}).updates.sttVoiceIsolation, "standard");
 
   const html = fs.readFileSync(path.join(__dirname, "..", "resources", "public", "index.html"), "utf8");
+  assert.match(html, /<main id="tabSettings"[\s\S]*?class="settings-grid"[\s\S]*?id="sttVoiceIsolation"[\s\S]*?<\/main>/);
+  assert.doesNotMatch(html, /tabBtnMicrophone|tabMicrophone/);
   assert.match(html, /id="sttVoiceIsolation"/);
   assert.match(html, /id="sttIsolationQuickSelect"/);
   assert.match(html, /id="btnSttPreviewOff"/);

@@ -19,12 +19,14 @@ const LOG_FILE = path.join(RESOURCES_DIR, "bridge.log");
 let config = {
   provider: "gemini",
   characterProvider: "same",
+  characterLlmConfigInitialized: false,
   geminiKey: "",
   geminiModel: "gemini-2.5-flash-lite",
   sttProvider: "local",
   sttLocalUrl: "http://127.0.0.1:8000/v1/audio/transcriptions",
   sttLocalModel: "small",
   sttGpu: "auto",
+  cohereSttGpu: "auto",
   sttVoiceIsolation: "standard",
   groqKey: "",
   openaiKey: "",
@@ -39,12 +41,14 @@ let config = {
   llmTimeoutSec: 60,
   kokoroGpu: "cpu",
   chatterboxGpu: "auto",
-  qwen3Gpu: "auto",
+  chatterboxMultilingualGpu: "auto",
+  zonos3MiniGpu: "auto",
   ttsProvider: "kokoro",
   kokoroUrl: "http://127.0.0.1:8880",
   chatterboxUrl: "http://127.0.0.1:8881",
-  qwen3Url: "http://127.0.0.1:8882",
+  chatterboxMultilingualUrl: "http://127.0.0.1:8884",
   neuttsMiniUrl: "http://127.0.0.1:8883",
+  zonos3MiniUrl: "http://127.0.0.1:8885",
   hfToken: "",
   voiceVolume: 1.5,
   llmActionSwitches: {
@@ -618,6 +622,14 @@ function loadConfig() {
     try {
       const data = JSON.parse(fs.readFileSync(CONFIG_FILE, "utf-8"));
       config = { ...config, ...data };
+      // Cohere Transcribe 2 Nano runs locally and no longer uses a Cohere API key.
+      delete config.cohereKey;
+      // Remove legacy config keys for retired TTS engines (Qwen3-TTS and Gemini TTS).
+      delete config.qwen3Gpu;
+      delete config.qwen3Url;
+      if (["qwen3-tts", "gemini"].includes(String(config.ttsProvider || "").toLowerCase())) {
+        config.ttsProvider = "kokoro";
+      }
     } catch (e) {
       console.error("[Erro] Falha ao ler config.json:", e.message);
     }

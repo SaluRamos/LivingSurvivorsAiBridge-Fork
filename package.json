@@ -4,6 +4,7 @@
   "description": "Servidor intermediario local em Node.js para conectar Project Zomboid Build 42 a APIs de IA",
   "main": "sources/server.js",
   "scripts": {
+    "setup:vision": "node sources/vision-setup.js",
     "start": "node sources/server.js",
     "dev": "node --watch sources/server.js",
     "test": "node --test --test-force-exit tests/*.test.js",

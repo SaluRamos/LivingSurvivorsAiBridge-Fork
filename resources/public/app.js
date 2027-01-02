@@ -1,10 +1,13 @@
 let currentProvider = "gemini";
     let currentCharacterProvider = "same";
     let currentTtsProvider = "kokoro";
+    let savedTtsProvider = "kokoro";
+    let ttsTestInProgress = false;
     let ttsModelsCatalog = [];
     let savedSttProvider = "local";
     let savedSttLocalUrl = "http://127.0.0.1:8000/v1/audio/transcriptions";
     let savedSttVoiceIsolation = "standard";
+    let lastSttProviderResult = null;
     let configLoaded = false;
     let configRetryTimer = null;
     const sttAudioPreviewState = {
@@ -43,10 +46,11 @@ let currentProvider = "gemini";
 
     function getSelectedTtsShortName(id) {
       const key = String(id || currentTtsProvider || 'kokoro').toLowerCase();
+      const catalogLabel = ttsModelsCatalog.find(model => model.id === key)?.shortLabel;
+      if (catalogLabel) return catalogLabel;
       if (key === 'chatterbox-turbo') return 'Chatterbox Turbo';
-      if (key === 'qwen3-tts') return 'Qwen3-TTS 0.6B';
       if (key === 'neutts-mini') return 'NeuTTS Mini 1';
-      if (key === 'gemini') return 'Google Gemini TTS';
+      if (key === 'zonos3-mini') return 'ZONOS3-Mini';
       if (key === 'sapi') return 'Windows SAPI';
       return 'Kokoro-82M';
     }
@@ -55,6 +59,216 @@ let currentProvider = "gemini";
       const shortName = getSelectedTtsShortName(currentTtsProvider);
       const engineEl = document.getElementById('ttsVoiceEngineName');
       if (engineEl) engineEl.textContent = shortName;
+      updateTtsTestEngineLabel();
+    }
+
+    function updateTtsTestEngineLabel() {
+      const engineEl = document.getElementById('ttsTestActiveEngineLabel');
+      if (!engineEl) return;
+      if (!configLoaded) {
+        engineEl.textContent = 'Carregando o modelo TTS salvo nas Configurações...';
+        return;
+      }
+      const savedName = getSelectedTtsShortName(savedTtsProvider);
+      const pending = currentTtsProvider !== savedTtsProvider;
+      engineEl.textContent = pending
+        ? 'Modelo usado pelo teste: ' + savedName + ' · há uma alteração pendente em Configurações.'
+        : 'Modelo usado pelo teste: ' + savedName;
+    }
+
+    let ttsSamplePlayback = null;
+
+    function discardTtsSamplePlayback() {
+      const current = ttsSamplePlayback;
+      if (!current) return;
+      ttsSamplePlayback = null;
+      if (current.dispose) {
+        current.dispose();
+      } else {
+        current.audio.pause();
+        current.audio.removeAttribute('src');
+        current.audio.load();
+      }
+      current.button.textContent = 'Falar esta frase';
+    }
+
+    async function playTtsSampleStream(response, current, statusEl, requestedAt) {
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      const context = current.context;
+      let pending = '';
+      let nextStart = 0;
+      let playing = 0;
+      let done = false;
+      let scheduledMs;
+      const modeLabels = { native: 'streaming do motor', segmented: 'por frases', buffered: 'áudio completo' };
+      function showTiming(event) {
+        statusEl.textContent = event.ttsSource + ' · ' + modeLabels[event.mode] +
+          ' · TTFA no Bridge: ' + event.firstAudioMs + ' ms' +
+          ' · reprodução agendada: ' + scheduledMs + ' ms' +
+          (event.type === 'done'
+            ? ' · geração: ' + (event.generationMs / 1000).toFixed(2) + ' s · áudio: ' + event.durationSec.toFixed(1) + ' s'
+            : '');
+        statusEl.style.color = '#86efac';
+      }
+      try {
+        for (;;) {
+          const result = await reader.read();
+          if (result.done) break;
+          pending += decoder.decode(result.value, { stream: true });
+          let end;
+          while ((end = pending.indexOf('\n')) !== -1) {
+            const event = JSON.parse(pending.slice(0, end));
+            pending = pending.slice(end + 1);
+            if (event.type === 'error') throw new Error(event.error);
+            if (event.type === 'done') {
+              done = true;
+              showTiming(event);
+              if (!playing && ttsSamplePlayback === current) discardTtsSamplePlayback();
+              continue;
+            }
+            if (event.type !== 'audio') continue;
+            const pcm = atob(event.pcm);
+            if (!pcm.length || pcm.length % 2) throw new Error('Bloco PCM inválido.');
+            const buffer = context.createBuffer(1, pcm.length / 2, 24000);
+            const samples = buffer.getChannelData(0);
+            for (let i = 0; i < samples.length; i++) {
+              const value = pcm.charCodeAt(i * 2) | (pcm.charCodeAt(i * 2 + 1) << 8);
+              samples[i] = (value << 16 >> 16) / 32768;
+            }
+            const node = context.createBufferSource();
+            node.buffer = buffer;
+            node.connect(context.destination);
+            const start = Math.max(nextStart, context.currentTime + 0.035);
+            node.start(start);
+            nextStart = start + buffer.duration;
+            playing++;
+            node.onended = () => {
+              playing--;
+              if (done && !playing && ttsSamplePlayback === current) discardTtsSamplePlayback();
+            };
+            if (scheduledMs === undefined) {
+              scheduledMs = Math.round(performance.now() - requestedAt + (start - context.currentTime) * 1000);
+              current.button.disabled = false;
+              current.button.textContent = context.state === 'running' ? 'Pausar voz' : 'Reproduzir voz';
+              showTiming(event);
+            }
+          }
+        }
+        if (!done) throw new Error('O fluxo de áudio foi interrompido.');
+      } finally {
+        await reader.cancel().catch(() => {});
+        reader.releaseLock();
+      }
+    }
+
+    async function testTtsSample(sampleIndex) {
+      const card = document.querySelector('[data-tts-sample="' + Number(sampleIndex) + '"]');
+      const phraseEl = card?.querySelector('[data-tts-phrase]');
+      const statusEl = card?.querySelector('[data-tts-status]');
+      if (!card || !phraseEl || !statusEl) return;
+      const activeButton = card.querySelector('[data-tts-test-button]');
+      if (ttsSamplePlayback?.sampleIndex === sampleIndex) {
+        const current = ttsSamplePlayback;
+        if (current.audio.paused) {
+          try {
+            await current.audio.play();
+            if (current.context) activeButton.textContent = 'Pausar voz';
+          } catch (error) {
+            statusEl.textContent = 'Erro na reprodução: ' + error.message;
+            statusEl.style.color = '#fca5a5';
+          }
+        } else {
+          current.audio.pause();
+          if (current.context) activeButton.textContent = 'Retomar voz';
+        }
+        return;
+      }
+      if (ttsTestInProgress) return;
+      if (!configLoaded) {
+        statusEl.textContent = 'Aguarde a configuração salva do TTS carregar.';
+        statusEl.style.color = '#fca5a5';
+        return;
+      }
+
+      discardTtsSamplePlayback();
+      const buttons = [...document.querySelectorAll('[data-tts-test-button]')];
+      ttsTestInProgress = true;
+      for (const button of buttons) button.disabled = true;
+      if (activeButton) activeButton.textContent = 'Gerando voz...';
+      statusEl.style.color = '';
+      statusEl.textContent = 'Sintetizando com ' + getSelectedTtsShortName(savedTtsProvider) + '...';
+
+      let streamed;
+      const requestedAt = typeof performance !== 'undefined' ? performance.now() : 0;
+      try {
+        if (typeof AudioContext !== 'undefined') {
+          const context = new AudioContext();
+          const abort = new AbortController();
+          streamed = {
+            sampleIndex, button: activeButton, context, abort,
+            audio: {
+              get paused() { return context.state !== 'running'; },
+              play() { return context.resume(); },
+              pause() { return context.suspend(); }
+            },
+            dispose() { abort.abort(); context.close().catch(() => {}); }
+          };
+          context.resume().catch(() => {});
+        }
+        const response = await fetch('/api/test-voice', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text: phraseEl.textContent.trim(), lang: 'pt-br', mode: 'FACE_TO_FACE', browserPlayback: true, stream: Boolean(streamed) }),
+          signal: streamed?.abort.signal
+        });
+        if (streamed && response.ok && response.headers.get('content-type')?.includes('application/x-ndjson')) {
+          ttsSamplePlayback = streamed;
+          await playTtsSampleStream(response, streamed, statusEl, requestedAt);
+          return;
+        }
+        const data = await response.json();
+        streamed?.dispose();
+        streamed = null;
+        if (!response.ok || !data.success) {
+          throw new Error(data.error || 'Falha ao sintetizar esta frase.');
+        }
+        const voice = data.voice || {};
+        const duration = Number(voice.durationSec);
+        const generationMs = Number(voice.generationMs);
+        const source = voice.ttsSource ? ' · ' + voice.ttsSource : '';
+        statusEl.textContent = 'Áudio gerado via ' + getSelectedTtsShortName(savedTtsProvider) + source +
+          (Number.isFinite(generationMs) ? ' · geração: ' + (generationMs / 1000).toFixed(2) + ' s' : '') +
+          (Number.isFinite(duration) && duration > 0 ? ' · áudio: ' + duration.toFixed(1) + ' s' : '');
+        statusEl.style.color = '#86efac';
+        if (!voice.audioBase64) throw new Error('O servidor não retornou o áudio.');
+        const audio = new Audio('data:audio/wav;base64,' + voice.audioBase64);
+        const current = { sampleIndex, audio, button: activeButton };
+        ttsSamplePlayback = current;
+        audio.addEventListener('play', () => {
+          if (ttsSamplePlayback === current) activeButton.textContent = 'Pausar voz';
+        });
+        audio.addEventListener('pause', () => {
+          if (ttsSamplePlayback === current && !audio.ended) activeButton.textContent = 'Retomar voz';
+        });
+        audio.addEventListener('ended', () => {
+          if (ttsSamplePlayback === current) discardTtsSamplePlayback();
+        });
+        try {
+          await audio.play();
+        } catch (error) {
+          activeButton.textContent = 'Reproduzir voz';
+        }
+      } catch (error) {
+        if (streamed && ttsSamplePlayback === streamed) discardTtsSamplePlayback();
+        else streamed?.dispose();
+        statusEl.textContent = 'Erro no teste TTS: ' + error.message;
+        statusEl.style.color = '#fca5a5';
+      } finally {
+        ttsTestInProgress = false;
+        for (const button of buttons) button.disabled = false;
+        if (activeButton && ttsSamplePlayback?.sampleIndex !== sampleIndex) activeButton.textContent = 'Falar esta frase';
+      }
     }
 
     function selectTtsProvider(id) {
@@ -66,12 +280,14 @@ let currentProvider = "gemini";
       if (window.NpcStudio?.refreshVoices) void window.NpcStudio.refreshVoices(currentTtsProvider);
       const kGrp = document.getElementById('kokoroGpuGroup');
       const cbGrp = document.getElementById('chatterboxGpuGroup');
-      const q3Grp = document.getElementById('qwen3GpuGroup');
+      const cmGrp = document.getElementById('chatterboxMultilingualGpuGroup');
       const nmGrp = document.getElementById('neuttsMiniTokenGroup');
+      const zmGrp = document.getElementById('zonos3MiniGpuGroup');
       if (kGrp) kGrp.style.display = currentTtsProvider === 'kokoro' ? 'block' : 'none';
       if (cbGrp) cbGrp.style.display = currentTtsProvider === 'chatterbox-turbo' ? 'block' : 'none';
-      if (q3Grp) q3Grp.style.display = currentTtsProvider === 'qwen3-tts' ? 'block' : 'none';
+      if (cmGrp) cmGrp.style.display = currentTtsProvider === 'chatterbox-multilingual' ? 'block' : 'none';
       if (nmGrp) nmGrp.style.display = currentTtsProvider === 'neutts-mini' ? 'block' : 'none';
+      if (zmGrp) zmGrp.style.display = currentTtsProvider === 'zonos3-mini' ? 'block' : 'none';
       const tagsBox = document.getElementById('ttsTagsBox');
       if (tagsBox) {
         if (info) {
@@ -83,13 +299,17 @@ let currentProvider = "gemini";
           tagsBox.textContent = '';
         }
       }
+      updateProviderGroupsVisibility();
     }
 
-    async function loadChatterboxDevices(selectedGpu, retryCount = 0) {
+    async function loadChatterboxDevices(selectedGpu, retryCount = 0, multilingual = false) {
+      const id = multilingual ? 'chatterbox-multilingual' : 'chatterbox-turbo';
+      const route = multilingual ? 'chatterbox-multilingual' : 'chatterbox';
+      const field = multilingual ? 'chatterboxMultilingualGpu' : 'chatterboxGpu';
       try {
-        const res = await fetch('/api/chatterbox/devices');
+        const res = await fetch('/api/' + route + '/devices');
         const data = await res.json();
-        const sel = document.getElementById('chatterboxGpu');
+        const sel = document.getElementById(field);
         if (!sel || !data.ok) return;
         sel.innerHTML = '';
         for (const d of (data.devices || [])) {
@@ -99,17 +319,20 @@ let currentProvider = "gemini";
           sel.appendChild(opt);
         }
         sel.value = selectedGpu || data.selectedGpu || data.activeDevice || 'auto';
-        if (!data.online && currentTtsProvider === 'chatterbox-turbo' && retryCount < 6) {
-          setTimeout(() => loadChatterboxDevices(selectedGpu, retryCount + 1), 3000);
+        if (!data.online && currentTtsProvider === id && retryCount < 6) {
+          setTimeout(() => loadChatterboxDevices(selectedGpu, retryCount + 1, multilingual), 3000);
         }
       } catch (e) {}
     }
 
-    async function applyChatterboxGpu() {
-      const device = document.getElementById('chatterboxGpu')?.value || 'auto';
-      showAlert('Alterando GPU do Chatterbox Turbo para [' + device + ']...', false);
+    async function applyChatterboxGpu(multilingual = false) {
+      const route = multilingual ? 'chatterbox-multilingual' : 'chatterbox';
+      const field = multilingual ? 'chatterboxMultilingualGpu' : 'chatterboxGpu';
+      const device = document.getElementById(field)?.value || 'auto';
+      const label = getSelectedTtsShortName(multilingual ? 'chatterbox-multilingual' : 'chatterbox-turbo');
+      showAlert('Alterando GPU do ' + label + ' para [' + device + ']...', false);
       try {
-        const res = await fetch('/api/chatterbox/gpu', {
+        const res = await fetch('/api/' + route + '/gpu', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ device })
@@ -121,11 +344,11 @@ let currentProvider = "gemini";
       }
     }
 
-    async function loadQwen3Devices(selectedGpu, retryCount = 0) {
+    async function loadZonos3MiniDevices(selectedGpu, retryCount = 0) {
       try {
-        const res = await fetch('/api/qwen3/devices');
+        const res = await fetch('/api/zonos3-mini/devices');
         const data = await res.json();
-        const sel = document.getElementById('qwen3Gpu');
+        const sel = document.getElementById('zonos3MiniGpu');
         if (!sel || !data.ok) return;
         sel.innerHTML = '';
         for (const d of (data.devices || [])) {
@@ -135,17 +358,17 @@ let currentProvider = "gemini";
           sel.appendChild(opt);
         }
         sel.value = selectedGpu || data.selectedGpu || data.activeDevice || 'auto';
-        if (!data.online && currentTtsProvider === 'qwen3-tts' && retryCount < 6) {
-          setTimeout(() => loadQwen3Devices(selectedGpu, retryCount + 1), 3000);
+        if (!data.online && currentTtsProvider === 'zonos3-mini' && retryCount < 6) {
+          setTimeout(() => loadZonos3MiniDevices(selectedGpu, retryCount + 1), 3000);
         }
       } catch (e) {}
     }
 
-    async function applyQwen3Gpu() {
-      const device = document.getElementById('qwen3Gpu')?.value || 'auto';
-      showAlert('Alterando GPU do Qwen3-TTS 0.6B para [' + device + ']...', false);
+    async function applyZonos3MiniGpu() {
+      const device = document.getElementById('zonos3MiniGpu')?.value || 'auto';
+      showAlert('Alterando GPU do ZONOS3-Mini para [' + device + ']...', false);
       try {
-        const res = await fetch('/api/qwen3/gpu', {
+        const res = await fetch('/api/zonos3-mini/gpu', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ device })
@@ -153,25 +376,33 @@ let currentProvider = "gemini";
         const data = await res.json();
         showAlert(data.ok ? data.message : ('Erro: ' + (data.error || 'falha')), !data.ok);
       } catch (e) {
-        showAlert('Erro ao alterar GPU do Qwen3-TTS: ' + e.message, true);
+        showAlert('Erro ao alterar GPU do ZONOS3-Mini: ' + e.message, true);
       }
     }
 
     function switchTab(tab) {
-      const activeTab = ['npc-studio', 'stt', 'animation-viewer'].includes(tab) ? tab : 'main';
+      const activeTab = ['settings', 'npc-studio', 'stt', 'tts-test', 'vision-test', 'animation-viewer', 'api-docs'].includes(tab) ? tab : 'console';
       if (activeTab !== 'stt' && sttAudioPreviewState.recording) {
         void stopSttAudioPreviewRecording();
       }
-      document.getElementById('tabMain').style.display = activeTab === 'main' ? 'grid' : 'none';
+      document.getElementById('tabSettings').style.display = activeTab === 'settings' ? 'flex' : 'none';
+      document.getElementById('tabConsole').style.display = activeTab === 'console' ? 'flex' : 'none';
       const npcStudioEl = document.getElementById('tabNpcStudio');
       if (npcStudioEl) npcStudioEl.style.display = activeTab === 'npc-studio' ? 'flex' : 'none';
       document.getElementById('tabStt').style.display = activeTab === 'stt' ? 'flex' : 'none';
+      document.getElementById('tabTtsTest').style.display = activeTab === 'tts-test' ? 'flex' : 'none';
+      document.getElementById('tabVisionTest').style.display = activeTab === 'vision-test' ? 'flex' : 'none';
       document.getElementById('tabAnimationViewer').style.display = activeTab === 'animation-viewer' ? 'flex' : 'none';
-      document.getElementById('tabBtnMain').className = 'btn ' + (activeTab === 'main' ? 'btn-primary' : 'btn-secondary');
+      document.getElementById('tabApiDocs').style.display = activeTab === 'api-docs' ? 'flex' : 'none';
+      document.getElementById('tabBtnConsole').className = 'btn ' + (activeTab === 'console' ? 'btn-primary' : 'btn-secondary');
+      document.getElementById('tabBtnSettings').className = 'btn ' + (activeTab === 'settings' ? 'btn-primary' : 'btn-secondary');
       const npcStudioBtn = document.getElementById('tabBtnNpcStudio');
       if (npcStudioBtn) npcStudioBtn.className = 'btn ' + (activeTab === 'npc-studio' ? 'btn-primary' : 'btn-secondary');
       document.getElementById('tabBtnStt').className = 'btn ' + (activeTab === 'stt' ? 'btn-primary' : 'btn-secondary');
+      document.getElementById('tabBtnTtsTest').className = 'btn ' + (activeTab === 'tts-test' ? 'btn-primary' : 'btn-secondary');
+      document.getElementById('tabBtnVisionTest').className = 'btn ' + (activeTab === 'vision-test' ? 'btn-primary' : 'btn-secondary');
       document.getElementById('tabBtnAnimationViewer').className = 'btn ' + (activeTab === 'animation-viewer' ? 'btn-primary' : 'btn-secondary');
+      document.getElementById('tabBtnApiDocs').className = 'btn ' + (activeTab === 'api-docs' ? 'btn-primary' : 'btn-secondary');
       if (activeTab !== 'npc-studio' && sttExternalSink) {
         stopSttMic({ flushPending: false });
         sttExternalSink = null;
@@ -181,8 +412,14 @@ let currentProvider = "gemini";
       } else if (activeTab === 'stt') {
         updateSttActiveMethodLabel();
         updateSttMicUiState();
+      } else if (activeTab === 'vision-test') {
+        window.VisionTest?.open();
+      } else if (activeTab === 'tts-test') {
+        updateTtsTestEngineLabel();
       } else if (activeTab === 'animation-viewer') {
         window.PzAnimationViewer?.open();
+      } else if (activeTab === 'api-docs') {
+        window.ApiDocs?.open();
       }
     }
 
@@ -268,6 +505,7 @@ let currentProvider = "gemini";
       if (p === 'gemini') return 'Google Gemini (nuvem)';
       if (p === 'groq') return 'Groq Whisper Large v3 Turbo (nuvem)';
       if (p === 'openai') return 'OpenAI Whisper (nuvem)';
+      if (p === 'cohere') return 'Cohere Transcribe 2 Nano (local)';
       return 'Local — Whisper (' + (localUrl || 'http://127.0.0.1:8000/v1/audio/transcriptions') + ')';
     }
 
@@ -279,9 +517,67 @@ let currentProvider = "gemini";
 
     function updateSttActiveMethodLabel() {
       const el = document.getElementById('sttActiveMethodLabel');
-      if (!el) return;
-      el.textContent = 'Método STT ativo: ' + getSttMethodDescription(savedSttProvider, savedSttLocalUrl) +
+      if (!configLoaded) {
+        if (el) el.textContent = 'Carregando método STT salvo nas Configurações...';
+        const pendingVerificationEl = document.getElementById('sttProviderVerificationLabel');
+        if (pendingVerificationEl) pendingVerificationEl.textContent = 'Aguardando a leitura da configuração do servidor.';
+        return;
+      }
+      if (el) el.textContent = 'Configurado nas Configurações: ' + getSttMethodDescription(savedSttProvider, savedSttLocalUrl) +
         ' · Supressão de ruído: ' + getVoiceIsolationLabel(savedSttVoiceIsolation);
+
+      const verificationEl = document.getElementById('sttProviderVerificationLabel');
+      if (!verificationEl) return;
+      verificationEl.style.color = '';
+      if (!lastSttProviderResult) {
+        verificationEl.textContent = 'Última transcrição: aguardando confirmação do servidor.';
+        return;
+      }
+      if (lastSttProviderResult.error) {
+        verificationEl.textContent = 'Última tentativa de transcrição falhou: ' + lastSttProviderResult.error;
+        verificationEl.style.color = '#fca5a5';
+        return;
+      }
+
+      const provider = String(lastSttProviderResult.provider || '').toLowerCase();
+      if (provider === 'voice-isolation-gate') {
+        verificationEl.textContent = 'Último segmento: a supressão reteve o áudio; o STT não foi chamado.';
+        return;
+      }
+      if (provider === 'none') {
+        verificationEl.textContent = 'Último segmento: o servidor não acionou um provedor STT.';
+        return;
+      }
+
+      const actualProviderById = {
+        'local-whisper': 'local',
+        'gemini-stt': 'gemini',
+        'groq-whisper-large-v3-turbo': 'groq',
+        'openai-whisper-1': 'openai',
+        'cohere-transcribe-2.0-nano-local': 'cohere'
+      };
+      const actualProvider = actualProviderById[provider];
+      const actualDescription = actualProvider
+        ? getSttMethodDescription(actualProvider, lastSttProviderResult.localUrl || savedSttLocalUrl)
+        : 'Provedor STT retornado pelo servidor: ' + provider;
+      const matchesConfiguration = actualProvider === savedSttProvider;
+      verificationEl.textContent = matchesConfiguration
+        ? 'Último provedor usado: ' + actualDescription + ' · confirmado conforme as Configurações.'
+        : 'Último provedor usado: ' + actualDescription + ' · diferente do método configurado.';
+      verificationEl.style.color = matchesConfiguration ? '#86efac' : '#fca5a5';
+    }
+
+    function recordSttProviderResult(provider) {
+      lastSttProviderResult = {
+        provider: String(provider || ''),
+        localUrl: savedSttLocalUrl
+      };
+      updateSttActiveMethodLabel();
+    }
+
+    function recordSttProviderFailure(error) {
+      lastSttProviderResult = { error: String(error || 'Erro desconhecido.') };
+      updateSttActiveMethodLabel();
     }
 
     function applyLiveBrowserAudioFilters() {
@@ -561,6 +857,31 @@ let currentProvider = "gemini";
       result.scrollTop = result.scrollHeight;
     }
 
+    function syncManualSttTranscriptEdit(event) {
+      const result = event?.currentTarget || document.getElementById('sttTestResult');
+      if (!result) return;
+
+      sttLiveState.clearEpoch += 1;
+      sttLiveState.committedText = result.value;
+      sttLiveState.livePartialText = '';
+      sttLiveState.partialUtteranceId = 0;
+      sttLiveState.lastCompletedPartialUtteranceId = 0;
+      sttLiveState.lastCompletedPartialSamples = 0;
+      sttLiveState.preRollChunks = [];
+      sttLiveState.preRollSamples = 0;
+      if (sttLiveState.isSpeaking) {
+        sttLiveState.isSpeaking = false;
+        sttLiveState.onsetStreak = 0;
+        sttLiveState.utteranceChunks = [];
+        sttLiveState.utteranceSampleCount = 0;
+        sttLiveState.speechSampleCount = 0;
+        sttLiveState.lastPartialSentSamples = 0;
+        sttLiveState.lastPartialSentAt = 0;
+      }
+    }
+
+    document.getElementById('sttTestResult')?.addEventListener('input', syncManualSttTranscriptEdit);
+
     function updateSttMicUiState() {
       const btn = document.getElementById('btnSttMicToggle');
       const dot = document.getElementById('sttStatusDot');
@@ -674,6 +995,7 @@ let currentProvider = "gemini";
           if (!response.ok || !data.ok) {
             throw new Error(data.error || 'Falha na transcrição.');
           }
+          recordSttProviderResult(data.provider);
           if (job.epoch !== sttLiveState.clearEpoch) return;
 
           const transcript = String(data.transcript || '').trim();
@@ -706,6 +1028,7 @@ let currentProvider = "gemini";
           renderSttTranscriptTextarea();
         } catch (err) {
           if (job.epoch !== sttLiveState.clearEpoch) return;
+          recordSttProviderFailure(err.message);
           await stopSttMic({ flushPending: false, isError: true, reason: 'Erro na transcrição: ' + err.message });
         } finally {
           sttLiveState.inFlight = false;
@@ -831,7 +1154,7 @@ let currentProvider = "gemini";
       }
     }
 
-    window.LivingTranscripter = {
+    window.LivingTranscriber = {
       getState: getExternalSttSnapshot,
       async toggleForExternal(sink) {
         if (sttLiveState.starting) return;
@@ -1073,15 +1396,39 @@ let currentProvider = "gemini";
     }
 
     function updateProviderGroupsVisibility() {
-      const activeSet = new Set([currentProvider]);
-      if (currentCharacterProvider && currentCharacterProvider !== 'same') {
-        activeSet.add(currentCharacterProvider);
+      const conversationProviders = new Set([currentProvider]);
+      const selectedSttProvider = document.getElementById('sttProvider')?.value;
+      const conversationSharedProviders = new Set(conversationProviders);
+      if (selectedSttProvider && selectedSttProvider !== 'local' && selectedSttProvider !== 'cohere') conversationSharedProviders.add(selectedSttProvider);
+      const conversationGroups = {
+        gemini: 'groupGemini',
+        groq: 'groupGroq',
+        ollama: 'groupOllama',
+        lmstudio: 'groupLmstudio',
+        openai: 'groupOpenai'
+      };
+      for (const [provider, elementId] of Object.entries(conversationGroups)) {
+        const group = document.getElementById(elementId);
+        if (group) group.style.display = conversationSharedProviders.has(provider) ? 'block' : 'none';
       }
-      document.getElementById('groupGemini').style.display = activeSet.has('gemini') ? 'block' : 'none';
-      document.getElementById('groupGroq').style.display = activeSet.has('groq') ? 'block' : 'none';
-      document.getElementById('groupOllama').style.display = activeSet.has('ollama') ? 'block' : 'none';
-      document.getElementById('groupLmstudio').style.display = activeSet.has('lmstudio') ? 'block' : 'none';
-      document.getElementById('groupOpenai').style.display = activeSet.has('openai') ? 'block' : 'none';
+      const geminiModel = document.getElementById('groupGeminiModel');
+      if (geminiModel) geminiModel.style.display = currentProvider === 'gemini' ? 'block' : 'none';
+      const cohereSttGpuGroup = document.getElementById('cohereSttGpuGroup');
+      if (cohereSttGpuGroup) cohereSttGpuGroup.style.display = selectedSttProvider === 'cohere' ? 'block' : 'none';
+
+      const characterGroups = {
+        gemini: 'characterGroupGemini',
+        groq: 'characterGroupGroq',
+        ollama: 'characterGroupOllama',
+        lmstudio: 'characterGroupLmstudio',
+        openai: 'characterGroupOpenai'
+      };
+      for (const [provider, elementId] of Object.entries(characterGroups)) {
+        const group = document.getElementById(elementId);
+        if (group) group.style.display = currentCharacterProvider === provider ? 'block' : 'none';
+      }
+      const characterParams = document.getElementById('characterLlmParamsGroup');
+      if (characterParams) characterParams.style.display = currentCharacterProvider !== 'same' ? 'block' : 'none';
     }
 
     function selectProvider(p) {
@@ -1102,7 +1449,10 @@ let currentProvider = "gemini";
       const pairs = [
         ['geminiKeyStatus', data?.hasGeminiKey || Boolean(data?.geminiKey), data?.geminiKey, 'Google Gemini'],
         ['groqKeyStatus', data?.hasGroqKey || Boolean(data?.groqKey), data?.groqKey, 'Groq'],
-        ['openaiKeyStatus', data?.hasOpenaiKey || Boolean(data?.openaiKey), data?.openaiKey, 'OpenAI']
+        ['openaiKeyStatus', data?.hasOpenaiKey || Boolean(data?.openaiKey), data?.openaiKey, 'OpenAI'],
+        ['characterGeminiKeyStatus', data?.hasCharacterGeminiKey || Boolean(data?.characterGeminiKey), data?.characterGeminiKey, 'Gemini para personagens'],
+        ['characterGroqKeyStatus', data?.hasCharacterGroqKey || Boolean(data?.characterGroqKey), data?.characterGroqKey, 'Groq para personagens'],
+        ['characterOpenaiKeyStatus', data?.hasCharacterOpenaiKey || Boolean(data?.characterOpenaiKey), data?.characterOpenaiKey, 'OpenAI para personagens']
       ];
       for (const [elId, hasKey, masked, label] of pairs) {
         const el = document.getElementById(elId);
@@ -1133,8 +1483,14 @@ let currentProvider = "gemini";
         if (data.geminiModel && document.getElementById('geminiModel')) document.getElementById('geminiModel').value = data.geminiModel;
         if (document.getElementById('sttProvider')) {
           const sttSelect = document.getElementById('sttProvider');
-          savedSttProvider = ['local', 'gemini', 'groq', 'openai'].includes(data.sttProvider) ? data.sttProvider : 'local';
+          savedSttProvider = ['local', 'gemini', 'groq', 'openai', 'cohere'].includes(data.sttProvider) ? data.sttProvider : 'local';
           sttSelect.value = savedSttProvider;
+          const cohereSttGpu = document.getElementById('cohereSttGpu');
+          if (cohereSttGpu) {
+            const configuredDevice = String(data.cohereSttGpu || 'auto').toLowerCase();
+            cohereSttGpu.value = ['auto', 'cpu', 'cuda:0'].includes(configuredDevice) ? configuredDevice : 'auto';
+          }
+          updateProviderGroupsVisibility();
         }
         if (data.sttLocalUrl) {
           savedSttLocalUrl = data.sttLocalUrl;
@@ -1152,11 +1508,29 @@ let currentProvider = "gemini";
         if (data.llmMaxTokens !== undefined) document.getElementById('llmMaxTokens').value = data.llmMaxTokens;
         if (data.llmTemperature !== undefined) document.getElementById('llmTemperature').value = Number(data.llmTemperature).toFixed(2);
         if (data.llmTimeoutSec !== undefined) document.getElementById('llmTimeoutSec').value = data.llmTimeoutSec;
+        const characterTextFields = [
+          'characterGeminiKey', 'characterGeminiModel', 'characterGroqKey', 'characterGroqModel',
+          'characterOpenaiKey', 'characterOpenaiModel', 'characterOllamaUrl', 'characterOllamaModel',
+          'characterLmstudioUrl', 'characterLmstudioModel'
+        ];
+        for (const field of characterTextFields) {
+          const element = document.getElementById(field);
+          if (element && data[field] !== undefined && data[field] !== null) element.value = data[field];
+        }
+        for (const field of ['clearCharacterGeminiKey', 'clearCharacterGroqKey', 'clearCharacterOpenaiKey']) {
+          const element = document.getElementById(field);
+          if (element) element.checked = false;
+        }
+        if (data.characterLlmMaxTokens !== undefined) document.getElementById('characterLlmMaxTokens').value = data.characterLlmMaxTokens;
+        if (data.characterLlmTemperature !== undefined) document.getElementById('characterLlmTemperature').value = Number(data.characterLlmTemperature).toFixed(2);
+        if (data.characterLlmTimeoutSec !== undefined) document.getElementById('characterLlmTimeoutSec').value = data.characterLlmTimeoutSec;
         await loadLmStudioDevices(data.lmstudioGpu, data.lmstudioGgufPath);
-        await loadTtsModels(data.ttsProvider || 'kokoro');
+      savedTtsProvider = data.ttsProvider || 'kokoro';
+      await loadTtsModels(savedTtsProvider);
         await loadKokoroDevices(data.kokoroGpu);
         await loadChatterboxDevices(data.chatterboxGpu);
-        await loadQwen3Devices(data.qwen3Gpu);
+        await loadChatterboxDevices(data.chatterboxMultilingualGpu, 0, true);
+        await loadZonos3MiniDevices(data.zonos3MiniGpu);
         if (data.openaiKey) document.getElementById('openaiKey').value = data.openaiKey;
         if (data.hfToken && document.getElementById('hfToken')) document.getElementById('hfToken').value = data.hfToken;
         updateKeyStatusHints(data);
@@ -1313,7 +1687,8 @@ let currentProvider = "gemini";
       const volEl = document.getElementById('voiceVolume');
       const kokoroGpu = document.getElementById('kokoroGpu')?.value || 'cpu';
       const chatterboxGpu = document.getElementById('chatterboxGpu')?.value || 'auto';
-      const qwen3Gpu = document.getElementById('qwen3Gpu')?.value || 'auto';
+      const chatterboxMultilingualGpu = document.getElementById('chatterboxMultilingualGpu')?.value || 'auto';
+      const zonos3MiniGpu = document.getElementById('zonos3MiniGpu')?.value || 'auto';
       const ttsProvider = document.getElementById('ttsProviderSelect')?.value || currentTtsProvider || 'kokoro';
       const characterProvider = document.getElementById('characterProviderSelect')?.value || 'same';
       const lmstudioGpu = document.getElementById('lmstudioGpu')?.value || 'app';
@@ -1321,11 +1696,28 @@ let currentProvider = "gemini";
       const payload = {
         provider: currentProvider,
         characterProvider,
+        clear_characterGeminiKey: Boolean(document.getElementById('clearCharacterGeminiKey')?.checked),
+        clear_characterGroqKey: Boolean(document.getElementById('clearCharacterGroqKey')?.checked),
+        clear_characterOpenaiKey: Boolean(document.getElementById('clearCharacterOpenaiKey')?.checked),
+        characterGeminiKey: document.getElementById('characterGeminiKey')?.value.trim() || '',
+        characterGeminiModel: document.getElementById('characterGeminiModel')?.value || 'gemini-2.5-flash-lite',
+        characterGroqKey: document.getElementById('characterGroqKey')?.value.trim() || '',
+        characterGroqModel: document.getElementById('characterGroqModel')?.value.trim() || 'llama-3.3-70b-versatile',
+        characterOpenaiKey: document.getElementById('characterOpenaiKey')?.value.trim() || '',
+        characterOpenaiModel: document.getElementById('characterOpenaiModel')?.value.trim() || 'gpt-4o-mini',
+        characterOllamaUrl: document.getElementById('characterOllamaUrl')?.value.trim() || 'http://127.0.0.1:11434',
+        characterOllamaModel: document.getElementById('characterOllamaModel')?.value.trim() || 'llama3:latest',
+        characterLmstudioUrl: document.getElementById('characterLmstudioUrl')?.value.trim() || 'http://127.0.0.1:1234',
+        characterLmstudioModel: document.getElementById('characterLmstudioModel')?.value.trim() || 'auto',
+        characterLlmMaxTokens: Math.max(128, Math.min(32768, Math.round(Number(document.getElementById('characterLlmMaxTokens')?.value) || 1800))),
+        characterLlmTemperature: Math.max(0, Math.min(2, Number(document.getElementById('characterLlmTemperature')?.value ?? 0.8))),
+        characterLlmTimeoutSec: Math.max(5, Math.min(600, Math.round(Number(document.getElementById('characterLlmTimeoutSec')?.value) || 60))),
         ttsProvider,
         geminiKey: document.getElementById('geminiKey').value.trim(),
         geminiModel: document.getElementById('geminiModel')?.value || 'gemini-2.5-flash-lite',
         sttProvider: document.getElementById('sttProvider')?.value || 'local',
         sttLocalUrl: document.getElementById('sttLocalUrl')?.value.trim() || 'http://127.0.0.1:8000/v1/audio/transcriptions',
+        cohereSttGpu: document.getElementById('cohereSttGpu')?.value || 'auto',
         sttVoiceIsolation: document.getElementById('sttVoiceIsolation')?.value || savedSttVoiceIsolation || 'standard',
         groqKey: document.getElementById('groqKey').value.trim(),
         ollamaUrl: document.getElementById('ollamaUrl').value.trim(),
@@ -1341,7 +1733,8 @@ let currentProvider = "gemini";
         hfToken: document.getElementById('hfToken')?.value.trim() || '',
         kokoroGpu,
         chatterboxGpu,
-        qwen3Gpu
+        chatterboxMultilingualGpu,
+        zonos3MiniGpu
       };
       if (volEl) {
         payload.voiceVolume = Math.round(Number(volEl.value || 150)) / 100;
@@ -1355,13 +1748,18 @@ let currentProvider = "gemini";
         });
         const data = await res.json();
         if (res.ok) {
+          if (savedSttProvider !== payload.sttProvider || savedSttLocalUrl !== payload.sttLocalUrl) {
+            lastSttProviderResult = null;
+          }
           savedSttProvider = payload.sttProvider;
           savedSttLocalUrl = payload.sttLocalUrl;
           savedSttVoiceIsolation = payload.sttVoiceIsolation;
+          savedTtsProvider = payload.ttsProvider;
           if (document.getElementById('sttIsolationQuickSelect')) {
             document.getElementById('sttIsolationQuickSelect').value = savedSttVoiceIsolation;
           }
           updateSttActiveMethodLabel();
+          updateTtsTestEngineLabel();
           applyLiveBrowserAudioFilters();
           await loadConfig();
         }
@@ -1588,6 +1986,21 @@ let currentProvider = "gemini";
       if (sttLiveState.enabled) {
         stopSttMic({ flushPending: false });
       }
+    });
+
+    document.addEventListener('click', (event) => {
+      const button = event.target.closest('[data-password-toggle]');
+      if (!button) return;
+      const input = document.getElementById(button.dataset.passwordToggle);
+      if (!input) return;
+
+      const isVisible = input.type === 'password';
+      input.type = isVisible ? 'text' : 'password';
+      const action = isVisible ? 'Ocultar' : 'Exibir';
+      const label = button.dataset.passwordLabel || 'valor';
+      button.setAttribute('aria-label', action + ' ' + label);
+      button.title = action + ' ' + label;
+      button.setAttribute('aria-pressed', String(isVisible));
     });
 
     loadConfig();

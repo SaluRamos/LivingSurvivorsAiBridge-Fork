@@ -9,9 +9,13 @@
  *   - llmTagInstructions: texto curto injetado nos prompts da LLM para orientar o uso de tags
  */
 
+const chatterboxMultilingual = require("./providers/tts/chatterbox-multilingual");
+const zonos3Mini = require("./providers/tts/zonos3-mini");
+
 const TTS_MODELS = {
   kokoro: {
     id: "kokoro",
+    streaming: "native",
     label: "Kokoro-82M (Local — Leve, 54 vozes)",
     description: "Sintese local rapida em 24kHz com 54 vozes prontas (pt-br, en-us, es, etc.).",
     defaultUrl: "http://127.0.0.1:8880",
@@ -35,6 +39,7 @@ const TTS_MODELS = {
   },
   "chatterbox-turbo": {
     id: "chatterbox-turbo",
+    streaming: "segmented",
     label: "Chatterbox Turbo (Local — GPU, Tags de Emoção)",
     description: "Resemble AI Chatterbox-Turbo (350M) otimizado para baixa latencia em GPU CUDA com tags paralinguisticas nativas.",
     defaultUrl: "http://127.0.0.1:8881",
@@ -60,25 +65,26 @@ const TTS_MODELS = {
       "- [cough] -> tosse\n" +
       "- [pause] -> pausa curta"
   },
-  "qwen3-tts": {
-    id: "qwen3-tts",
-    label: "Qwen3-TTS 0.6B (Local — GPU, Multilíngue PT-BR)",
-    description: "Qwen3-TTS-12Hz-0.6B-Base rodando em GPU CUDA com suporte nativo a Portugues e clonagem zero-shot usando os 54 presets .wav.",
-    defaultUrl: "http://127.0.0.1:8882",
+  "chatterbox-multilingual": {
+    id: "chatterbox-multilingual",
+    shortLabel: "Chatterbox Multilingual 500M",
+    label: "Chatterbox Multilingual 500M (Local — V3, PT-BR)",
+    description: "Chatterbox Multilingual V3 local com clonagem de voz e 23 idiomas, incluindo português.",
+    defaultUrl: "http://127.0.0.1:8884",
+    configUrlKey: "chatterboxMultilingualUrl",
     supportsGpu: true,
     autoSetup: true,
-    configGpuKey: "qwen3Gpu",
-    languages: ["pt-br", "en-us", "es", "fr", "de", "it", "ja", "ko", "ru", "zh"],
-    tags: [
-      { tag: "...", description: "Hesitacao / respiracao natural" },
-      { tag: "!", description: "Enfase / urgencia" }
-    ],
-    llmTagInstructions:
-      "Motor de voz ativo: Qwen3-TTS 0.6B (Portugues nativo).\n" +
-      "Use pontuacao natural (..., !, ?) para expressao; NAO use tags entre colchetes como [laugh] ou [sigh]."
+    configGpuKey: "chatterboxMultilingualGpu",
+    streaming: "segmented",
+    languages: ["pt-br", "ar", "da", "de", "el", "en-us", "es", "fi", "fr", "he", "hi", "it", "ja", "ko", "ms", "nl", "no", "pl", "ru", "sv", "sw", "tr", "zh"],
+    voices: ["default"],
+    tags: [],
+    llmTagInstructions: "Motor ativo: Chatterbox Multilingual V3. Use pontuação natural e escreva a fala no idioma solicitado. Não emita tags de emoção ou pausa entre colchetes.",
+    synthesize: chatterboxMultilingual.synthesize
   },
   "neutts-mini": {
     id: "neutts-mini",
+    streaming: "native",
     label: "NeuTTS Mini 1 (Local — CPU Leve, Multilíngue PT-BR)",
     description: "Neuphonic NeuTTS Mini 1 (~80 MB) rodando localmente em CPU, 9 idiomas oficiais (en, fr, de, es, pt, it, ko, zh, ja — ja usa dicionario de 107 MB baixado automaticamente) e seed sempre aleatoria. O codigo de idioma NAO muda o sotaque (pt, pt-BR e pt-PT geram audio identico): o sotaque vem da voz (beatriz/rafael foram gravadas em pt_br).",
     defaultUrl: "http://127.0.0.1:8883",
@@ -94,26 +100,41 @@ const TTS_MODELS = {
       "Motor de voz ativo: NeuTTS Mini 1 (Portugues nativo).\n" +
       "Use pontuacao natural (..., !, ?) para expressao; NAO use tags entre colchetes como [laugh] ou [sigh]."
   },
-  gemini: {
-    id: "gemini",
-    label: "Google Gemini TTS (Nuvem)",
-    description: "Sintese na nuvem via API do Google Gemini (sujeita a limite de RPM do plano gratuito).",
-    defaultUrl: "",
-    supportsGpu: false,
-    autoSetup: false,
-    configGpuKey: null,
-    languages: ["pt-br", "en-us", "en-gb", "es", "fr", "de", "it", "ja", "ko", "ru", "zh"],
-    voices: ["Aoede", "Charon", "Enceladus", "Fenrir", "Leda", "Puck"],
+  "zonos3-mini": {
+    id: "zonos3-mini",
+    shortLabel: "ZONOS3-Mini",
+    label: "Zyphra ZONOS3-Mini (Local — 100M ativos, 43 idiomas)",
+    description: "Zyphra/ZONOS3-Mini (MoE 800M total / 100M ativos, codec ZAC-1 44.1 kHz) com clonagem zero-shot, 27 vozes nativas (Leonor/Thiago PT) e suporte a 43 idiomas.",
+    defaultUrl: "http://127.0.0.1:8885",
+    configUrlKey: "zonos3MiniUrl",
+    supportsGpu: true,
+    autoSetup: true,
+    configGpuKey: "zonos3MiniGpu",
+    streaming: "segmented",
+    languages: [
+      "pt-br", "en-us", "en-gb", "es", "fr", "de", "it", "ja", "ko", "zh",
+      "nl", "pl", "ru", "sv", "tr", "uk", "cs", "da", "fi", "el", "hu", "no",
+      "ro", "sk", "bg", "ar", "he", "vi", "id", "th", "tl", "ms", "ka", "hi",
+      "bn", "ta", "te", "mr", "gu", "kn", "ml", "pa", "or", "ur"
+    ],
+    voices: [
+      "Leonor", "Thiago",
+      "Savannah", "Wyatt", "Cillian", "Imogen", "Jett", "Morgana", "Rupert", "Sakura", "Thaddeus", "Willow",
+      "Rodrigo", "Ximena", "Gaspard", "Liesel", "Wolfgang", "Ginevra", "Lorenzo",
+      "Minjun", "Seoyeon", "Haoran", "Meilin", "Ananya", "Arjun", "Chaitanya", "Sravya"
+    ],
     tags: [
-      { tag: "...", description: "Hesitacao natural" },
+      { tag: "...", description: "Hesitacao / respiracao natural" },
       { tag: "!", description: "Enfase / urgencia" }
     ],
     llmTagInstructions:
-      "Motor de voz ativo: Google Gemini TTS.\n" +
-      "Use pontuacao natural (..., !, ?) para expressao; NAO use tags entre colchetes."
+      "Motor de voz ativo: Zyphra ZONOS3-Mini (43 idiomas, Portugues nativo).\n" +
+      "Use pontuacao natural (..., !, ?) para expressao; NAO use tags entre colchetes como [laugh] ou [sigh].",
+    synthesize: zonos3Mini.synthesize
   },
   sapi: {
     id: "sapi",
+    streaming: "segmented",
     label: "Windows SAPI (Offline Básico)",
     description: "Voz nativa offline do Windows usada como contingencia.",
     defaultUrl: "",
